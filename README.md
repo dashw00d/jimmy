@@ -3,7 +3,7 @@
 [![Build and test](https://github.com/dashw00d/jimmy/actions/workflows/check.yml/badge.svg)](https://github.com/dashw00d/jimmy/actions/workflows/check.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-**Jimmy is an offline, on-device voice gateway written in Rust.** It transcribes speech with Whistle, synthesizes English speech with Phonon 31m, and wakes on "Hey Jimmy". Use it as a CLI, a JSONL sidecar, a WebSocket and OpenAI-style HTTP server, a Rust library, or a browser package. Both models run on the CPU, and no cloud speech API is involved.
+**Jimmy is an offline, on-device voice gateway written in Rust.** It transcribes speech with Whistle, synthesizes English speech with Phonon 31m, and wakes on "Hey Jimmy". Use it as a CLI, a JSONL sidecar, a WebSocket and OpenAI-style HTTP server, an optional SIP telephony gateway (`--features sip`), a Rust library, or a browser package. Both models run on the CPU, and no cloud speech API is involved.
 
 ![Terminal session: jimmy say writes a WAV file, jimmy transcribe reads it back as text and as JSON](docs/screenshots/cli-say-transcribe.png)
 
@@ -25,6 +25,7 @@ Giving an AI agent or app ears and a voice usually means wiring up a speech-to-t
 - **Listening modes**: wake, push-to-talk, and open (continuous) mode.
 - **Interruption**: new speech stops the reply in progress, and the protocol reports cancelled turns so clients can clear buffered audio.
 - **Server**: WebSocket streaming at `/v1/stream`, plus `POST /v1/audio/speech` and `POST /v1/audio/transcriptions`. Public binds require a bearer token and an origin allowlist.
+- **SIP telephony (`--features sip`)**: answer inbound calls (`jimmy sip serve`), place outbound calls (`jimmy sip dial`), and self-test over local SIP/RTP (`jimmy sip doctor`) via [`jimmy-rvoip`](crates/jimmy-rvoip) and [rvoip](https://github.com/eisenzopf/rvoip). Supports voice and DTMF barge-in, blind transfers, dual-channel WAV recordings, IETF vCon 0.4.0 call logs, and `rvoip-harness` providers. Default builds stay free of SIP dependencies. See [SIP and rvoip](docs/sip-and-rvoip.md).
 - **Browser**: the `jimmy-web` package runs the engines in a Worker (WebAssembly, optional WebGPU TTS) or connects to a remote Jimmy WebSocket.
 - **Offline builds**: `--features bundled` embeds the models, and the bundled executable was tested with its network proxies pointed at an unavailable port. Opus output is available with `--features opus`.
 - **Platforms**: Linux x64 and ARM64, macOS (Apple silicon and Intel), and Windows x64 build targets are in the [build matrix](.github/workflows/check.yml). See [TEST_RESULTS.md](TEST_RESULTS.md) for what has actually been verified on which platform.
@@ -120,7 +121,7 @@ text to speak ----------------------> Phonon (TTS) --> 24 kHz PCM16 audio
 
 - **Whistle** (speech-to-text) and **Phonon 31m** (text-to-speech) run through the Cactus runtime and the `ptts` crate. Pinned versions, revisions, and licenses are in [THIRD_PARTY.md](THIRD_PARTY.md).
 - Jimmy implements the streaming layer itself: voice activity detection, stable partial transcripts, endpointing, wake phrase matching, follow-up windows, and cancellation.
-- The workspace is split into crates: `jimmy-proto` (the wire protocol), `jimmy-core` (the session state machine, usable from Rust with your own `Stt` and `Tts`), `jimmy-whistle`, `jimmy-phonon`, `jimmy-audio` (capture, playback, WAV), `jimmy-web` (the same core compiled to WebAssembly), and `jimmy` (the CLI and server).
+- The workspace is split into crates: `jimmy-proto` (the wire protocol), `jimmy-core` (the session state machine, usable from Rust with your own `Stt` and `Tts`), `jimmy-whistle`, `jimmy-phonon`, `jimmy-audio` (capture, playback, WAV), `jimmy-rvoip` (optional SIP gateway, outbound dialer, vCon recording, and `rvoip-harness` providers), `jimmy-web` (the same core compiled to WebAssembly), and `jimmy` (the CLI and server).
 - `web/` holds the `jimmy-web` npm package. See the [design notes](Jimmy%20build%20plan.md) for the reasoning behind these choices.
 
 ## Requirements
@@ -198,6 +199,35 @@ python3 scripts/tests/talk.py target/release/jimmy          # or add: claude, ol
 
 The older WebSocket Codex bridge, `scripts/jimmy_codex.py`, still works, and `scripts/tests/conversation.py` tests it.
 
+## SIP telephony
+
+Build with `--features sip` to add SIP/RTP calling powered by `jimmy-rvoip` and `rvoip-sip` (no external PBX or media server required):
+
+```sh
+cargo build --locked --release -p jimmy --features sip
+target/release/jimmy sip doctor
+```
+
+Answer inbound SIP calls and route them straight to any `jimmy talk` agent, with optional stereo WAV recording (caller left, Jimmy right), IETF vCon 0.4.0 call logs, and one-key blind transfer:
+
+```sh
+target/release/jimmy sip serve claude \
+  --sip-bind 127.0.0.1:5060 \
+  --greeting "Hey, this is Jimmy. How can I help?" \
+  --transfer-digit 0 --transfer-target sip:operator@127.0.0.1:5080 \
+  --record-dir ./calls/wav --vcon-dir ./calls/vcon
+```
+
+Or place an outbound call directly to a SIP URI or through a registered PBX/trunk:
+
+```sh
+target/release/jimmy sip dial sip:alice@127.0.0.1:5080 ollama
+target/release/jimmy sip dial 1002 claude \
+  --registrar sips:pbx.example.com:5061 --account 1001 --password "$SIP_PASSWORD"
+```
+
+During a call, natural voice barge-in and DTMF `*`/`#` flush queued RTP frames immediately with a 5 ms fade-out. From Rust, `jimmy-rvoip` also exposes `JimmyAsrProvider`, `JimmyTtsProvider`, and `JimmyAiSessionFactory` so any `rvoip::Orchestrator` app can use Whistle and Phonon offline. See [docs/sip-and-rvoip.md](docs/sip-and-rvoip.md).
+
 ## Interfaces and protocol
 
 - `listen` and `pipe` default to wake mode. Use `--mode open` for continuous speech detection or `--mode ptt` for push-to-talk. In interactive `listen --mode ptt`, Enter toggles the microphone turn.
@@ -205,6 +235,7 @@ The older WebSocket Codex bridge, `scripts/jimmy_codex.py`, still works, and `sc
 - `jimmy serve` exposes `/v1/stream`, `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, and `GET /health`. Public binds require a bearer token and an exact origin allowlist. For a public HTTPS service, terminate TLS in front of Jimmy.
 - HTTP speech takes JSON with `input`, optional `voice`, optional `speed`, and `response_format` of `wav` or `pcm`. HTTP transcription takes multipart WAV with optional `language`, `prompt` for keyword boosting, and `response_format` of `json`, `verbose_json`, or `text`.
 - Rust hosts create a `jimmy_core::Session` with implementations of `Stt` and `Tts`. Call `push_audio`, `push_event`, `poll`, and `pull_audio` on the session's worker.
+- With `--features sip`, `jimmy sip serve|dial|doctor` exposes SIP/RTP calling on top of `jimmy-rvoip`; see [SIP and rvoip](docs/sip-and-rvoip.md).
 - See [jimmy-web](web/README.md) for the local Worker and remote WebSocket client.
 
 The server sends `session.ready` with `protocol: 1`. WebSocket input audio is raw mono PCM16 little-endian at 16 kHz unless configured otherwise. Output audio has a little-endian turn ID and sequence number, four bytes each, followed by mono 24 kHz PCM16. Build with `--features opus` to enable Opus output on the server. Control types live in [jimmy-proto](crates/jimmy-proto/src/lib.rs). Clients should clear the old turn's buffered playback when `speak.end` reports `cancelled`.
@@ -223,6 +254,7 @@ The server sends `session.ready` with `protocol: 1`. WebSocket input audio is ra
 ```sh
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p jimmy --features sip --all-targets -- -D warnings
 python scripts/tests/native.py target/release/jimmy /path/to/models
 python scripts/tests/roundtrip.py target/release/jimmy /path/to/models
 python scripts/tests/integration.py target/release/jimmy /path/to/models --browser /path/to/chromium --audio-worklet
