@@ -28,7 +28,7 @@ const CODEX_MODEL: &str = "gpt-6.1-terra";
 const CLAUDE_MODEL: &str = "haiku";
 const OLLAMA_URL: &str = "http://localhost:11434/v1";
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Backend {
     Codex {
         program: PathBuf,
@@ -54,7 +54,7 @@ pub enum Backend {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Agent {
     /// Short spoken and printed name, such as "Codex".
     pub name: String,

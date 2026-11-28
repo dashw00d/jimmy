@@ -1,6 +1,8 @@
 mod local;
 mod models;
 mod server;
+#[cfg(feature = "sip")]
+mod sip;
 mod talk;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -217,6 +219,12 @@ Whatever it prints is spoken as it arrives.")]
     Pipe,
     /// Serve WebSocket streaming and HTTP one-shots.
     Serve,
+    /// SIP telephony gateway, outbound dialer, and loopback self-test (`--features sip`).
+    #[cfg(feature = "sip")]
+    Sip {
+        #[command(subcommand)]
+        command: Box<sip::SipCommand>,
+    },
     /// Fetch or verify the pinned checkpoints.
     Pull,
     /// Run a real-model synthesis and transcription self-test.
@@ -387,6 +395,16 @@ fn run() -> Result<()> {
                 .build()?;
             runtime.block_on(server::run(bind, engines, settings, security))?;
         }
+        #[cfg(feature = "sip")]
+        Command::Sip { command } => sip::run(
+            *command,
+            &models,
+            voice_file,
+            settings,
+            options.agent,
+            options.agent_model,
+            json,
+        )?,
     }
     Ok(())
 }

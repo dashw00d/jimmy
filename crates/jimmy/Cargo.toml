@@ -11,6 +11,7 @@ jimmy-core.workspace = true
 jimmy-whistle.workspace = true
 jimmy-phonon.workspace = true
 jimmy-audio.workspace = true
+jimmy-rvoip = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -29,6 +30,7 @@ ctrlc = "3"
 [features]
 opus = ["jimmy-audio/opus"]
 bundled = []
+sip = ["dep:jimmy-rvoip"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

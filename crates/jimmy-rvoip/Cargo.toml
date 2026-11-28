@@ -1,0 +1,39 @@
+[package]
+name = "jimmy-rvoip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SIP telephony gateway, outbound dialer, vCon recording, and rvoip-harness AI providers for Jimmy"
+
+[features]
+default = ["sip", "harness"]
+sip = ["dep:rvoip-sip", "dep:rvoip-media-core"]
+harness = ["dep:rvoip-harness", "dep:rvoip-core", "dep:rvoip-core-traits", "dep:bytes", "dep:tokio-util"]
+opus = ["sip", "rvoip-sip/opus"]
+dtls-srtp = ["sip", "rvoip-sip/dtls-srtp"]
+
+[dependencies]
+anyhow.workspace = true
+jimmy-proto.workspace = true
+jimmy-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+hound = "3.5"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+rvoip-sip = { version = "0.5.1", optional = true }
+rvoip-media-core = { version = "0.5.1", optional = true }
+rvoip-harness = { version = "0.5.1", optional = true }
+rvoip-core = { version = "0.5.1", optional = true }
+rvoip-core-traits = { version = "0.5.1", optional = true }
+bytes = { version = "1", optional = true }
+tokio-util = { version = "0.7", optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+jimmy-whistle.workspace = true
+jimmy-phonon.workspace = true
