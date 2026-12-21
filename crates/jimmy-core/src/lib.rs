@@ -182,6 +182,10 @@ struct Utterance {
     followup_wake_checked: bool,
     /// True once we've checked for a trailing stop word during the current silence pause.
     stop_word_checked: bool,
+    /// Consecutive non-explicit barge-in passes that passed strict echo/confidence
+    /// checks during active TTS, preventing single-pass residual AEC blips from
+    /// cutting off Jimmy while preserving every opening word of real user speech.
+    barge_in_confirm_count: u8,
 }
 
 impl Utterance {
@@ -208,6 +212,7 @@ impl Utterance {
             started_near_speak_end: false,
             followup_wake_checked: false,
             stop_word_checked: false,
+            barge_in_confirm_count: 0,
         }
     }
 
@@ -1057,48 +1062,82 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
                 return;
             }
             // Strict double-locked barge-in while TTS is actively playing under AEC:
-            // ONLY cuts off TTS on explicit stop/pause commands or >=3 real
-            // non-backchannel, non-echo foreground words. Ambient sounds, residual
-            // Bluetooth speaker echo, and short 1-2 word reactions NEVER cut off
-            // Jimmy's speech; genuine short utterances are queued below and
-            // delivered once TTS finishes.
-            if active_aec_barge
-                && let Some(trim_before_secs) = classify_barge_in(
+            // - Explicit stop/pause phrases ("stop", "hold on", "wait a second",
+            //   "wait a minute", "pause", "jimmy stop") cut off TTS IMMEDIATELY.
+            // - Natural multi-word speech requires >=3 real non-echo words with
+            //   strong confidence AND either >=5 words or 2 consecutive passes,
+            //   so 1-pass distorted Bluetooth echo blips (like "phases one through"
+            //   misheard as "This is one thing") NEVER self-interrupt while real
+            //   user interruptions keep 100% of their opening words.
+            if active_aec_barge {
+                match classify_barge_in(
                     &heard_words,
                     &active_spoken,
                     &self.settings.wake,
                     utterance.raw_peak_rms,
                     utterance.peak_rms,
                     self.speaker_level,
-                )
-            {
-                self.cancel();
-                self.open_turn();
-                self.events
-                    .push_back(ServerEvent::SpeechStart { turn: self.turn });
-                if let Some(secs) = trim_before_secs {
-                    // Drop only stale pre-interrupt room/TV audio before the
-                    // interrupt word, keeping a 250 ms safety lead-in.
-                    let cut = ((secs - 0.25).max(0.0) * INPUT_RATE as f32).round() as usize;
-                    if cut > 0 && cut < utterance.audio.len() {
-                        utterance.audio.drain(..cut);
+                ) {
+                    BargeInVerdict::Immediate(trim_before_secs) => {
+                        self.cancel();
+                        self.open_turn();
+                        self.events
+                            .push_back(ServerEvent::SpeechStart { turn: self.turn });
+                        if let Some(secs) = trim_before_secs {
+                            let cut =
+                                ((secs - 0.25).max(0.0) * INPUT_RATE as f32).round() as usize;
+                            if cut > 0 && cut < utterance.audio.len() {
+                                utterance.audio.drain(..cut);
+                            }
+                        }
+                        utterance.wake_required = false;
+                        utterance.wake_match = None;
+                        utterance.wake_end_samples = 0;
+                        utterance.bare_wake_pending = false;
+                        utterance.barge_in_confirm_count = 0;
+                        if utterance.peak_rms >= 250.0 {
+                            let level = utterance.active_rms().clamp(250.0, 4_500.0);
+                            utterance.fg_level = Some(level);
+                            self.speaker_level = Some(level);
+                        } else {
+                            utterance.fg_level = None;
+                            self.speaker_level = None;
+                        }
+                        utterance.next_pass = utterance.elapsed + samples(self.settings.partial_ms);
+                        self.utterance = Some(utterance);
+                        return;
+                    }
+                    BargeInVerdict::ConfirmMultiWord => {
+                        utterance.barge_in_confirm_count =
+                            utterance.barge_in_confirm_count.saturating_add(1);
+                        if utterance.barge_in_confirm_count >= 2 {
+                            self.cancel();
+                            self.open_turn();
+                            self.events
+                                .push_back(ServerEvent::SpeechStart { turn: self.turn });
+                            utterance.wake_required = false;
+                            utterance.wake_match = None;
+                            utterance.wake_end_samples = 0;
+                            utterance.bare_wake_pending = false;
+                            utterance.barge_in_confirm_count = 0;
+                            if utterance.peak_rms >= 250.0 {
+                                let level = utterance.active_rms().clamp(250.0, 4_500.0);
+                                utterance.fg_level = Some(level);
+                                self.speaker_level = Some(level);
+                            } else {
+                                utterance.fg_level = None;
+                                self.speaker_level = None;
+                            }
+                            utterance.next_pass =
+                                utterance.elapsed + samples(self.settings.partial_ms);
+                            self.utterance = Some(utterance);
+                            return;
+                        }
+                    }
+                    BargeInVerdict::None => {
+                        utterance.barge_in_confirm_count = 0;
                     }
                 }
-                utterance.wake_required = false;
-                utterance.wake_match = None;
-                utterance.wake_end_samples = 0;
-                utterance.bare_wake_pending = false;
-                if utterance.peak_rms >= 250.0 {
-                    let level = utterance.active_rms().clamp(250.0, 4_500.0);
-                    utterance.fg_level = Some(level);
-                    self.speaker_level = Some(level);
-                } else {
-                    utterance.fg_level = None;
-                    self.speaker_level = None;
-                }
-                utterance.next_pass = utterance.elapsed + samples(self.settings.partial_ms);
-                self.utterance = Some(utterance);
-                return;
             }
             // Non-interrupting short utterance completed while TTS keeps playing:
             // queue it cleanly for delivery right after TTS finishes so brief
@@ -1351,23 +1390,40 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
                 self.flush = true;
             }
             Ok(mut transcript) => {
-                // Bluetooth A2DP speakers can emit 200-350 ms of acoustic tail
-                // right after `SpeakEnd(Done)`. If a short follow-up utterance
-                // started within 1.2 s of playback ending and matches the just-
-                // spoken TTS text, drop it as tail echo and restore `followup`.
+                // Bluetooth A2DP speakers can emit up to ~1.5 s of buffered audio
+                // tail right after `SpeakEnd(Done)`. If a follow-up utterance
+                // started within 2.2 s of playback ending:
+                // 1) If the entire utterance (up to 16 words) matches the just-
+                //    spoken TTS reply (e.g. "Uh we'll make it feel way more alive"),
+                //    drop it as tail echo and restore the follow-up window.
+                // 2) Otherwise, if it BEGINS with a 3+ word echoed suffix of
+                //    Jimmy's reply (e.g. "and proposed how to represent it. Yeah..."),
+                //    strip ONLY the echoed prefix so none of Ryan's words are lost!
                 if !self.ptt
                     && utterance.started_near_speak_end
                     && !self.recent_spoken_text.is_empty()
                     && !transcript.words.is_empty()
-                    && transcript.words.len() <= 4
                 {
+                    // 1. Strip any echoed Bluetooth tail glued to the start of
+                    //    real user speech FIRST so we never drop Ryan's words!
+                    strip_leading_echo_prefix(&mut transcript.words, &self.recent_spoken_text);
+                    // 2. If what remains is itself a pure Bluetooth post-TTS tail
+                    //    (short <=4 words at >=35%, or longer 5..=16 words at >=60%),
+                    //    drop it and restore the follow-up window.
                     let norm_tail: Vec<String> = transcript
                         .words
                         .iter()
                         .map(|w| normalized(&w.text))
                         .filter(|w| !w.is_empty())
                         .collect();
-                    if is_echo_of_spoken(&norm_tail, &self.recent_spoken_text) {
+                    let is_pure_tail = if norm_tail.len() <= 4 {
+                        is_echo_of_spoken(&norm_tail, &self.recent_spoken_text)
+                    } else if norm_tail.len() <= 16 {
+                        echo_overlap_percent(&norm_tail, &self.recent_spoken_text) >= 60
+                    } else {
+                        false
+                    };
+                    if is_pure_tail {
                         transcript.words.clear();
                     }
                 }
@@ -1484,7 +1540,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         let prev_spoken = std::mem::take(&mut self.spoken_text);
         if !prev_spoken.is_empty() {
             self.recent_spoken_text = prev_spoken.clone();
-            self.recent_spoken_remaining = samples(1_200);
+            self.recent_spoken_remaining = samples(2_200);
         }
         self.events.push_back(ServerEvent::SpeakEnd {
             turn: self.turn,
@@ -1875,21 +1931,34 @@ fn is_non_interrupting_backchannel(joined: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BargeInVerdict {
+    None,
+    /// Clear explicit stop/pause command or strong >=5-word foreground speech:
+    /// cut off TTS right now (with optional pre-interrupt trim offset in seconds).
+    Immediate(Option<f32>),
+    /// 3-4 non-echo words with solid confidence: require 2 consecutive passes
+    /// (~600 ms) so single-pass distorted Bluetooth echo glitches never self-cut
+    /// while sustained user interruptions capture 100% of opening words.
+    ConfirmMultiWord,
+}
+
 /// Evaluates whether `words` heard while Jimmy is actively playing TTS under
-/// AEC should IMMEDIATELY cut off Jimmy's speech.
+/// AEC should cut off Jimmy's speech.
 ///
 /// Strict anti-ambient / anti-echo / anti-backchannel policy:
 /// - Ambient noises, faint room audio, residual Bluetooth/speaker echo, and
 ///   short reactions/backchannels ("okay", "huh, that's cool", "yes", "nice")
 ///   NEVER cut off TTS. (Genuine short utterances are instead queued by
 ///   `extract_deferred_short_utterance` for delivery after TTS finishes.)
-/// - Interrupts TTS ONLY on:
+/// - Interrupts TTS IMMEDIATELY on:
 ///   1. Explicit dedicated stop/pause phrases ("stop", "hold on", "wait a second",
-///      "hang on", "pause", "cancel", "shut up", or "<assistant_name> stop/pause/hold/wait"), OR
-///   2. At least 3 real non-filler, non-backchannel, non-echo foreground words
-///      (e.g. "by the way can you do...").
-///
-/// Returns `Some(optional_trim_before_secs)` when TTS should stop immediately.
+///      "wait a minute", "hang on", "pause", "cancel", "shut up", or
+///      "<assistant_name> stop/pause/hold/wait"), OR
+///   2. Strong multi-word speech (>= 5 real non-filler, non-backchannel, non-echo
+///      foreground words with high confidence).
+/// - Requires 2-pass confirmation on 3-4 word non-explicit bursts so distorted
+///   1-pass speaker echo never cuts Jimmy off.
 fn classify_barge_in(
     words: &[Word],
     spoken_text: &str,
@@ -1897,13 +1966,13 @@ fn classify_barge_in(
     raw_peak_rms: f32,
     leveled_peak_rms: f32,
     speaker_level: Option<f32>,
-) -> Option<Option<f32>> {
+) -> BargeInVerdict {
     // Reject faint raw residual speaker echo / room clicks BEFORE AGC gain.
     if raw_peak_rms > 0.0 && raw_peak_rms < 180.0 {
-        return None;
+        return BargeInVerdict::None;
     }
     if leveled_peak_rms > 0.0 && leveled_peak_rms < 320.0 {
-        return None;
+        return BargeInVerdict::None;
     }
     let mut heard: Vec<(String, f32, f32)> = Vec::new();
     for w in words {
@@ -1919,26 +1988,28 @@ fn classify_barge_in(
         heard.push((norm, w.start.max(0.0), w.probability));
     }
     if heard.is_empty() {
-        return None;
+        return BargeInVerdict::None;
     }
     let probs: Vec<f32> = heard.iter().map(|(_, _, p)| *p).filter(|&p| p > 0.0).collect();
-    if !probs.is_empty() {
-        let avg_prob = probs.iter().sum::<f32>() / probs.len() as f32;
-        if avg_prob < 0.45 {
-            return None;
-        }
+    let avg_prob = if probs.is_empty() {
+        1.0
+    } else {
+        probs.iter().sum::<f32>() / probs.len() as f32
+    };
+    if avg_prob < 0.45 {
+        return BargeInVerdict::None;
     }
     let norm_words: Vec<String> = heard.iter().map(|(w, _, _)| w.clone()).collect();
     let joined = norm_words.join(" ");
     if is_non_interrupting_backchannel(&joined) {
-        return None;
+        return BargeInVerdict::None;
     }
     // Reject quiet distant TV chatter far below the foreground speaker's level.
     if let Some(level) = speaker_level
         && leveled_peak_rms > 0.0
         && leveled_peak_rms < level * 0.28
     {
-        return None;
+        return BargeInVerdict::None;
     }
 
     let wake_name = wake_phrase
@@ -1954,15 +2025,15 @@ fn classify_barge_in(
         if let Some(stop_tokens) = explicit_stop_tokens(first_w, second_w, wake_name.as_deref())
             && !spoken_contains_sequence(spoken_text, &stop_tokens)
         {
-            return Some(None);
+            return BargeInVerdict::Immediate(None);
         }
     }
 
     // 2. Reject speaker/Bluetooth echo of Jimmy's own TTS reply (handles digits
     //    like "80" <-> "eighty", compounds like "real-time" <-> "real time",
-    //    contractions, and 1-edit acoustic garbling).
+    //    contractions, content-word overlap, and 1-edit acoustic garbling).
     if is_echo_of_spoken(&norm_words, spoken_text) {
-        return None;
+        return BargeInVerdict::None;
     }
 
     // 3. Explicit dedicated stop / pause commands anywhere in a non-echo burst
@@ -1973,15 +2044,22 @@ fn classify_barge_in(
             && !spoken_contains_sequence(spoken_text, &stop_tokens)
         {
             let trim = (idx > 0 && *start_secs > 0.6).then_some(*start_secs);
-            return Some(trim);
+            return BargeInVerdict::Immediate(trim);
         }
     }
 
-    // 4. Real multi-word user speech (>= 3 non-filler, non-backchannel, non-echo words).
-    if norm_words.len() >= 3 {
-        return Some(None);
+    // 4. Real multi-word user speech during active TTS: require stronger STT
+    //    confidence (>= 0.62) so distorted speaker residual doesn't cut Jimmy off.
+    if avg_prob < 0.62 {
+        return BargeInVerdict::None;
     }
-    None
+    if norm_words.len() >= 5 {
+        return BargeInVerdict::Immediate(None);
+    }
+    if norm_words.len() >= 3 {
+        return BargeInVerdict::ConfirmMultiWord;
+    }
+    BargeInVerdict::None
 }
 
 fn explicit_stop_tokens<'a>(
@@ -1996,7 +2074,7 @@ fn explicit_stop_tokens<'a>(
         (w, next),
         ("hold", Some("on" | "up"))
             | ("hang", Some("on"))
-            | ("wait", Some("a" | "one" | "up" | "stop" | "hold"))
+            | ("wait", Some("a" | "one" | "up" | "stop" | "hold" | "minute"))
             | ("shut", Some("up"))
             | ("excuse", Some("me"))
             | ("never", Some("mind"))
@@ -2345,6 +2423,48 @@ fn word_matches_spoken(word: &str, spoken_set: &HashSet<String>) -> bool {
     false
 }
 
+fn is_echo_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "a" | "an"
+            | "the"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "it"
+            | "its"
+            | "this"
+            | "that"
+            | "to"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "for"
+            | "and"
+            | "or"
+            | "uh"
+            | "um"
+            | "oh"
+    )
+}
+
+fn echo_overlap_percent(heard: &[String], spoken_text: &str) -> usize {
+    if heard.is_empty() || spoken_text.is_empty() {
+        return 0;
+    }
+    let spoken_set = expand_spoken_tokens(spoken_text);
+    if spoken_set.is_empty() {
+        return 0;
+    }
+    let overlap = heard
+        .iter()
+        .filter(|w| word_matches_spoken(w, &spoken_set))
+        .count();
+    (overlap * 100) / heard.len()
+}
+
 fn is_echo_of_spoken(heard: &[String], spoken_text: &str) -> bool {
     if heard.is_empty() || spoken_text.is_empty() {
         return false;
@@ -2357,7 +2477,96 @@ fn is_echo_of_spoken(heard: &[String], spoken_text: &str) -> bool {
         .iter()
         .filter(|w| word_matches_spoken(w, &spoken_set))
         .count();
-    overlap * 100 >= heard.len() * 35 || (heard.len() <= 4 && overlap >= 2)
+    if overlap * 100 >= heard.len() * 35 || (heard.len() <= 4 && overlap >= 2) {
+        return true;
+    }
+    // Also check content words (ignoring filler/function stopwords like "this is")
+    // so short garbled speaker bleeds like "this is one thing" vs "phases one through"
+    // are caught without false-rejecting real multi-word user interruptions.
+    let content: Vec<&String> = heard.iter().filter(|w| !is_echo_stopword(w)).collect();
+    if content.len() >= 2 && content.len() <= 5 {
+        let content_matches = content
+            .iter()
+            .filter(|w| word_matches_spoken(w, &spoken_set))
+            .count();
+        if content_matches * 100 >= content.len() * 50 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strips a leading Bluetooth post-TTS echo prefix (3..=10 words at the very
+/// start of a follow-up utterance that align in order with the trailing words
+/// of Jimmy's just-finished reply, e.g. `"and proposed how to represent it. Yeah..."`)
+/// while preserving 100% of the user's real follow-up words immediately after.
+fn strip_leading_echo_prefix(words: &mut Vec<Word>, recent_spoken_text: &str) {
+    if words.len() < 5 || recent_spoken_text.is_empty() {
+        return;
+    }
+    let spoken_tail: Vec<String> = recent_spoken_text
+        .split(|c: char| !c.is_alphanumeric())
+        .map(normalized)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if spoken_tail.len() < 3 {
+        return;
+    }
+    // Focus on the final 14 ordered words of Jimmy's just-finished reply.
+    let tail_start = spoken_tail.len().saturating_sub(14);
+    let tail = &spoken_tail[tail_start..];
+    let tail_set: HashSet<String> = tail.iter().cloned().collect();
+    let max_prefix = words.len().saturating_sub(2).min(10);
+
+    // Walk forward word-by-word from the start of the utterance, advancing a
+    // monotonic cursor along `tail`. Stops immediately when user speech begins
+    // (never eating across non-echo words like "Yeah,").
+    let mut best_cut = 0usize;
+    let mut matched = 0usize;
+    let mut misses = 0usize;
+    let mut tail_cursor = 0usize;
+    for (idx, word) in words.iter().take(max_prefix).enumerate() {
+        let w = normalized(&word.text);
+        if w.is_empty() {
+            continue;
+        }
+        // Search forward from `tail_cursor` (up to 4 tokens ahead) for an ordered match.
+        let search_end = if matched == 0 {
+            tail.len()
+        } else {
+            (tail_cursor + 4).min(tail.len())
+        };
+        let found = (tail_cursor..search_end).find(|&ti| {
+            let s = &tail[ti];
+            w == *s
+                || (w.chars().count() >= 4
+                    && s.chars().count() >= 4
+                    && (within_one_edit(&w, s)
+                        || ((w.chars().count() >= 5 || s.chars().count() >= 5)
+                            && w.chars().take(4).eq(s.chars().take(4)))))
+        });
+        if let Some(ti) = found {
+            matched += 1;
+            tail_cursor = ti + 1;
+            if matched >= 3 && (matched * 100) >= (idx + 1) * 75 {
+                best_cut = idx + 1;
+            }
+            if tail_cursor >= tail.len() {
+                break;
+            }
+        } else if matched == 0 && idx == 0 && matches!(w.as_str(), "uh" | "um" | "oh") {
+            // Allow a single leading filler before the echo tail begins.
+            misses += 1;
+        } else if matched > 0 && misses == 0 && word_matches_spoken(&w, &tail_set) {
+            misses += 1;
+        } else {
+            // Reached genuine new user speech — stop immediately!
+            break;
+        }
+    }
+    if best_cut >= 3 {
+        words.drain(..best_cut);
+    }
 }
 
 /// Strips a configured trailing stop phrase (e.g. `"over"`, `"send it"`) from `words`

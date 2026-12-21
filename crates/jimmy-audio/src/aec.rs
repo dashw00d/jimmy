@@ -66,7 +66,54 @@ mod imp {
         base.join(format!("jimmy-aec-{pid}.conf"))
     }
 
-    fn render_aec_config(source_name: &str, capture_name: &str, monitor_name: &str) -> String {
+    /// Detects whether the current PipeWire default output sink is a Bluetooth
+    /// A2DP speaker (which adds ~140-240 ms of wireless codec/radio delay after
+    /// the digital monitor tap) and returns the matching `buffer.play_delay` in ms.
+    /// Can be overridden via `JIMMY_AEC_PLAY_DELAY_MS` (`0` disables play_delay).
+    fn detect_play_delay_ms() -> Option<u32> {
+        if let Ok(raw) = env::var("JIMMY_AEC_PLAY_DELAY_MS")
+            && let Ok(ms) = raw.trim().parse::<u32>()
+        {
+            return (ms > 0).then(|| ms.min(800));
+        }
+        let out = Command::new("wpctl")
+            .args(["inspect", "@DEFAULT_AUDIO_SINK@"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_bluetooth_play_delay_ms(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    fn parse_bluetooth_play_delay_ms(wpctl_inspect: &str) -> Option<u32> {
+        let lower = wpctl_inspect.to_ascii_lowercase();
+        let is_bt = lower.contains("bluez_output.")
+            || lower.contains("device.api = \"bluez5\"")
+            || lower.contains("a2dp-sink");
+        if !is_bt {
+            return None;
+        }
+        // Low-latency aptX-LL / FastStream codecs sit around ~140 ms; standard
+        // SBC / AAC / LDAC A2DP speakers sit around ~210-240 ms.
+        if lower.contains("aptx_ll") || lower.contains("faststream") {
+            Some(140)
+        } else {
+            Some(220)
+        }
+    }
+
+    fn render_aec_config(
+        source_name: &str,
+        capture_name: &str,
+        monitor_name: &str,
+        play_delay_ms: Option<u32>,
+    ) -> String {
+        let play_delay_line = play_delay_ms
+            .map(|ms| format!("            buffer.play_delay = {ms}/1000\n"))
+            .unwrap_or_default();
         format!(
             r#"# Temporary PipeWire WebRTC AEC3 filter client managed by Jimmy
 context.properties = {{
@@ -91,7 +138,7 @@ context.modules = [
             audio.channels = 2
             audio.position = [ FL FR ]
             buffer.max_size = 1000
-            aec.args = {{
+{play_delay_line}            aec.args = {{
                 webrtc.high_pass_filter = true
                 webrtc.noise_suppression = false
                 webrtc.gain_control = false
@@ -136,7 +183,8 @@ context.modules = [
             let capture_name = format!("jimmy_aec_capture_{pid}");
             let monitor_name = format!("jimmy_aec_monitor_{pid}");
             let conf_path = runtime_conf_path(pid);
-            let conf = render_aec_config(&source_name, &capture_name, &monitor_name);
+            let play_delay_ms = detect_play_delay_ms();
+            let conf = render_aec_config(&source_name, &capture_name, &monitor_name, play_delay_ms);
             fs::write(&conf_path, conf)
                 .with_context(|| format!("write PipeWire AEC config {}", conf_path.display()))?;
 
@@ -217,7 +265,7 @@ context.modules = [
                     "--format",
                     "s16",
                     "--latency",
-                    "20ms",
+                    "30ms",
                     "--target",
                     &filter.source_name,
                     "-",
@@ -308,15 +356,30 @@ context.modules = [
 
         #[test]
         fn renders_48khz_stereo_monitor_mode_webrtc_aec_config() {
-            let cfg = render_aec_config("src_1", "cap_1", "mon_1");
-            assert!(cfg.contains("library.name = aec/libspa-aec-webrtc"));
-            assert!(cfg.contains("monitor.mode = true"));
-            assert!(cfg.contains("audio.rate = 48000"));
-            assert!(cfg.contains("audio.channels = 2"));
-            assert!(cfg.contains("buffer.max_size = 1000"));
-            assert!(cfg.contains("webrtc.noise_suppression = false"));
-            assert!(cfg.contains("priority.session = 0"));
-            assert!(cfg.contains("node.name = \"src_1\""));
+            let wired = render_aec_config("src_1", "cap_1", "mon_1", None);
+            assert!(wired.contains("library.name = aec/libspa-aec-webrtc"));
+            assert!(wired.contains("monitor.mode = true"));
+            assert!(wired.contains("audio.rate = 48000"));
+            assert!(wired.contains("audio.channels = 2"));
+            assert!(wired.contains("buffer.max_size = 1000"));
+            assert!(!wired.contains("buffer.play_delay"));
+            assert!(wired.contains("webrtc.noise_suppression = false"));
+            assert!(wired.contains("priority.session = 0"));
+            assert!(wired.contains("node.name = \"src_1\""));
+
+            let bt = render_aec_config("src_2", "cap_2", "mon_2", Some(220));
+            assert!(bt.contains("buffer.play_delay = 220/1000"));
+
+            assert_eq!(
+                parse_bluetooth_play_delay_ms(
+                    "api.bluez5.codec = \"sbc\"\ndevice.api = \"bluez5\"\nnode.name = \"bluez_output.08_EB.1\""
+                ),
+                Some(220)
+            );
+            assert_eq!(
+                parse_bluetooth_play_delay_ms("node.name = \"alsa_output.pci.analog-stereo\""),
+                None
+            );
         }
     }
 }

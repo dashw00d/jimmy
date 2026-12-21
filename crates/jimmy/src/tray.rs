@@ -208,26 +208,36 @@ pub(crate) fn compose_argb_icon(size: usize, state: &TrayState) -> Vec<u8> {
     let s = size as f32;
     let c = (s - 1.0) * 0.5;
 
-    // Tint the outer ring vividly when actively transcribing or interrupted so
-    // the primary state pops even from across the room.
+    // Vividly color-code the outer ring for EVERY primary active state so the
+    // taskbar icon reads cleanly at a glance even on small 22px-24px panels:
+    //   Red = Transcribing | Orange = Interrupted/Paused | Purple = Voice Thinking
+    //   Cyan = Speaking    | Gold = Action Jimmy Acting  | Sky Blue = Follow-Up Open
     let ring_tint: Option<(u8, u8, u8)> = if state.mic_muted {
         None
     } else if transcribing {
-        Some((255, 40, 82)) // vivid rose-crimson
+        Some((255, 36, 76)) // vivid crimson-red
     } else if interrupted {
-        Some((255, 115, 0)) // bright orange barge-in/paused ring
+        Some((255, 115, 0)) // bright orange paused/barge-in
+    } else if voice_thinking {
+        Some((168, 85, 247)) // vivid purple voice agent thinking
+    } else if speaking {
+        Some((6, 214, 245)) // bright cyan speaking TTS
+    } else if action_acting {
+        Some((245, 158, 11)) // bright gold Action Jimmy working
+    } else if follow_up {
+        Some((59, 130, 246)) // sky blue follow-up window open
     } else {
         None
     };
     if let Some((rr, rg, rb)) = ring_tint {
-        let r_inner = s * 0.43;
+        let r_inner = s * 0.405;
         let r_outer = s * 0.495;
         for y in 0..size {
             for x in 0..size {
                 let d = ((x as f32 - c).powi(2) + (y as f32 - c).powi(2)).sqrt();
                 if d >= r_inner && d <= r_outer {
                     let i = (y * size + x) * 4;
-                    if buf[i] > 180 {
+                    if buf[i] > 160 {
                         buf[i] = 255;
                         buf[i + 1] = rr;
                         buf[i + 2] = rg;
@@ -238,9 +248,10 @@ pub(crate) fn compose_argb_icon(size: usize, state: &TrayState) -> Vec<u8> {
         }
     }
 
-    // 4 simultaneous corner indicator badges (radius scales cleanly at 32px & 64px).
-    let rad = s * 0.175;
-    let margin = s * 0.195;
+    // 4 simultaneous high-contrast corner indicator badges (large enough to stay
+    // crisp even when downscaled to 22px KDE / 16px Windows system trays).
+    let rad = s * 0.205;
+    let margin = s * 0.215;
     // Top-Right: RED = actively transcribing speech
     if transcribing {
         draw_badge(&mut buf, size, s - margin, margin, rad, (255, 34, 68));

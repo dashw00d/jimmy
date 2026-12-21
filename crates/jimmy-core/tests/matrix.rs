@@ -845,3 +845,176 @@ fn matrix_instant_hey_jimmy_response_even_when_repeated() {
         "repeated 'Hey Jimmy' must finalize quickly (~650 ms), never stall 4s: {rep_ev:?}"
     );
 }
+
+/// Matrix 6: Exact live 08:40-08:45 Bluetooth speaker incidents + prompting while responding:
+/// - 6A: 7-word Bluetooth tail ("Uh we'll make it feel way more alive.") dropped completely,
+///   preserving the follow-up window for Ryan's real speech right after.
+/// - 6B: Echo tail glued onto the start of Ryan's follow-up ("and proposed how to represent it.
+///   Yeah, and then the camp reputation stuff is cool") strips ONLY the echo prefix!
+/// - 6C: Distorted mid-speech speaker bleed ("This is one thing." while Jimmy says
+///   "phases one through three") NEVER self-interrupts!
+/// - 6D: Real prompt spoken while Jimmy is mid-reply cuts off cleanly and keeps 100% of words.
+#[test]
+fn matrix_live_bluetooth_tails_prefix_strip_and_prompting_while_responding() {
+    // 6A: 7-word Bluetooth tail after SpeakEnd(Done)
+    {
+        let (stt, stt_ref) = LiveStt::new("Uh we'll make it feel way more alive.");
+        let mut session =
+            Session::with_vad(stt, MockTts { frames: 2 }, EnergyVad::default(), plaud_settings());
+        let _ = drain_events(&mut session);
+        session.push_audio(&noise_pcm(600, 20.0, 601));
+        session.push_event(ClientEvent::SpeakAppend {
+            text: "That Baldur's Gate style camp vibe sounds awesome. Having reputation show up in how people react around the campfire will make it feel way more alive.".into(),
+            turn: None,
+        });
+        session.push_event(ClientEvent::SpeakFlush { turn: None });
+        let mut out = [0i16; 480];
+        while session.is_speaking() {
+            session.pull_audio(&mut out);
+        }
+        let _ = drain_events(&mut session);
+
+        // 7-word Bluetooth tail arrives right after SpeakEnd(Done)
+        session.push_audio(&silence_pcm(150));
+        session.push_audio(&speech_pcm(1_400, 2_400.0));
+        session.push_audio(&silence_pcm(4_200));
+        let tail_ev = drain_events(&mut session);
+        assert!(
+            !tail_ev.iter().any(|e| matches!(
+                e,
+                ServerEvent::Final { transcript, .. } if !transcript.text.is_empty()
+            )),
+            "7-word Bluetooth post-TTS tail must be dropped cleanly: {tail_ev:?}"
+        );
+
+        // Follow-up window must still be alive for Ryan's real speech!
+        *stt_ref.borrow_mut() = make_transcript("actually send that to session eighty two", 0.95);
+        session.push_audio(&speech_pcm(1_400, 2_400.0));
+        session.push_audio(&silence_pcm(4_200));
+        let fu = drain_events(&mut session);
+        assert!(
+            fu.iter().any(|e| matches!(
+                e,
+                ServerEvent::Final { transcript, .. }
+                    if transcript.text == "actually send that to session eighty two"
+            )),
+            "follow-up window must remain open after dropping 7-word Bluetooth tail: {fu:?}"
+        );
+    }
+
+    // 6B: Echo tail prefix glued to real user follow-up strips ONLY the echo prefix
+    {
+        let (stt, _) = LiveStt::new(
+            "and proposed how to represent it. Yeah, and then the camp reputation stuff is cool",
+        );
+        let mut session =
+            Session::with_vad(stt, MockTts { frames: 2 }, EnergyVad::default(), plaud_settings());
+        let _ = drain_events(&mut session);
+        session.push_audio(&noise_pcm(600, 20.0, 602));
+        session.push_event(ClientEvent::SpeakAppend {
+            text: "Queued that prisoner choice breakdown for session 82 so they can use their judgment and propose how to represent it.".into(),
+            turn: None,
+        });
+        session.push_event(ClientEvent::SpeakFlush { turn: None });
+        let mut out = [0i16; 480];
+        while session.is_speaking() {
+            session.pull_audio(&mut out);
+        }
+        let _ = drain_events(&mut session);
+
+        session.push_audio(&silence_pcm(120));
+        session.push_audio(&speech_pcm(3_000, 2_600.0));
+        session.push_audio(&silence_pcm(4_200));
+        let ev = drain_events(&mut session);
+        let final_text = ev.iter().find_map(|e| match e {
+            ServerEvent::Final { transcript, .. } => Some(transcript.text.as_str()),
+            _ => None,
+        });
+        assert_eq!(
+            final_text,
+            Some("Yeah, and then the camp reputation stuff is cool"),
+            "echo prefix must be stripped while preserving 100% of Ryan's real speech: {ev:?}"
+        );
+    }
+
+    // 6C: Distorted mid-speech speaker bleed ("This is one thing." vs "phases one through three")
+    //     NEVER cuts off Jimmy!
+    {
+        let (stt, _) = LiveStt::new("This is one thing.");
+        let mut session =
+            Session::with_vad(stt, MockTts { frames: 6 }, EnergyVad::default(), plaud_settings());
+        let _ = drain_events(&mut session);
+        session.push_audio(&noise_pcm(600, 20.0, 603));
+        session.push_event(ClientEvent::SpeakAppend {
+            text: "Queued that for session 81 to run phases one through three in parallel as a swarm, and to go ahead and add all the props.".into(),
+            turn: None,
+        });
+        session.push_event(ClientEvent::SpeakFlush { turn: None });
+        let mut out = [0i16; 480];
+        assert!(session.pull_audio(&mut out) > 0);
+        let _ = drain_events(&mut session);
+
+        session.push_audio(&speech_pcm(1_400, 2_200.0));
+        session.push_audio(&silence_pcm(1_000));
+        let during = drain_events(&mut session);
+        assert!(
+            !during.iter().any(|e| matches!(
+                e,
+                ServerEvent::SpeakEnd {
+                    reason: EndReason::Cancelled,
+                    ..
+                }
+            )),
+            "distorted bleed 'This is one thing.' must NEVER self-interrupt: {during:?}"
+        );
+        while session.is_speaking() {
+            session.pull_audio(&mut out);
+        }
+        let after = drain_events(&mut session);
+        assert!(
+            !after.iter().any(|e| matches!(e, ServerEvent::Final { .. })),
+            "distorted bleed must not leak a Final after TTS finishes: {after:?}"
+        );
+    }
+
+    // 6D: Prompting Jimmy while Jimmy is actively responding to another prompt
+    //     cuts off cleanly and captures 100% of Ryan's new prompt with zero loss!
+    {
+        let prompt = "By the way can you also tell session eighty five to check the camp crash";
+        let (stt, _) = LiveStt::new(prompt);
+        let mut session =
+            Session::with_vad(stt, MockTts { frames: 8 }, EnergyVad::default(), plaud_settings());
+        let _ = drain_events(&mut session);
+        session.push_audio(&noise_pcm(600, 20.0, 604));
+        session.push_event(ClientEvent::SpeakAppend {
+            text: "Session 84 found a faster preset running the full cascade in under two minutes with zero quality loss.".into(),
+            turn: None,
+        });
+        session.push_event(ClientEvent::SpeakFlush { turn: None });
+        let mut out = [0i16; 480];
+        assert!(session.pull_audio(&mut out) > 0);
+        let _ = drain_events(&mut session);
+
+        session.push_audio(&speech_pcm(2_000, 2_800.0));
+        let during = drain_events(&mut session);
+        assert!(
+            during.iter().any(|e| matches!(
+                e,
+                ServerEvent::SpeakEnd {
+                    reason: EndReason::Cancelled,
+                    ..
+                }
+            )),
+            "real new prompt while speaking must interrupt cleanly: {during:?}"
+        );
+        session.push_audio(&silence_pcm(4_200));
+        let after = drain_events(&mut session);
+        assert!(
+            after.iter().any(|e| matches!(
+                e,
+                ServerEvent::Final { transcript, .. } if transcript.text == prompt
+            )),
+            "prompt spoken while Jimmy was responding must arrive 100% intact: {after:?}"
+        );
+    }
+}

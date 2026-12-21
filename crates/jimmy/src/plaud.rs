@@ -2731,6 +2731,16 @@ fn run_worker(
                                         active_reply = Some(prog);
                                         paused_reply = None;
                                     }
+                                } else if played_ack && !no_tts {
+                                    // Never leave the user hanging in dead silence after
+                                    // already playing a thinking cue like "One moment."!
+                                    let closeout = "All good.".to_owned();
+                                    last_spoken = Some(closeout.clone());
+                                    send(ClientEvent::SpeakAppend {
+                                        text: closeout,
+                                        turn: Some(turn),
+                                    });
+                                    send(ClientEvent::SpeakFlush { turn: Some(turn) });
                                 }
                                 exchange.on_user_turn_complete(result.exchange_complete);
                             }
@@ -3335,6 +3345,20 @@ fn is_casual_backchannel_utterance(text: &str) -> bool {
             | "oh ok"
             | "got it"
             | "sounds good"
+            | "sounds perfect"
+            | "sounds great"
+            | "sounds awesome"
+            | "looks good"
+            | "that sounds good"
+            | "that sounds great"
+            | "that sounds perfect"
+            | "thats awesome"
+            | "that s awesome"
+            | "thats great"
+            | "that s great"
+            | "love it"
+            | "nice one"
+            | "all good"
             | "makes sense"
             | "that makes sense"
             | "good to know"
@@ -3452,11 +3476,18 @@ fn parse_local_voice_command(
         "hold on"
         | "hold on a second"
         | "hold on a sec"
+        | "hold on a minute"
         | "wait"
         | "wait a second"
         | "wait a sec"
+        | "wait a minute"
+        | "wait one minute"
         | "one second"
         | "one sec"
+        | "one minute"
+        | "give me a second"
+        | "give me a sec"
+        | "give me a minute"
         | "hang on"
         | "hold up"
         | "pause" => Some(LocalVoiceCmd::HoldOn),
