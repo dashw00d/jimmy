@@ -1,41 +1,62 @@
-# Jimmy: local voice gateway for speech-to-text, text-to-speech, and wake word
+<div align="center">
 
+<img src="crates/jimmy/assets/jimmy-icon.png" alt="Jimmy Logo" width="180" />
+
+# Jimmy
+
+### Always-on, zero-config local voice assistant, thought-capture daemon & Plexa operator
+
+[![Latest Release](https://img.shields.io/github/v/release/dashw00d/jimmy?label=release&color=22c55e)](https://github.com/dashw00d/jimmy/releases/latest)
 [![Build and test](https://github.com/dashw00d/jimmy/actions/workflows/check.yml/badge.svg)](https://github.com/dashw00d/jimmy/actions/workflows/check.yml)
+[![VRAM: 0 MB](https://img.shields.io/badge/GPU%20VRAM-0%20MB%20(CPU%20Only)-0ea5e9)](README.md#how-it-works)
+[![Backends](https://img.shields.io/badge/AI%20CLIs-Claude%20Code%20%7C%20Codex%20%7C%20OpenCode%20%7C%20Agy%20%7C%20Plexa-f59e0b)](#zero-config-onboarding)
+[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-64748b)](#install)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-**Jimmy is an offline, on-device voice gateway and local Plaud thought-capture daemon written in Rust.** It transcribes speech with NVIDIA Parakeet TDT 0.6B INT8 on CPU (0 MB VRAM, with optional legacy Whistle via `--features whistle`), synthesizes English speech with Phonon 31m, wakes on "Hey Jimmy", and routes voice notes directly into your active Plexa agent sessions (`jimmy plaud`). Use it as a CLI, a local Plaud daemon, a JSONL sidecar, a WebSocket and OpenAI-style HTTP server, an optional SIP telephony gateway (`--features sip`), a Rust library, or a browser package. Both speech models run strictly on CPU so your GPU VRAM stays free while gaming.
+[Download Latest Release](https://github.com/dashw00d/jimmy/releases/latest) · [Tray Icon Guide](#system-tray--status-guide) · [Zero-Config Onboarding](#zero-config-onboarding) · [Features](#features) · [CLI & Server](#usage-examples)
 
-![Terminal session: jimmy say writes a WAV file, jimmy transcribe reads it back as text and as JSON](docs/screenshots/cli-say-transcribe.png)
+</div>
 
-## Why Jimmy
+---
 
-Giving an AI agent or app ears and a voice usually means wiring up a speech-to-text service, a text-to-speech service, a voice activity detector, and a wake word detector. Jimmy packages that into one binary with one protocol.
+**Jimmy is a 100% local, CPU-only voice assistant and hands-free AI operator written in Rust.** Say **"Hey Jimmy"** from bed or while gaming (or hold **Mouse 3** to push-to-talk), and Jimmy transcribes locally with **NVIDIA Parakeet TDT 0.6B INT8** (0 MB GPU VRAM), speaks replies locally with **Phonon 31m**, and seamlessly drives whichever AI CLI you already have installed — **Claude Code** (defaults to **Sonnet**), **Codex**, **OpenCode**, **Antigravity (Agy)**, or full multi-session **Plexa** orchestration.
 
-- It holds no agent logic. It emits transcripts and speaks text, and the caller decides what the words mean.
-- Models run locally. Audio stays on your machine unless you point `jimmy talk` at a remote agent, and then only the transcribed text is sent.
-- Wake word detection needs no third model. A voice activity detector gates Whistle, and Jimmy matches the transcript against the wake phrase, so the phrase is a runtime flag rather than a trained artifact.
-- The same control events and PCM frames work over stdio, WebSocket, a Rust API, and a browser Worker.
+<div align="center">
 
-## Features
+![Jimmy System Tray — Glanceable Traffic-Light Status](docs/assets/tray-states-banner.png)
 
-- **Speech-to-text** with NVIDIA **Parakeet TDT 0.6B INT8 ONNX** on CPU (0 MB VRAM, ~20–25x real-time on modern desktop CPUs) — `--stt parakeet` / `parakeet-v3` (25 languages, default) or `--stt parakeet-v2` (English-only), with native punctuation, capitalization, word timestamps, and `--keyword` hotword boosting. Legacy Cactus Whistle (16.9 MB) remains available behind `--features whistle` (`--stt whistle`).
-- **Local Plaud + 24/7 Plexa Voice Operator (`jimmy plaud`, `jimmy notes`, `jimmy service`)**: always-on `"Hey Jimmy"` voice middleman for Plexa and local thought-capture daemon (multi-minute chunked utterances, 2.2 s pause tolerance, far-field bed/desk follow-ups, automatic mic/speaker hotplug recovery, and local WAV + JSON + Markdown vault under `~/.local/share/jimmy/notes`). Keeps a persistent streaming `agy` operator session (default `gemini-helium-low`, configurable to Neon/Helium, customizable via `~/.config/jimmy/operator.md`) that filters stale idle sessions (`--stale-hours 24`), summarizes Plexa outputs and proactive finish/`needs_you` updates in plain speech (never verbatim; voice mute/unmute + `--auto-updates-scope`), translates casual thoughts into crisp briefs or `/swarm` launches, confirms destructive commands aloud, exposes a Linux/KDE Plasma system tray icon with live mute/model/filter/Keep-Awake controls (`--no-tray`, `--keep-awake` 1px `/dev/uinput` mouse nudge every 60s), and runs 24/7 via `jimmy service install`.
-- **Text-to-speech** with Phonon 31m, English, with custom voices via `--voice-file` and speed from 0.5 to 2.
-- **Wake word** "Hey Jimmy" by default, configurable with `--wake`. A standalone wake phrase gets a short spoken reply, and a same-breath command such as "Hey Jimmy, what's the weather?" is transcribed directly.
-- **Talk to any agent** with `jimmy talk`: Codex CLI, Claude Code CLI, Ollama, any OpenAI-compatible chat completions server, or any program that reads stdin.
-- **Listening modes**: wake, push-to-talk, and open (continuous) mode.
-- **Interruption**: new speech stops the reply in progress, and the protocol reports cancelled turns so clients can clear buffered audio.
-- **Server**: WebSocket streaming at `/v1/stream`, plus `POST /v1/audio/speech` and `POST /v1/audio/transcriptions`. Public binds require a bearer token and an origin allowlist.
-- **SIP telephony (`--features sip`)**: answer inbound calls (`jimmy sip serve`), place outbound calls (`jimmy sip dial`), and self-test over local SIP/RTP (`jimmy sip doctor`) via [`jimmy-rvoip`](crates/jimmy-rvoip) and [rvoip](https://github.com/eisenzopf/rvoip). Supports voice and DTMF barge-in, blind transfers, dual-channel WAV recordings, IETF vCon 0.4.0 call logs, and `rvoip-harness` providers. Default builds stay free of SIP dependencies. See [SIP and rvoip](docs/sip-and-rvoip.md).
-- **Browser**: the `jimmy-web` package runs the engines in a Worker (WebAssembly, optional WebGPU TTS) or connects to a remote Jimmy WebSocket.
-- **Offline builds**: `--features bundled` embeds the models, and the bundled executable was tested with its network proxies pointed at an unavailable port. Opus output is available with `--features opus`.
-- **Platforms**: Linux x64 and ARM64, macOS (Apple silicon and Intel), and Windows x64 build targets are in the [build matrix](.github/workflows/check.yml). See [TEST_RESULTS.md](TEST_RESULTS.md) for what has actually been verified on which platform.
+</div>
+
+## Zero-Config Onboarding
+
+Just install and open Jimmy — no API keys, no config files, no terminal required:
+
+1. **Auto-detects your installed AI CLI** on startup:
+   - **Claude Code installed:** Automatically picks **Claude Code on Sonnet** in Standalone Assistant mode, greets you aloud on first launch, and starts listening immediately.
+   - **Codex or OpenCode installed:** Automatically connects using your existing login & default model.
+   - **Plexa + Agy installed:** Automatically launches the full 24/7 **Plexa Voice Operator** (multi-session routing, swarms, proactive finished / needs-you updates, and unresolved go-ahead tracking).
+2. **Live tray switcher:** Right-click the Jimmy tray icon anytime on Windows or Linux to switch **Assistant Backend**, **Assistant Model**, listening mode, pause tolerance, audio cues, or **Keep Awake**.
+3. **Zero GPU VRAM:** Both Parakeet STT and Phonon TTS download automatically on first launch and run strictly on CPU so your GPU stays free for games and local ML models.
+
+## System Tray & Status Guide
+
+Jimmy's traffic-light tray icon answers **"Can I talk right now?"** at a glance — even at 24px in your taskbar — and layers concurrent badges cleanly without mystery dots:
+
+| Icon | State | What It Means |
+| :---: | :--- | :--- |
+| <img src="docs/assets/tray-standby.png" width="44" alt="Standby" /> | **Standby** | Calm slate gray — say **"Hey Jimmy"** or hold **Mouse 3** (middle-click) to talk. |
+| <img src="docs/assets/tray-talk-now.png" width="44" alt="Talk Now" /> | **TALK NOW** | Bright green — wake word active, mid-sentence pause, or 12s follow-up window open. Just talk! |
+| <img src="docs/assets/tray-hearing.png" width="44" alt="Hearing You" /> | **Hearing You** | Green + `\|‖\|` bars — actively picking up your voice; plays a soft courtesy *boop* ~0.6s after you pause so you know your chunk was transcribed. |
+| <img src="docs/assets/tray-thinking.png" width="44" alt="Thinking" /> | **Thinking** | Warm amber + `•••` — Voice Jimmy is routing or preparing your spoken answer. |
+| <img src="docs/assets/tray-speaking.png" width="44" alt="Speaking" /> | **Speaking** | Sky blue + `•))` — Jimmy is speaking aloud. Interrupt naturally anytime; Jimmy tracks word position and resumes where it left off. |
+| <img src="docs/assets/tray-multi.png" width="44" alt="Multi-State" /> | **Concurrent Badges** | Gold corner `▸` = background **Action Jimmy** executing a queued task; Orange corner `!` = paused speech or unresolved go-ahead waiting on you. |
+| <img src="docs/assets/tray-muted.png" width="44" alt="Mic Muted" /> | **Mic Muted** | Red slash — mic off. Toggle anytime with **`Ctrl+Alt+M`** or left-clicking the tray icon. |
 
 ## Install
 
 ### Windows (Official Installer + Auto-Updates)
 
-Download and run **`Jimmy-Setup-x86_64.exe`** from [GitHub Releases](https://github.com/dashw00d/jimmy/releases/latest) (no admin prompt required — installs per-user with Start Menu / optional Desktop & Sign-in shortcuts, native Windows system tray icon, global hotkeys, and automatic background updates). Voice models download automatically on first run.
+Download and run **`Jimmy-Setup-x86_64.exe`** from [GitHub Releases](https://github.com/dashw00d/jimmy/releases/latest) (no admin prompt required — installs per-user with Start Menu / optional Desktop & Sign-in shortcuts, native Windows system tray icon, global hotkeys, and **automatic SHA-256 verified background updates**). Voice models download automatically on first launch.
 
 Or install the CLI via PowerShell:
 
@@ -49,9 +70,21 @@ irm https://raw.githubusercontent.com/dashw00d/jimmy/main/scripts/install.ps1 | 
 curl -fsSL https://raw.githubusercontent.com/dashw00d/jimmy/main/scripts/install.sh | sh
 ```
 
-This downloads the latest release for Linux or macOS, checks its SHA-256, and installs `jimmy` to `~/.local/bin`. Run `jimmy pull` to pre-fetch voice models, `jimmy update` to check/install new releases, or `jimmy service install --keep-awake` on Linux for 24/7 systemd background operation.
+This downloads the latest release for Linux or macOS, checks its SHA-256, and installs `jimmy` to `~/.local/bin`. Run `jimmy` to start right away, `jimmy pull` to pre-fetch voice models, `jimmy update` to check/install new releases, or `jimmy service install --keep-awake` on Linux for 24/7 systemd background operation.
 
-> **Release scope:** The `v0.2.x` release line is the **Plexa Release**, focused on the 24/7 Plexa Voice Operator + local Plaud workflow (with standalone Claude and additional multi-tool operator support planned for upcoming releases).
+## Features
+
+- **Zero-VRAM CPU Speech-to-Text:** NVIDIA **Parakeet TDT 0.6B INT8 ONNX** (~20–25x real-time on modern CPUs) with streaming AGC for both quiet across-the-room and close-mic speech, SNR-adaptive Wiener denoising, word timestamps, and hotword boosting (`--stt parakeet` / `parakeet-v3` default, `parakeet-v2` English-only, or legacy Cactus Whistle via `--features whistle`).
+- **Two-Agent Decoupled Architecture (Voice Jimmy + Action Jimmy):** A fast, tool-free **Voice Jimmy** stays free to converse with you while an independent background **Action Jimmy** executes shell, file, skill, or Plexa tasks strictly sequentially in a FIFO queue so nothing you say is ever dropped.
+- **Natural Hands-Free UX:** Instant `"Hey Jimmy"` wake reply (customizable `--wake` names + local `<name> repeat`), generous 4s pause tolerance with a **~0.6s post-speech courtesy bleep**, 12s follow-up window, safe non-F-key global hotkeys (**`Ctrl+Alt+M`** mute, **Hold `Mouse3`** push-to-talk), and word-level interruption resume.
+- **24/7 Plexa Voice Operator + Standalone Assistant:** Automatically connects to **Plexa** when installed (live session routing, `/swarm` launches, SHA-256 deduplicated proactive finished/`needs_you` updates, unresolved go-ahead reminders) or runs cleanly in **Standalone Assistant** mode with **Claude Code (`sonnet`)**, **Codex**, **OpenCode**, or **Agy**.
+- **Echo Cancellation & Bluetooth Smarts (Linux):** Built-in **PipeWire WebRTC AEC3** with automatic Bluetooth A2DP play-delay calibration cancels TV, game, and speaker audio out of your mic, plus automatic fallback when a Bluetooth headset is in playback-only A2DP mode.
+- **Local Thought Vault & Action Log (`jimmy notes`):** Saves every spoken turn as WAV + JSON + Markdown under `~/.local/share/jimmy/notes` (`%LOCALAPPDATA%\jimmy\notes` on Windows) alongside a persistent `action-log.jsonl` and `unresolved.json` tracker.
+- **Native Tray & Keep Awake:** Windows Win32 and Linux KDE Plasma system tray apps with live backend/model switching, mute/cue toggles, and optional **Keep Awake** (`--keep-awake`, 1px virtual mouse nudge every 60s).
+- **Text-to-speech** with **Phonon 31m** (24 kHz English, custom voices via `--voice-file`, speed 0.5–2.0x).
+- **Voice Gateway, Server, Browser & SIP:** Also works as a JSONL sidecar (`jimmy pipe`), WebSocket `/v1/stream` + OpenAI-compatible HTTP server (`jimmy serve`), browser WebAssembly Worker (`jimmy-web`), Rust library (`jimmy-core`), and optional SIP/RTP telephony gateway (`--features sip`, see [docs/sip-and-rvoip.md](docs/sip-and-rvoip.md)).
+
+![Terminal session: jimmy say writes a WAV file, jimmy transcribe reads it back as text and as JSON](docs/screenshots/cli-say-transcribe.png)
 
 ## Quick start
 
@@ -129,16 +162,16 @@ The screenshots above are real output from the release binary. `scripts/screensh
 ## How it works
 
 ```text
-microphone / client audio --> VAD --> Whistle (STT) --> transcript, wake phrase match
-                                                              |
-                                      your agent, app, or `jimmy talk` <--+
-                                                              |
-text to speak ----------------------> Phonon (TTS) --> 24 kHz PCM16 audio
+microphone / AEC3 --> Streaming AGC + VAD --> Parakeet TDT 0.6B INT8 (CPU) --> transcript & wake match
+                                                                                      |
+                     Voice Jimmy (fast chat) ---> FIFO Queue ---> Action Jimmy (tools / Plexa)
+                                 |
+text to speak --------------> Phonon 31m (CPU TTS) --> 24 kHz PCM16 audio
 ```
 
-- **Whistle** (speech-to-text) and **Phonon 31m** (text-to-speech) run through the Cactus runtime and the `ptts` crate. Pinned versions, revisions, and licenses are in [THIRD_PARTY.md](THIRD_PARTY.md).
-- Jimmy implements the streaming layer itself: voice activity detection, stable partial transcripts, endpointing, wake phrase matching, follow-up windows, and cancellation.
-- The workspace is split into crates: `jimmy-proto` (the wire protocol), `jimmy-core` (the session state machine, usable from Rust with your own `Stt` and `Tts`), `jimmy-whistle`, `jimmy-phonon`, `jimmy-audio` (capture, playback, WAV), `jimmy-rvoip` (optional SIP gateway, outbound dialer, vCon recording, and `rvoip-harness` providers), `jimmy-web` (the same core compiled to WebAssembly), and `jimmy` (the CLI and server).
+- **Parakeet TDT 0.6B INT8** (speech-to-text, 0 MB VRAM) and **Phonon 31m** (text-to-speech) run strictly on CPU (with optional legacy Whistle via `--features whistle`). Pinned versions, revisions, and licenses are in [THIRD_PARTY.md](THIRD_PARTY.md).
+- Jimmy implements the full real-time voice layer itself: WebRTC AEC3 speaker cancellation, streaming AGC, voice activity detection, wake matching, post-speech courtesy bleep, follow-up windows, and word-level interruption resume.
+- The workspace is split into crates: `jimmy-proto` (the wire protocol), `jimmy-core` (the session state machine, AGC, and VAD), `jimmy-parakeet`, `jimmy-plaud` (multi-backend Voice + Action Jimmy, CLI auto-detection, Plexa operator, vault, action log, and unresolved tracker), `jimmy-phonon`, `jimmy-audio` (capture, PipeWire AEC3, playback, WAV), `jimmy-whistle` (optional legacy STT), `jimmy-rvoip` (optional SIP gateway), `jimmy-web` (WebAssembly), and `jimmy` (CLI, system tray, hotkeys, self-updater, and server).
 - `web/` holds the `jimmy-web` npm package. See the [design notes](Jimmy%20build%20plan.md) for the reasoning behind these choices.
 
 ## Requirements
