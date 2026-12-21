@@ -1,4 +1,4 @@
-use crate::{models, validate_speech};
+use crate::{models::{self, SttEngine}, validate_speech};
 use anyhow::{Result, ensure};
 use axum::{
     Json, Router,
@@ -19,7 +19,6 @@ use jimmy_proto::{
     ClientEvent, Codec, INPUT_RATE, OUTPUT_RATE, PROTOCOL, ServerEvent, Turn, decode_pcm16,
     encode_audio, pcm16_bytes,
 };
-use jimmy_whistle::Whistle;
 use serde::Deserialize;
 use std::{
     collections::VecDeque,
@@ -42,7 +41,7 @@ const MAX_AUDIO_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Engines {
-    pub stt: Whistle,
+    pub stt: SttEngine,
     pub tts: Phonon,
 }
 

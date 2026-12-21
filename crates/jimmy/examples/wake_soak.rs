@@ -1,9 +1,12 @@
 //! Feed 16 kHz mono signed PCM from stdin and emit JSONL wake events with playback offsets.
 use anyhow::Result;
-use jimmy_core::{AudioStream, Session, Settings, Speech, Tts};
+use jimmy_core::{AudioStream, Session, Settings, Speech, Stt, Tts};
+use jimmy_parakeet::{Parakeet, Variant};
 use jimmy_proto::{INPUT_RATE, ServerEvent};
-use jimmy_whistle::Whistle;
-use std::io::{self, Read};
+use std::{
+    io::{self, Read},
+    path::Path,
+};
 
 struct Silent;
 impl Tts for Silent {
@@ -12,11 +15,7 @@ impl Tts for Silent {
     }
 }
 
-fn main() -> Result<()> {
-    let path = std::env::args_os()
-        .nth(1)
-        .ok_or_else(|| anyhow::anyhow!("Usage: wake_soak PATH/whistle.cact < audio.s16le"))?;
-    let stt = Whistle::load(path.as_ref())?;
+fn run_soak<S: Stt>(stt: S) -> Result<()> {
     let mut session = Session::new(stt, Silent, Settings::default());
     let mut stdin = io::stdin().lock();
     let mut frame = [0; 640];
@@ -49,4 +48,25 @@ fn main() -> Result<()> {
         serde_json::json!({"duration_seconds": samples as f64 / f64::from(INPUT_RATE)})
     );
     Ok(())
+}
+
+fn main() -> Result<()> {
+    let path = std::env::args_os()
+        .nth(1)
+        .ok_or_else(|| anyhow::anyhow!("Usage: wake_soak PATH/parakeet-dir < audio.s16le"))?;
+    let path = Path::new(&path);
+    #[cfg(feature = "whistle")]
+    if path.is_file() {
+        return run_soak(jimmy_whistle::Whistle::load(path)?);
+    }
+    let variant = if path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.contains("v2"))
+    {
+        Variant::V2
+    } else {
+        Variant::V3
+    };
+    run_soak(Parakeet::load(path, variant)?)
 }

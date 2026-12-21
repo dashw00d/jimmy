@@ -5,9 +5,9 @@
 //! Run with `cargo test -p jimmy --test pipe_wake -- --ignored`. Set
 //! JIMMY_MODEL_DIR to use models outside the default cache.
 use jimmy_core::{AudioStep, Resampler, Session, Settings, Speech, Tts};
+use jimmy_parakeet::{Parakeet, Variant};
 use jimmy_phonon::Phonon;
 use jimmy_proto::{ClientEvent, Configure, Mode, OUTPUT_RATE, ServerEvent};
-use jimmy_whistle::Whistle;
 use std::path::PathBuf;
 
 const CAPTURE_RATE: u32 = 48_000;
@@ -61,10 +61,11 @@ fn words(text: &str) -> String {
 }
 
 #[test]
-#[ignore = "needs the Whistle and Phonon models from `jimmy pull`"]
+#[ignore = "needs the Parakeet and Phonon models from `jimmy pull`"]
 fn spoken_commands_survive_a_pause_after_the_wake_phrase() {
     let dir = model_dir();
-    let stt = Whistle::load(&dir.join(jimmy_whistle::MODEL)).expect("load Whistle");
+    let stt = Parakeet::load(&dir.join(Variant::V3.cache_subdir()), Variant::V3)
+        .expect("load Parakeet");
     let mut tts = Phonon::load(&dir.join("phonon"), None, 1).expect("load Phonon");
     let wake = speak(&mut tts, "Hey Jimmy.");
     let command = speak(&mut tts, "What's going on?");
