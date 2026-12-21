@@ -42,9 +42,13 @@ jobs:
           sudo apt-get install -y libasound2-dev pkg-config
       - name: Build release binary
         shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: cargo build --locked --release --target "${{ matrix.target }}" -p jimmy
       - name: Run tests
         shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
           cargo test --locked -p jimmy -p jimmy-audio -p jimmy-parakeet -p jimmy-core -p jimmy-plaud --target "${{ matrix.target }}"
       - name: Package release archive, self-updater binary, and SBOM

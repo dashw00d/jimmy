@@ -6,6 +6,21 @@ fn main() {
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_os == "macos" {
+        // Prebuilt `ort-sys` CoreML objects reference Clang's
+        // `___isPlatformVersionAtLeast` helper in `libclang_rt.osx.a`.
+        if let Ok(output) = Command::new("clang").arg("--print-resource-dir").output()
+            && output.status.success()
+        {
+            let resource_dir = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            let darwin_lib = PathBuf::from(resource_dir).join("lib").join("darwin");
+            if darwin_lib.join("libclang_rt.osx.a").is_file() {
+                println!("cargo:rustc-link-search=native={}", darwin_lib.display());
+                println!("cargo:rustc-link-lib=static=clang_rt.osx");
+            }
+        }
+        return;
+    }
     if target_os != "windows" {
         return;
     }
