@@ -117,8 +117,9 @@ HOW TO USE `plexa` (via `run_command`):
   - Parallel worktrees: `plexa new agy -C <project_dir> --worktree --count <N> \"<clear prompt>\"`
   - Swarm: `plexa new agy -C <project_dir> --name \"Swarm: <topic>\" \"/swarm <clear goal>\"`
 - Resume / window control: `plexa resume <N> -C <project_dir>`, `plexa show <N>`, `plexa arrange ...`, `plexa group ...`
-- Action log & vault notes:
+- Action log, unresolved tracker & vault notes:
   - `jimmy notes log --limit 25` or `jimmy notes log --status sent --limit 10`
+  - `jimmy notes unresolved --dismiss <N>` (stop bringing up session N) or `jimmy notes unresolved --clear` (dismiss all open unresolved items)
   - Read `<vault>/<note_id>.md` when resending a past note.
 
 ERROR & AMBIGUITY REPORTING:

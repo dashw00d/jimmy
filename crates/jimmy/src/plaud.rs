@@ -1856,6 +1856,7 @@ fn run_worker(
     let mut thank_you_idx: usize = 0;
     let mut ack_idx: usize = 0;
     let mut last_spoken: Option<String> = None;
+    let mut last_reminded_unresolved: Vec<u32> = Vec::new();
 
     let sync_hotwords = |brain: &PlaudBrain,
                          last_hotwords: &mut Vec<String>,
@@ -2440,8 +2441,14 @@ fn run_worker(
                     }
                     PlaudMsg::PlexaUpdate(update) => {
                         // Persist `needs_you` go-aheads immediately on disk so
-                        // even a service restart or interruption never drops them.
+                        // even a service restart or interruption never drops them —
+                        // EXCEPT if the user explicitly dismissed this session's
+                        // current prompt ("stop bringing it up"), in which case
+                        // skip duplicate `NeedsYou` alerts until a new turn starts.
                         if update.kind == PlexaEventKind::NeedsYou {
+                            if unresolved.is_dismissed_active(update.session_number) {
+                                continue;
+                            }
                             let detail_text = if update.detail.trim().is_empty() {
                                 format!("Waiting on your input in {}", update.title)
                             } else {
@@ -2838,6 +2845,104 @@ fn run_worker(
                                     || paused_reply.is_some(),
                             ) {
                                 match cmd {
+                                    LocalVoiceCmd::DismissUnresolved { session, all }
+                                        if all
+                                            || session.is_some()
+                                            || unresolved.open_count() > 0
+                                            || !last_reminded_unresolved.is_empty() =>
+                                    {
+                                        let reply = if all {
+                                            let n = unresolved
+                                                .dismiss_all("dismissed by user voice command")
+                                                .unwrap_or(0);
+                                            last_reminded_unresolved.clear();
+                                            if n > 0 {
+                                                format!(
+                                                    "Done, dismissed {n} unresolved {}. I won't bring {} up again.",
+                                                    if n == 1 { "item" } else { "items" },
+                                                    if n == 1 { "it" } else { "them" }
+                                                )
+                                            } else {
+                                                "All clear — there are no open unresolved items."
+                                                    .into()
+                                            }
+                                        } else if let Some(num) = session {
+                                            let _ = unresolved.dismiss(
+                                                num,
+                                                "dismissed by user voice command",
+                                            );
+                                            last_reminded_unresolved.retain(|&x| x != num);
+                                            format!(
+                                                "Got it, dismissed session {num} — I won't bring it up again."
+                                            )
+                                        } else {
+                                            let targets: Vec<u32> = if !last_reminded_unresolved
+                                                .is_empty()
+                                            {
+                                                std::mem::take(&mut last_reminded_unresolved)
+                                            } else {
+                                                unresolved
+                                                    .list(false)
+                                                    .unwrap_or_default()
+                                                    .into_iter()
+                                                    .map(|i| i.session_number)
+                                                    .collect()
+                                            };
+                                            for &num in &targets {
+                                                let _ = unresolved.dismiss(
+                                                    num,
+                                                    "dismissed by user voice command",
+                                                );
+                                            }
+                                            match targets.as_slice() {
+                                                [] => "All clear — nothing is unresolved right now."
+                                                    .into(),
+                                                [only] => format!(
+                                                    "Got it, dismissed session {only} — I won't bring it up again."
+                                                ),
+                                                many => format!(
+                                                    "Got it, dismissed {} unresolved items — I won't bring them up again.",
+                                                    many.len()
+                                                ),
+                                            }
+                                        };
+                                        let remaining = unresolved.open_count();
+                                        if let Some(t) = &tray {
+                                            t.update(move |s| {
+                                                s.unresolved_count = remaining;
+                                                s.activity = TrayActivity::Listening;
+                                            });
+                                        }
+                                        if json {
+                                            let _ = print_json(&serde_json::json!({
+                                                "type": "plaud.unresolved_dismissed",
+                                                "remaining": remaining,
+                                                "reply": reply,
+                                            }));
+                                        } else {
+                                            eprintln!("Jimmy (dismissed): {reply}");
+                                        }
+                                        exchange.on_user_turn_complete(true);
+                                        if !no_tts {
+                                            exchange.jimmy_speaking = true;
+                                            send(ClientEvent::SpeakAppend {
+                                                text: reply,
+                                                turn: Some(turn),
+                                            });
+                                            send(ClientEvent::SpeakFlush { turn: Some(turn) });
+                                        } else {
+                                            exchange.on_speak_end(
+                                                Instant::now(),
+                                                EndReason::Done,
+                                                mode,
+                                                followup_ms,
+                                                mic_muted.load(Ordering::Acquire),
+                                                !updates.is_empty(),
+                                            );
+                                        }
+                                        continue;
+                                    }
+                                    LocalVoiceCmd::DismissUnresolved { .. } => {}
                                     LocalVoiceCmd::HoldOn => {
                                         // User interrupted to pause Jimmy and gather their thought;
                                         // hold any queued updates for up to 90s while they speak.
@@ -3595,6 +3700,7 @@ fn run_worker(
         {
             let nums: Vec<u32> = due.iter().map(|i| i.session_number).collect();
             let _ = unresolved.mark_reminded_now(&nums);
+            last_reminded_unresolved = nums.clone();
             let reminder = UnresolvedTracker::format_spoken_reminder(&due);
             if !reminder.is_empty() {
                 if json {
@@ -3701,6 +3807,10 @@ enum LocalVoiceCmd {
     RepeatLast,
     ThankYou,
     FinishExchange,
+    DismissUnresolved {
+        session: Option<u32>,
+        all: bool,
+    },
 }
 
 fn watch_mode_confirmation(scope: UpdateScope) -> String {
@@ -3955,6 +4065,90 @@ fn strip_leading_wake_or_name(norm: &str, wake_phrase: &str) -> String {
     norm.to_owned()
 }
 
+fn parse_dismiss_unresolved_phrase(norm: &str) -> Option<LocalVoiceCmd> {
+    if matches!(
+        norm,
+        "dismiss all"
+            | "dismiss all unresolved"
+            | "dismiss everything"
+            | "clear unresolved"
+            | "clear all unresolved"
+            | "stop bringing everything up"
+            | "stop reminding me about everything"
+            | "stop bringing up unresolved"
+            | "stop bringing up all unresolved"
+    ) {
+        return Some(LocalVoiceCmd::DismissUnresolved {
+            session: None,
+            all: true,
+        });
+    }
+    if matches!(
+        norm,
+        "stop bringing it up"
+            | "stop bringing that up"
+            | "stop reminding me"
+            | "stop reminding me about that"
+            | "stop reminding me about it"
+            | "dismiss"
+            | "dismiss it"
+            | "dismiss that"
+            | "dismiss this"
+            | "drop that"
+            | "ignore that"
+            | "never mind that"
+    ) || norm.starts_with("stop bringing it up ")
+        || norm.ends_with(" stop bringing it up")
+        || norm.starts_with("stop bringing that up ")
+        || norm.ends_with(" stop bringing that up")
+    {
+        return Some(LocalVoiceCmd::DismissUnresolved {
+            session: None,
+            all: false,
+        });
+    }
+    for prefix in [
+        "dismiss session ",
+        "stop bringing up session ",
+        "stop reminding me about session ",
+        "ignore session ",
+        "forget session ",
+        "forget about session ",
+        "drop session ",
+        "clear session ",
+    ] {
+        if let Some(rest) = norm.strip_prefix(prefix)
+            && let Some(num) = parse_spoken_session_number(rest.trim())
+        {
+            return Some(LocalVoiceCmd::DismissUnresolved {
+                session: Some(num),
+                all: false,
+            });
+        }
+    }
+    None
+}
+
+fn parse_spoken_session_number(s: &str) -> Option<u32> {
+    let first = s.split_whitespace().next()?;
+    if let Ok(n) = first.parse::<u32>() {
+        return Some(n);
+    }
+    match first {
+        "one" => Some(1),
+        "two" | "to" | "too" => Some(2),
+        "three" => Some(3),
+        "four" => Some(4),
+        "five" => Some(5),
+        "six" => Some(6),
+        "seven" => Some(7),
+        "eight" => Some(8),
+        "nine" => Some(9),
+        "ten" => Some(10),
+        _ => None,
+    }
+}
+
 fn parse_local_voice_command(
     text: &str,
     wake_phrase: &str,
@@ -3984,6 +4178,9 @@ fn parse_local_voice_command(
         )
     {
         return Some(LocalVoiceCmd::DeliverUpdates);
+    }
+    if let Some(dismiss) = parse_dismiss_unresolved_phrase(&norm) {
+        return Some(dismiss);
     }
     match norm.as_str() {
         "hold on"
@@ -5519,6 +5716,31 @@ mod tests {
         assert_eq!(
             parse_local_voice_command("Wait until tests pass on session 5", "hey jimmy", true),
             None
+        );
+        assert_eq!(
+            parse_local_voice_command(
+                "Stop bringing it up. I've said stop bringing it up before. Stop bringing it up.",
+                "hey jimmy",
+                false
+            ),
+            Some(LocalVoiceCmd::DismissUnresolved {
+                session: None,
+                all: false
+            })
+        );
+        assert_eq!(
+            parse_local_voice_command("Dismiss session two", "hey jimmy", false),
+            Some(LocalVoiceCmd::DismissUnresolved {
+                session: Some(2),
+                all: false
+            })
+        );
+        assert_eq!(
+            parse_local_voice_command("Clear all unresolved", "hey jimmy", false),
+            Some(LocalVoiceCmd::DismissUnresolved {
+                session: None,
+                all: true
+            })
         );
     }
 

@@ -54,6 +54,12 @@ pub struct UnresolvedItem {
     pub remind_count: u32,
     #[serde(default)]
     pub resolution_note: Option<String>,
+    /// When `true`, the user explicitly dismissed this session's current prompt
+    /// ("stop bringing it up"). Neither `sync_with_sessions` nor duplicate
+    /// `record_open` calls may re-open it until the session actually starts a
+    /// genuinely new turn (`working` transition, closed, or acted on).
+    #[serde(default)]
+    pub dismissed_until_new_turn: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +113,13 @@ impl UnresolvedTracker {
                     existing.summary = clean_summary;
                 }
                 existing.updated_at = now;
+                existing.clone()
+            } else if existing.status == UnresolvedStatus::Dismissed
+                && existing.dismissed_until_new_turn
+            {
+                // User explicitly told Jimmy to stop bringing up this session;
+                // never resurrect it until a brand-new working turn starts.
+                return Ok(existing.clone());
             } else {
                 // Re-open with a fresh prompt cycle.
                 existing.project = clean_project;
@@ -118,8 +131,9 @@ impl UnresolvedTracker {
                 existing.last_reminded_at = None;
                 existing.remind_count = 0;
                 existing.resolution_note = None;
+                existing.dismissed_until_new_turn = false;
+                existing.clone()
             }
-            existing.clone()
         } else {
             let item = UnresolvedItem {
                 id,
@@ -133,6 +147,7 @@ impl UnresolvedTracker {
                 last_reminded_at: None,
                 remind_count: 0,
                 resolution_note: None,
+                dismissed_until_new_turn: false,
             };
             items.push(item.clone());
             item
@@ -141,19 +156,61 @@ impl UnresolvedTracker {
         Ok(result)
     }
 
-    /// Marks an open item for `session_number` as `ActedOn` (e.g. Ryan sent a
-    /// go-ahead or answered the session's prompt).
+    /// True if `session_number` was explicitly dismissed by the user and has not
+    /// yet started a new working turn.
+    pub fn is_dismissed_active(&self, session_number: u32) -> bool {
+        let Ok(items) = self.load() else {
+            return false;
+        };
+        let id = format!("unres-{session_number}");
+        items.iter().any(|i| {
+            i.id == id && i.status == UnresolvedStatus::Dismissed && i.dismissed_until_new_turn
+        })
+    }
+
+    /// Marks an item for `session_number` as `ActedOn` (e.g. Ryan sent a
+    /// go-ahead or answered the session's prompt) and lifts any dismiss latch.
     pub fn mark_acted_on(&self, session_number: u32, note: &str) -> Result<bool> {
-        self.transition(session_number, UnresolvedStatus::ActedOn, note)
+        let mut items = self.load()?;
+        let id = format!("unres-{session_number}");
+        let mut changed = false;
+        if let Some(item) = items.iter_mut().find(|i| i.id == id)
+            && (item.status == UnresolvedStatus::Open || item.dismissed_until_new_turn)
+        {
+            item.status = UnresolvedStatus::ActedOn;
+            item.dismissed_until_new_turn = false;
+            item.updated_at = Utc::now().to_rfc3339();
+            item.resolution_note = Some(compact(note, 120));
+            changed = true;
+        }
+        if changed {
+            self.save(&mut items)?;
+        }
+        Ok(changed)
     }
 
-    /// Marks an open item for `session_number` as `Dismissed` so Jimmy stops
-    /// bringing it up.
+    /// Marks `session_number` as `Dismissed` with `dismissed_until_new_turn = true`
+    /// so Jimmy stops bringing it up until that session actually starts a new turn.
     pub fn dismiss(&self, session_number: u32, note: &str) -> Result<bool> {
-        self.transition(session_number, UnresolvedStatus::Dismissed, note)
+        let mut items = self.load()?;
+        let id = format!("unres-{session_number}");
+        let mut changed = false;
+        if let Some(item) = items.iter_mut().find(|i| i.id == id)
+            && (item.status != UnresolvedStatus::Dismissed || !item.dismissed_until_new_turn)
+        {
+            item.status = UnresolvedStatus::Dismissed;
+            item.dismissed_until_new_turn = true;
+            item.updated_at = Utc::now().to_rfc3339();
+            item.resolution_note = Some(compact(note, 120));
+            changed = true;
+        }
+        if changed {
+            self.save(&mut items)?;
+        }
+        Ok(changed)
     }
 
-    /// Marks all currently `Open` items as `Dismissed`.
+    /// Marks all currently `Open` items as `Dismissed` (`dismissed_until_new_turn = true`).
     pub fn dismiss_all(&self, note: &str) -> Result<usize> {
         let mut items = self.load()?;
         let now = Utc::now().to_rfc3339();
@@ -161,6 +218,7 @@ impl UnresolvedTracker {
         for item in &mut items {
             if item.status == UnresolvedStatus::Open {
                 item.status = UnresolvedStatus::Dismissed;
+                item.dismissed_until_new_turn = true;
                 item.updated_at = now.clone();
                 item.resolution_note = Some(compact(note, 120));
                 count += 1;
@@ -170,29 +228,6 @@ impl UnresolvedTracker {
             self.save(&mut items)?;
         }
         Ok(count)
-    }
-
-    fn transition(
-        &self,
-        session_number: u32,
-        target: UnresolvedStatus,
-        note: &str,
-    ) -> Result<bool> {
-        let mut items = self.load()?;
-        let id = format!("unres-{session_number}");
-        let mut changed = false;
-        if let Some(item) = items.iter_mut().find(|i| i.id == id)
-            && item.status == UnresolvedStatus::Open
-        {
-            item.status = target;
-            item.updated_at = Utc::now().to_rfc3339();
-            item.resolution_note = Some(compact(note, 120));
-            changed = true;
-        }
-        if changed {
-            self.save(&mut items)?;
-        }
-        Ok(changed)
     }
 
     /// Lists unresolved items (open only by default, or full history when
@@ -211,10 +246,11 @@ impl UnresolvedTracker {
     }
 
     /// Synchronizes unresolved state against a live `plexa list` snapshot:
+    /// - Marks any `Open` item as `ActedOn` once that session resumes `working`
+    ///   or closes, and lifts `dismissed_until_new_turn` once a dismissed session
+    ///   actually starts a brand-new `working` turn (or closes).
     /// - Registers any active `needs_you` session that is not already `Open`
-    ///   (and wasn't explicitly dismissed for the exact same asking prompt).
-    /// - Automatically marks any `Open` item as `ActedOn` once that session
-    ///   resumes `working` or is no longer open in Plexa.
+    ///   AND was not explicitly dismissed for its current turn.
     ///
     /// Returns `(newly_opened, auto_resolved)`.
     pub fn sync_with_sessions(&self, sessions: &[PlexaSession]) -> Result<(usize, usize)> {
@@ -222,7 +258,46 @@ impl UnresolvedTracker {
         let now = Utc::now().to_rfc3339();
         let mut opened = 0usize;
         let mut resolved = 0usize;
+        let mut mutated = false;
 
+        // Pass 1: auto-resolve Open items and lift dismiss latches once a session
+        // genuinely moves on to a new working turn (or closes).
+        for item in &mut items {
+            match sessions.iter().find(|s| s.number == item.session_number) {
+                Some(live) if live.is_working() => {
+                    if item.status == UnresolvedStatus::Open {
+                        item.status = UnresolvedStatus::ActedOn;
+                        item.dismissed_until_new_turn = false;
+                        item.updated_at = now.clone();
+                        item.resolution_note = Some("session resumed working".into());
+                        resolved += 1;
+                        mutated = true;
+                    } else if item.dismissed_until_new_turn {
+                        item.dismissed_until_new_turn = false;
+                        item.updated_at = now.clone();
+                        mutated = true;
+                    }
+                }
+                None if !sessions.is_empty() => {
+                    if item.status == UnresolvedStatus::Open {
+                        item.status = UnresolvedStatus::ActedOn;
+                        item.dismissed_until_new_turn = false;
+                        item.updated_at = now.clone();
+                        item.resolution_note = Some("session closed".into());
+                        resolved += 1;
+                        mutated = true;
+                    } else if item.dismissed_until_new_turn {
+                        item.dismissed_until_new_turn = false;
+                        item.updated_at = now.clone();
+                        mutated = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 2: open any live `needs_you` session that isn't already Open or
+        // latched Dismissed for its current waiting prompt.
         for s in sessions.iter().filter(|s| s.is_routable() && s.needs_attention()) {
             let id = format!("unres-{}", s.number);
             let prompt = s
@@ -231,7 +306,7 @@ impl UnresolvedTracker {
             let clean_summary = compact(&prompt, 220);
             if let Some(existing) = items.iter_mut().find(|i| i.id == id) {
                 if existing.status == UnresolvedStatus::Dismissed
-                    && existing.summary == clean_summary
+                    && (existing.dismissed_until_new_turn || existing.summary == clean_summary)
                 {
                     continue;
                 }
@@ -245,7 +320,9 @@ impl UnresolvedTracker {
                     existing.last_reminded_at = None;
                     existing.remind_count = 0;
                     existing.resolution_note = None;
+                    existing.dismissed_until_new_turn = false;
                     opened += 1;
+                    mutated = true;
                 }
             } else {
                 items.push(UnresolvedItem {
@@ -260,33 +337,14 @@ impl UnresolvedTracker {
                     last_reminded_at: None,
                     remind_count: 0,
                     resolution_note: None,
+                    dismissed_until_new_turn: false,
                 });
                 opened += 1;
+                mutated = true;
             }
         }
 
-        for item in &mut items {
-            if item.status != UnresolvedStatus::Open {
-                continue;
-            }
-            match sessions.iter().find(|s| s.number == item.session_number) {
-                Some(live) if live.is_working() => {
-                    item.status = UnresolvedStatus::ActedOn;
-                    item.updated_at = now.clone();
-                    item.resolution_note = Some("session resumed working".into());
-                    resolved += 1;
-                }
-                None if !sessions.is_empty() => {
-                    item.status = UnresolvedStatus::ActedOn;
-                    item.updated_at = now.clone();
-                    item.resolution_note = Some("session closed".into());
-                    resolved += 1;
-                }
-                _ => {}
-            }
-        }
-
-        if opened > 0 || resolved > 0 {
+        if mutated {
             self.save(&mut items)?;
         }
         Ok((opened, resolved))
@@ -617,6 +675,56 @@ mod tests {
             .sync_with_sessions(&[mock_session(86, "needs_you", Some("Ready to deploy v0.2.2?"))])
             .unwrap();
         assert_eq!(reopened, 0);
+    }
+
+    #[test]
+    fn dismissed_llm_summary_never_reopens_on_different_raw_asking_text_until_new_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = UnresolvedTracker::for_vault(dir.path());
+
+        // Exact 12:16-12:22 incident: proactive update recorded LLM summary for session 2.
+        tracker
+            .record_open(
+                2,
+                "venueoutlook",
+                "Brainstorming Unique Project Details",
+                "Venueoutlook session 2 is paused and waiting for you to approve its plan.",
+            )
+            .unwrap();
+        assert_eq!(tracker.open_count(), 1);
+
+        // User says "stop bringing it up" -> dismissed!
+        assert!(tracker.dismiss(2, "dismissed by user voice request").unwrap());
+        assert_eq!(tracker.open_count(), 0);
+        assert!(tracker.is_dismissed_active(2));
+
+        // 29s later, live sync sees raw asking text "Approve plan" (differs from LLM summary!).
+        // Must stay Dismissed and NEVER re-open!
+        let (reopened, _) = tracker
+            .sync_with_sessions(&[mock_session(2, "needs_you", Some("Approve plan"))])
+            .unwrap();
+        assert_eq!(reopened, 0);
+        assert_eq!(tracker.open_count(), 0);
+
+        // Polled NeedsYou event calls record_open again -> must ALSO stay Dismissed!
+        let stayed = tracker
+            .record_open(2, "venueoutlook", "Brainstorming", "Approve plan")
+            .unwrap();
+        assert_eq!(stayed.status, UnresolvedStatus::Dismissed);
+        assert_eq!(tracker.open_count(), 0);
+
+        // Once session 2 genuinely resumes working (a new turn!), latch lifts cleanly.
+        tracker
+            .sync_with_sessions(&[mock_session(2, "working", None)])
+            .unwrap();
+        assert!(!tracker.is_dismissed_active(2));
+
+        // Now if that NEW turn later pauses with a fresh question, it opens normally!
+        let (opened_new, _) = tracker
+            .sync_with_sessions(&[mock_session(2, "needs_you", Some("Ready to commit?"))])
+            .unwrap();
+        assert_eq!(opened_new, 1);
+        assert_eq!(tracker.open_count(), 1);
     }
 
     #[test]
