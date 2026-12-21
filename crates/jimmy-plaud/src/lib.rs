@@ -1,5 +1,6 @@
-//! Local Plaud voice-note vault, persistent Plexa voice operator, and smart router for Jimmy.
+//! Local Plaud voice-note vault, multi-backend voice operator, and smart router for Jimmy.
 pub mod action_log;
+pub mod backends;
 pub mod dual_agent;
 pub mod operator;
 pub mod plexa;
@@ -8,10 +9,16 @@ pub mod unresolved;
 pub mod vault;
 
 pub use action_log::{ActionKind, ActionLog, ActionLogEntry, ActionStatus};
+pub use backends::{
+    BackendKind, BackendRole, BackendSpec, ClaudeOperatorBackend, CodexOperatorBackend,
+    DetectedBackend, DetectedEnvironment, MissingCliBackend, OpenCodeOperatorBackend,
+    build_operator_backend, find_cli_program,
+};
 pub use dual_agent::{
     ACTION_AGENT_INSTRUCTIONS, ActionTask, ActionTaskResult, ActionWorkerHandle, DualAgentOperator,
-    ParsedVoiceResponse, QueuedTaskSpec, TaskQueueSnapshot, VOICE_AGENT_INSTRUCTIONS,
-    VoiceTurnOutcome, parse_voice_response,
+    ParsedVoiceResponse, QueuedTaskSpec, STANDALONE_ACTION_INSTRUCTIONS,
+    STANDALONE_VOICE_INSTRUCTIONS, TaskQueueSnapshot, VOICE_AGENT_INSTRUCTIONS, VoiceTurnOutcome,
+    parse_voice_response,
 };
 pub use operator::{
     AgyOperatorBackend, BackendTurn, DEFAULT_OPERATOR_MODEL, DEFAULT_STALE_HOURS, OperatorBackend,

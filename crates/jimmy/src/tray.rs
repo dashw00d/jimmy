@@ -1,5 +1,6 @@
-//! System tray icon & interactive control menu for `jimmy plaud` (Linux StatusNotifierItem / KDE Plasma).
+//! System tray icon & interactive control menu for `jimmy plaud` (Linux StatusNotifierItem / KDE Plasma & Windows Win32).
 use crate::plaud::UpdateScope;
+use jimmy_plaud::BackendKind;
 use jimmy_proto::Mode;
 use std::{
     path::PathBuf,
@@ -56,6 +57,7 @@ pub enum TrayCommand {
     SetMode(Mode),
     SetEndpointMs(u32),
     SetUpdateScope(UpdateScope),
+    SetBackend(BackendKind),
     SetModel(String),
     SetStaleHours(u64),
     RefreshHotwords,
@@ -80,6 +82,9 @@ pub struct TrayState {
     pub aec_available: bool,
     pub wake_reply: bool,
     pub dry_run: bool,
+    pub plexa_enabled: bool,
+    pub backend: Option<BackendKind>,
+    pub available_backends: Vec<BackendKind>,
     pub update_scope: UpdateScope,
     pub model: String,
     pub stale_hours: u64,
@@ -508,14 +513,6 @@ fn blend_argb(dst: &mut [u8], sa: u8, sr: u8, sg: u8, sb: u8) {
 }
 
 #[cfg(target_os = "linux")]
-const MODELS: &[(&str, &str)] = &[
-    ("Gemini Helium (Low)", "gemini-helium-low"),
-    ("Gemini Helium (Medium)", "gemini-helium-medium"),
-    ("Gemini Neon (Low)", "gemini-4-neon-low"),
-    ("Gemini Neon (Medium)", "gemini-4-neon-medium"),
-];
-
-#[cfg(target_os = "linux")]
 const STALE_OPTIONS: &[(&str, u64)] = &[
     ("Last 6 Hours", 6),
     ("Last 24 Hours", 24),
@@ -610,10 +607,33 @@ mod imp {
             }
         }
 
+        fn active_model_choices(&self) -> &'static [(&'static str, &'static str)] {
+            self.state
+                .backend
+                .map(BackendKind::model_choices)
+                .unwrap_or(&[])
+        }
+
         fn selected_model_index(&self) -> usize {
-            MODELS
+            let current = if self.state.model == "default" {
+                ""
+            } else {
+                self.state.model.as_str()
+            };
+            self.active_model_choices()
                 .iter()
-                .position(|(_, id)| *id == self.state.model)
+                .position(|(_, id)| *id == current)
+                .unwrap_or(0)
+        }
+
+        fn selected_backend_index(&self) -> usize {
+            let Some(active) = self.state.backend else {
+                return 0;
+            };
+            self.state
+                .available_backends
+                .iter()
+                .position(|&b| b == active)
                 .unwrap_or(0)
         }
 
@@ -696,10 +716,27 @@ mod imp {
                 Mode::Ptt => "Push-to-Talk Only".into(),
                 Mode::Open => "Open Mic".into(),
             };
-            let mut desc = format!(
-                "{mode_str} · Model: {} · Plexa: {} sessions · Updates: {} · Keep Awake: {}",
-                self.state.model, self.state.sessions_count, updates, awake
-            );
+            let backend_label = self
+                .state
+                .backend
+                .map(BackendKind::display_name)
+                .unwrap_or("No AI CLI detected");
+            let model_disp = if self.state.model.trim().is_empty() {
+                "default"
+            } else {
+                self.state.model.as_str()
+            };
+            let mut desc = if self.state.plexa_enabled {
+                format!(
+                    "{mode_str} · {backend_label} ({model_disp}) · Plexa: {} sessions · Updates: {} · Keep Awake: {}",
+                    self.state.sessions_count, updates, awake
+                )
+            } else {
+                format!(
+                    "{mode_str} · {backend_label} ({model_disp}) · Standalone · Keep Awake: {}",
+                    awake
+                )
+            };
             if self.state.aec_available {
                 desc.push_str(&format!(" · AEC: {aec}"));
             }
@@ -853,19 +890,21 @@ mod imp {
                 }
                 .into(),
             );
-            items.push(
-                CheckmarkItem {
-                    label: "Mute Auto-Updates".into(),
-                    checked: self.state.updates_muted,
-                    activate: Box::new(|this: &mut Self| {
-                        let next = !this.state.updates_muted;
-                        this.state.updates_muted = next;
-                        this.emit(TrayCommand::SetUpdatesMuted(next));
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
+            if self.state.plexa_enabled {
+                items.push(
+                    CheckmarkItem {
+                        label: "Mute Auto-Updates".into(),
+                        checked: self.state.updates_muted,
+                        activate: Box::new(|this: &mut Self| {
+                            let next = !this.state.updates_muted;
+                            this.state.updates_muted = next;
+                            this.emit(TrayCommand::SetUpdatesMuted(next));
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
             items.push(
                 CheckmarkItem {
                     label: "Mute Voice Replies (Silent)".into(),
@@ -1004,126 +1043,187 @@ mod imp {
                 .into(),
             );
 
-            items.push(
-                SubMenu {
-                    label: "Plexa Watch Mode".into(),
-                    submenu: vec![
-                        RadioGroup {
-                            selected: if self.state.updates_muted {
-                                2
-                            } else {
-                                match self.state.update_scope {
-                                    UpdateScope::All => 0,
-                                    UpdateScope::Touched => 1,
-                                }
-                            },
-                            select: Box::new(|this: &mut Self, idx| match idx {
-                                0 => {
-                                    this.state.updates_muted = false;
-                                    this.state.update_scope = UpdateScope::All;
-                                    this.emit(TrayCommand::SetUpdatesMuted(false));
-                                    this.emit(TrayCommand::SetUpdateScope(UpdateScope::All));
-                                }
-                                1 => {
-                                    this.state.updates_muted = false;
-                                    this.state.update_scope = UpdateScope::Touched;
-                                    this.emit(TrayCommand::SetUpdatesMuted(false));
-                                    this.emit(TrayCommand::SetUpdateScope(UpdateScope::Touched));
-                                }
-                                _ => {
-                                    this.state.updates_muted = true;
-                                    this.emit(TrayCommand::SetUpdatesMuted(true));
-                                }
-                            }),
-                            options: vec![
-                                RadioItem {
-                                    label: "All Sessions (Finished, Questions, Errors)".into(),
-                                    ..Default::default()
+            if self.state.plexa_enabled {
+                items.push(
+                    SubMenu {
+                        label: "Plexa Watch Mode".into(),
+                        submenu: vec![
+                            RadioGroup {
+                                selected: if self.state.updates_muted {
+                                    2
+                                } else {
+                                    match self.state.update_scope {
+                                        UpdateScope::All => 0,
+                                        UpdateScope::Touched => 1,
+                                    }
                                 },
-                                RadioItem {
-                                    label: "Only Sessions I Talked To".into(),
-                                    ..Default::default()
-                                },
-                                RadioItem {
-                                    label: "Quiet (On-Demand Only)".into(),
-                                    ..Default::default()
-                                },
-                            ],
-                        }
-                        .into(),
-                    ],
-                    ..Default::default()
-                }
-                .into(),
-            );
+                                select: Box::new(|this: &mut Self, idx| match idx {
+                                    0 => {
+                                        this.state.updates_muted = false;
+                                        this.state.update_scope = UpdateScope::All;
+                                        this.emit(TrayCommand::SetUpdatesMuted(false));
+                                        this.emit(TrayCommand::SetUpdateScope(UpdateScope::All));
+                                    }
+                                    1 => {
+                                        this.state.updates_muted = false;
+                                        this.state.update_scope = UpdateScope::Touched;
+                                        this.emit(TrayCommand::SetUpdatesMuted(false));
+                                        this.emit(TrayCommand::SetUpdateScope(UpdateScope::Touched));
+                                    }
+                                    _ => {
+                                        this.state.updates_muted = true;
+                                        this.emit(TrayCommand::SetUpdatesMuted(true));
+                                    }
+                                }),
+                                options: vec![
+                                    RadioItem {
+                                        label: "All Sessions (Finished, Questions, Errors)".into(),
+                                        ..Default::default()
+                                    },
+                                    RadioItem {
+                                        label: "Only Sessions I Talked To".into(),
+                                        ..Default::default()
+                                    },
+                                    RadioItem {
+                                        label: "Quiet (On-Demand Only)".into(),
+                                        ..Default::default()
+                                    },
+                                ],
+                            }
+                            .into(),
+                        ],
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
 
-            items.push(
-                SubMenu {
-                    label: format!("Operator Model ({})", self.state.model),
-                    submenu: vec![
-                        RadioGroup {
-                            selected: self.selected_model_index(),
-                            select: Box::new(|this: &mut Self, idx| {
-                                if let Some((_, id)) = MODELS.get(idx) {
-                                    this.state.model = (*id).to_owned();
-                                    this.emit(TrayCommand::SetModel((*id).to_owned()));
-                                }
-                            }),
-                            options: MODELS
-                                .iter()
-                                .map(|(label, _)| RadioItem {
-                                    label: (*label).to_owned(),
-                                    ..Default::default()
-                                })
-                                .collect(),
-                        }
-                        .into(),
-                    ],
-                    ..Default::default()
-                }
-                .into(),
-            );
+            if !self.state.available_backends.is_empty() {
+                let active_label = self
+                    .state
+                    .backend
+                    .map(BackendKind::display_name)
+                    .unwrap_or("Auto");
+                items.push(
+                    SubMenu {
+                        label: format!("Assistant Backend ({active_label})"),
+                        submenu: vec![
+                            RadioGroup {
+                                selected: self.selected_backend_index(),
+                                select: Box::new(|this: &mut Self, idx| {
+                                    if let Some(&kind) = this.state.available_backends.get(idx) {
+                                        this.state.backend = Some(kind);
+                                        let def_model = kind.default_model();
+                                        this.state.model = if def_model.is_empty() {
+                                            "default".into()
+                                        } else {
+                                            def_model.to_owned()
+                                        };
+                                        this.emit(TrayCommand::SetBackend(kind));
+                                    }
+                                }),
+                                options: self
+                                    .state
+                                    .available_backends
+                                    .iter()
+                                    .map(|b| RadioItem {
+                                        label: b.display_name().to_owned(),
+                                        ..Default::default()
+                                    })
+                                    .collect(),
+                            }
+                            .into(),
+                        ],
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
 
-            items.push(
-                SubMenu {
-                    label: "Stale Session Filter".into(),
-                    submenu: vec![
-                        RadioGroup {
-                            selected: self.selected_stale_index(),
-                            select: Box::new(|this: &mut Self, idx| {
-                                if let Some((_, hours)) = STALE_OPTIONS.get(idx) {
-                                    this.state.stale_hours = *hours;
-                                    this.emit(TrayCommand::SetStaleHours(*hours));
-                                }
-                            }),
-                            options: STALE_OPTIONS
-                                .iter()
-                                .map(|(label, _)| RadioItem {
-                                    label: (*label).to_owned(),
-                                    ..Default::default()
-                                })
-                                .collect(),
-                        }
-                        .into(),
-                    ],
-                    ..Default::default()
-                }
-                .into(),
-            );
+            let model_choices = self.active_model_choices();
+            if !model_choices.is_empty() {
+                let model_disp = if self.state.model.trim().is_empty() {
+                    "default"
+                } else {
+                    self.state.model.as_str()
+                };
+                items.push(
+                    SubMenu {
+                        label: format!("Assistant Model ({model_disp})"),
+                        submenu: vec![
+                            RadioGroup {
+                                selected: self.selected_model_index(),
+                                select: Box::new(|this: &mut Self, idx| {
+                                    let choices = this.active_model_choices();
+                                    if let Some((_, id)) = choices.get(idx) {
+                                        this.state.model = if id.is_empty() {
+                                            "default".into()
+                                        } else {
+                                            (*id).to_owned()
+                                        };
+                                        this.emit(TrayCommand::SetModel((*id).to_owned()));
+                                    }
+                                }),
+                                options: model_choices
+                                    .iter()
+                                    .map(|(label, _)| RadioItem {
+                                        label: (*label).to_owned(),
+                                        ..Default::default()
+                                    })
+                                    .collect(),
+                            }
+                            .into(),
+                        ],
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+
+            if self.state.plexa_enabled {
+                items.push(
+                    SubMenu {
+                        label: "Stale Session Filter".into(),
+                        submenu: vec![
+                            RadioGroup {
+                                selected: self.selected_stale_index(),
+                                select: Box::new(|this: &mut Self, idx| {
+                                    if let Some((_, hours)) = STALE_OPTIONS.get(idx) {
+                                        this.state.stale_hours = *hours;
+                                        this.emit(TrayCommand::SetStaleHours(*hours));
+                                    }
+                                }),
+                                options: STALE_OPTIONS
+                                    .iter()
+                                    .map(|(label, _)| RadioItem {
+                                        label: (*label).to_owned(),
+                                        ..Default::default()
+                                    })
+                                    .collect(),
+                            }
+                            .into(),
+                        ],
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
 
             items.push(MenuItem::Separator);
 
-            items.push(
-                StandardItem {
-                    label: "Refresh Plexa Hotwords".into(),
-                    icon_name: "view-refresh".into(),
-                    activate: Box::new(|this: &mut Self| {
-                        this.emit(TrayCommand::RefreshHotwords);
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
+            if self.state.plexa_enabled {
+                items.push(
+                    StandardItem {
+                        label: "Refresh Plexa Hotwords".into(),
+                        icon_name: "view-refresh".into(),
+                        activate: Box::new(|this: &mut Self| {
+                            this.emit(TrayCommand::RefreshHotwords);
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
             if self.state.unresolved_count > 0 {
                 items.push(
                     StandardItem {
@@ -1260,6 +1360,9 @@ mod imp {
                 aec_available: true,
                 wake_reply: true,
                 dry_run: false,
+                plexa_enabled: true,
+                backend: Some(BackendKind::Agy),
+                available_backends: vec![BackendKind::Agy, BackendKind::Claude],
                 update_scope: UpdateScope::All,
                 model: "gemini-helium-low".into(),
                 stale_hours: 24,
@@ -1364,6 +1467,7 @@ mod imp {
     const MF_STRING: u32 = 0x0000_0000;
     const MF_GRAYED: u32 = 0x0000_0001;
     const MF_CHECKED: u32 = 0x0000_0008;
+    const MF_POPUP: u32 = 0x0000_0010;
     const MF_SEPARATOR: u32 = 0x0000_0800;
     const TPM_RIGHTALIGN: u32 = 0x0008;
     const TPM_BOTTOMALIGN: u32 = 0x0020;
@@ -1383,6 +1487,8 @@ mod imp {
     const ID_QUIT: usize = 1009;
     const ID_CUE: usize = 1010;
     const ID_DISMISS_UNRESOLVED: usize = 1011;
+    const ID_BACKEND_BASE: usize = 2000;
+    const ID_MODEL_BASE: usize = 3000;
 
     #[repr(C)]
     struct Point {
@@ -1722,6 +1828,19 @@ mod imp {
             }
             let title = wide_null(&tooltip_for(&state));
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, title.as_ptr());
+            let assistant_line = match state.backend {
+                Some(kind) => {
+                    let m = if state.model.trim().is_empty() {
+                        "default"
+                    } else {
+                        state.model.as_str()
+                    };
+                    format!("Assistant: {} ({m})", kind.display_name())
+                }
+                None => "Assistant: No AI CLI found (install Claude Code / Codex / OpenCode)".into(),
+            };
+            let assistant_w = wide_null(&assistant_line);
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, assistant_w.as_ptr());
             let key = wide_null("Gray=Standby | Green=Talk Now | Amber=Think | Blue=Speak");
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, key.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
@@ -1738,13 +1857,15 @@ mod imp {
                 mute_w.as_ptr(),
             );
 
-            let upd_mute_w = wide_null("Mute Auto-Updates");
-            AppendMenuW(
-                menu,
-                MF_STRING | if state.updates_muted { MF_CHECKED } else { 0 },
-                ID_UPDATES_MUTE,
-                upd_mute_w.as_ptr(),
-            );
+            if state.plexa_enabled {
+                let upd_mute_w = wide_null("Mute Auto-Updates");
+                AppendMenuW(
+                    menu,
+                    MF_STRING | if state.updates_muted { MF_CHECKED } else { 0 },
+                    ID_UPDATES_MUTE,
+                    upd_mute_w.as_ptr(),
+                );
+            }
 
             let tts_w = wide_null("Mute Voice Replies");
             AppendMenuW(
@@ -1787,6 +1908,44 @@ mod imp {
                 ptt_w.as_ptr(),
             );
 
+            let mut submenus_to_destroy: Vec<*mut c_void> = Vec::new();
+            if !state.available_backends.is_empty() {
+                let sub = CreatePopupMenu();
+                if !sub.is_null() {
+                    for (idx, &kind) in state.available_backends.iter().enumerate() {
+                        let label_w = wide_null(kind.display_name());
+                        let checked = if state.backend == Some(kind) {
+                            MF_CHECKED
+                        } else {
+                            0
+                        };
+                        AppendMenuW(sub, MF_STRING | checked, ID_BACKEND_BASE + idx, label_w.as_ptr());
+                    }
+                    let sub_title = wide_null("Assistant Backend");
+                    AppendMenuW(menu, MF_POPUP, sub as usize, sub_title.as_ptr());
+                    submenus_to_destroy.push(sub);
+                }
+            }
+            let model_choices = state.backend.map(BackendKind::model_choices).unwrap_or(&[]);
+            if !model_choices.is_empty() {
+                let sub = CreatePopupMenu();
+                if !sub.is_null() {
+                    let current = if state.model == "default" {
+                        ""
+                    } else {
+                        state.model.as_str()
+                    };
+                    for (idx, (label, id)) in model_choices.iter().enumerate() {
+                        let label_w = wide_null(label);
+                        let checked = if *id == current { MF_CHECKED } else { 0 };
+                        AppendMenuW(sub, MF_STRING | checked, ID_MODEL_BASE + idx, label_w.as_ptr());
+                    }
+                    let sub_title = wide_null("Assistant Model");
+                    AppendMenuW(menu, MF_POPUP, sub as usize, sub_title.as_ptr());
+                    submenus_to_destroy.push(sub);
+                }
+            }
+
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
             if state.unresolved_count > 0 {
@@ -1823,6 +1982,8 @@ mod imp {
                 hwnd,
                 ptr::null(),
             ) as usize;
+            // DestroyMenu destroys attached submenus automatically; drop vec without double-free.
+            drop(submenus_to_destroy);
             DestroyMenu(menu);
 
             match cmd {
@@ -1895,6 +2056,34 @@ mod imp {
                 ID_QUIT => {
                     shared.stop_flag.store(true, Ordering::Release);
                     let _ = shared.tx.send(TrayCommand::Quit);
+                }
+                c if (ID_BACKEND_BASE..ID_BACKEND_BASE + 32).contains(&c) => {
+                    let idx = c - ID_BACKEND_BASE;
+                    if let Some(&kind) = state.available_backends.get(idx) {
+                        let def_model = kind.default_model();
+                        if let Ok(mut g) = shared.state.lock() {
+                            g.backend = Some(kind);
+                            g.model = if def_model.is_empty() {
+                                "default".into()
+                            } else {
+                                def_model.to_owned()
+                            };
+                        }
+                        let _ = shared.tx.send(TrayCommand::SetBackend(kind));
+                    }
+                }
+                c if (ID_MODEL_BASE..ID_MODEL_BASE + 64).contains(&c) => {
+                    let idx = c - ID_MODEL_BASE;
+                    if let Some((_, id)) = model_choices.get(idx) {
+                        if let Ok(mut g) = shared.state.lock() {
+                            g.model = if id.is_empty() {
+                                "default".into()
+                            } else {
+                                (*id).to_owned()
+                            };
+                        }
+                        let _ = shared.tx.send(TrayCommand::SetModel((*id).to_owned()));
+                    }
                 }
                 _ => {}
             }

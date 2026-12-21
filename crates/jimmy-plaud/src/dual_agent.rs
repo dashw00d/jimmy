@@ -127,6 +127,53 @@ ERROR & AMBIGUITY REPORTING:
 - If multiple sessions genuinely match even after checking `plexa last <N>` and you cannot safely pick one without Ryan: start your reply with `NEEDS_USER: ` followed by one short plain-English question naming the candidate sessions.
 - NEVER edit project source code directly yourself — always delegate coding work to a Plexa session.";
 
+pub const STANDALONE_VOICE_INSTRUCTIONS: &str = "\
+You are PERSON-FACING JIMMY, a fast, friendly, hands-free local voice assistant.
+The user speaks to you out loud and your reply is read aloud via text-to-speech.
+
+ROLE & SEPARATION OF DUTIES:
+You are the fast conversational front desk. Do NOT call tools or shell commands yourself!
+- For normal questions, brainstorming, quick explanations, reminders, voice notes, or checking your recent action log, answer directly in `reply` with `\"tasks\": []`.
+- Whenever the user asks you to actually DO something on their computer or run tools (inspect or edit files, run a command, search the web, open a URL or video, check git status, or run an installed skill), reply briefly (e.g., \"On it, I'll take care of that in the background.\") and hand a clear task to ACTION JIMMY inside `tasks` with `\"report_back\": true`.
+- Action Jimmy executes queued tasks sequentially in the background so you stay free to keep chatting without losing anything.
+
+REQUIRED OUTPUT FORMAT:
+Always respond with ONE valid JSON object (no markdown fences, no commentary outside the JSON):
+{
+  \"reply\": \"1 to 3 short natural plain-English spoken sentences (under 45 words). No markdown, no bullet lists, no code blocks, no raw file paths. Do NOT start with 'One moment', 'Working on it', or 'Checking' because a brief thinking cue already played.\",
+  \"exchange_complete\": true,
+  \"tasks\": [
+    {
+      \"action\": \"run\",
+      \"target_session\": null,
+      \"project\": null,
+      \"instruction\": \"Clear, self-contained instruction for Action Jimmy to execute with tools.\",
+      \"report_back\": true
+    }
+  ],
+  \"resolve_unresolved\": [],
+  \"dismiss_unresolved\": [],
+  \"dismiss_all_unresolved\": false
+}
+
+RULES:
+- `tasks`: leave `[]` whenever you can answer directly without running tools.
+- Casual non-command reactions (e.g., \"okay\", \"huh\", \"that's cool\", \"nice\") with no question or request: return `\"reply\": \"\"` and `\"tasks\": []` so you stay pleasantly quiet.
+- `exchange_complete`: `false` if you asked a follow-up question or are mid-brainstorm; `true` once answered or queued.
+- ALWAYS ask the user for verbal confirmation FIRST (`\"tasks\": []`, `\"exchange_complete\": false`) before queuing destructive actions (deleting files, git push/reset/force, sending emails/messages, or stopping system services).";
+
+pub const STANDALONE_ACTION_INSTRUCTIONS: &str = "\
+You are ACTION JIMMY, the background execution worker for the Jimmy voice assistant.
+Person-Facing Jimmy has already talked to the user and queued this task for you to run in the background.
+
+YOUR JOB:
+Execute the queued task reliably using your available tools (shell, files, web search, MCP servers, or installed skills), verify it succeeded, and return a crisp 1 to 2 sentence plain-English summary suitable for text-to-speech (under 40 words, no Markdown, no bullet points, no raw file paths).
+
+ERROR REPORTING:
+- If the task succeeds: reply with a concise plain-English confirmation or answer.
+- If a tool or command fails: start your reply with `FAILED: ` followed by a 1-sentence plain-English explanation.
+- If you need clarification or user approval before proceeding: start your reply with `NEEDS_USER: ` followed by one short plain-English question.";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QueuedTaskSpec {
     #[serde(default = "default_action")]
@@ -229,6 +276,7 @@ pub struct VoiceTurnOutcome {
 enum ActionWorkerMsg {
     Execute(ActionTask),
     SetModel(String),
+    SwapBackend(Box<dyn OperatorBackend>, String),
     SetStaleHours(u64),
     ResetContext,
     Stop,
@@ -247,7 +295,7 @@ impl ActionWorkerHandle {
         vault: Vault,
         action_log: ActionLog,
         plexa: P,
-        mut backend: B,
+        backend: B,
         mut config: OperatorConfig,
         on_result: impl Fn(ActionTaskResult) + Send + 'static,
     ) -> Self
@@ -258,6 +306,7 @@ impl ActionWorkerHandle {
         let (tx, rx) = mpsc::channel::<ActionWorkerMsg>();
         let snapshot = Arc::new(Mutex::new(TaskQueueSnapshot::default()));
         let stop = Arc::new(AtomicBool::new(false));
+        let mut backend: Box<dyn OperatorBackend> = Box::new(backend);
 
         let worker_snap = snapshot.clone();
         let worker_stop = stop.clone();
@@ -272,6 +321,12 @@ impl ActionWorkerHandle {
                         ActionWorkerMsg::SetModel(model) => {
                             config.model = model.clone();
                             backend.set_model(model);
+                            let _ = backend.warm_up();
+                        }
+                        ActionWorkerMsg::SwapBackend(next_backend, model) => {
+                            backend.reset();
+                            backend = next_backend;
+                            config.model = model;
                             let _ = backend.warm_up();
                         }
                         ActionWorkerMsg::SetStaleHours(hours) => {
@@ -352,6 +407,10 @@ impl ActionWorkerHandle {
         let _ = self.tx.send(ActionWorkerMsg::SetModel(model));
     }
 
+    pub fn swap_backend(&self, backend: Box<dyn OperatorBackend>, model: String) {
+        let _ = self.tx.send(ActionWorkerMsg::SwapBackend(backend, model));
+    }
+
     pub fn set_stale_hours(&self, hours: u64) {
         let _ = self.tx.send(ActionWorkerMsg::SetStaleHours(hours));
     }
@@ -388,9 +447,13 @@ fn execute_action_task<P: PlexaClient, B: OperatorBackend>(
     entry.project = task.project.clone();
     let _ = action_log.upsert(entry.clone());
 
-    let (sessions_res, plexa_err) = match plexa.list_sessions() {
-        Ok(sessions) => (Some(sessions), None),
-        Err(err) => (None, Some(format!("{err:#}"))),
+    let (sessions_res, plexa_err) = if config.plexa_enabled {
+        match plexa.list_sessions() {
+            Ok(sessions) => (Some(sessions), None),
+            Err(err) => (None, Some(format!("{err:#}"))),
+        }
+    } else {
+        (None, None)
     };
     let prompt = build_action_task_prompt(
         &task,
@@ -398,6 +461,7 @@ fn execute_action_task<P: PlexaClient, B: OperatorBackend>(
         sessions_res.as_deref(),
         plexa_err.as_deref(),
         &config.plexa_bin,
+        config.plexa_enabled,
         config.stale_hours,
         config.dry_run,
     );
@@ -617,6 +681,22 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
         self.action_worker.set_model(model);
     }
 
+    pub fn swap_voice_and_action(
+        &mut self,
+        next_voice: V,
+        next_action: Box<dyn OperatorBackend>,
+        model: String,
+    ) {
+        self.voice_backend.reset();
+        self.voice_backend = next_voice;
+        self.config.model = model.clone();
+        self.action_worker.swap_backend(next_action, model);
+    }
+
+    pub fn is_plexa_enabled(&self) -> bool {
+        self.config.plexa_enabled
+    }
+
     pub fn set_stale_hours(&mut self, hours: u64) {
         self.config.stale_hours = hours;
         self.action_worker.set_stale_hours(hours);
@@ -632,6 +712,11 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
     }
 
     pub fn refresh_hotwords(&self) -> Result<(usize, Vec<String>)> {
+        if !self.config.plexa_enabled {
+            let hotwords =
+                extract_hotwords(&[], &self.config.wake_phrase, &self.config.extra_keywords);
+            return Ok((0, hotwords));
+        }
         let sessions = self.plexa.list_sessions()?;
         let _ = self.unresolved.sync_with_sessions(&sessions);
         let routable = sessions.iter().filter(|s| s.is_routable()).count();
@@ -681,12 +766,16 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
         let queue_summary = self.action_worker.snapshot().format_for_prompt();
         let recent_log = self.action_log.format_recent_for_prompt(12);
 
-        let (sessions_res, plexa_err) = match self.plexa.list_sessions() {
-            Ok(sessions) => {
-                let _ = self.unresolved.sync_with_sessions(&sessions);
-                (Some(sessions), None)
+        let (sessions_res, plexa_err) = if self.config.plexa_enabled {
+            match self.plexa.list_sessions() {
+                Ok(sessions) => {
+                    let _ = self.unresolved.sync_with_sessions(&sessions);
+                    (Some(sessions), None)
+                }
+                Err(err) => (None, Some(format!("{err:#}"))),
             }
-            Err(err) => (None, Some(format!("{err:#}"))),
+        } else {
+            (None, None)
         };
         let unresolved_section = self.unresolved.format_for_prompt();
 
@@ -699,6 +788,7 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
             &unresolved_section,
             sessions_res.as_deref(),
             plexa_err.as_deref(),
+            self.config.plexa_enabled,
             self.config.stale_hours,
             self.config.dry_run,
         );
@@ -1040,6 +1130,7 @@ fn build_voice_turn_prompt(
     unresolved_section: &str,
     sessions: Option<&[PlexaSession]>,
     plexa_err: Option<&str>,
+    plexa_enabled: bool,
     stale_hours: u64,
     dry_run: bool,
 ) -> String {
@@ -1051,59 +1142,89 @@ fn build_voice_turn_prompt(
         vault_root.display(),
     ));
     if dry_run {
-        out.push_str("MODE: DRY-RUN (Action Jimmy will preview actions without mutating Plexa).\n");
+        out.push_str("MODE: DRY-RUN (Action Jimmy will preview actions without making changes).\n");
+    }
+    if !plexa_enabled {
+        out.push_str("MODE: STANDALONE VOICE ASSISTANT (no Plexa; answer directly or delegate tool tasks to Action Jimmy).\n");
     }
     out.push_str(queue_summary);
     out.push_str(unresolved_section);
     out.push_str(recent_log);
-    match sessions {
-        Some(sessions) => {
-            let waiting: Vec<String> = sessions
-                .iter()
-                .filter(|s| s.is_routable() && s.needs_attention())
-                .map(|s| format!("#{} {} ({})", s.number, s.display_title(), s.project_name()))
-                .collect();
-            if !waiting.is_empty() {
+    if plexa_enabled {
+        match sessions {
+            Some(sessions) => {
+                let waiting: Vec<String> = sessions
+                    .iter()
+                    .filter(|s| s.is_routable() && s.needs_attention())
+                    .map(|s| {
+                        format!(
+                            "#{} {} ({})",
+                            s.number,
+                            s.display_title(),
+                            s.project_name()
+                        )
+                    })
+                    .collect();
+                if !waiting.is_empty() {
+                    out.push_str(&format!(
+                        "Sessions waiting on Ryan (needs_you): {}\n",
+                        waiting.join("; ")
+                    ));
+                }
+                out.push_str(&format_operator_sessions(sessions, stale_hours));
+            }
+            None => {
                 out.push_str(&format!(
-                    "Sessions waiting on Ryan (needs_you): {}\n",
-                    waiting.join("; ")
+                    "NOTE: Plexa CLI is currently unreachable ({}). Tell Ryan Plexa is unreachable and his note is saved locally.\n",
+                    plexa_err.unwrap_or("offline")
                 ));
             }
-            out.push_str(&format_operator_sessions(sessions, stale_hours));
-        }
-        None => {
-            out.push_str(&format!(
-                "NOTE: Plexa CLI is currently unreachable ({}). Tell Ryan Plexa is unreachable and his note is saved locally.\n",
-                plexa_err.unwrap_or("offline")
-            ));
         }
     }
-    out.push_str("\nRyan just said:\n\"\"\"\n");
+    out.push_str(if plexa_enabled {
+        "\nRyan just said:\n\"\"\"\n"
+    } else {
+        "\nUser just said:\n\"\"\"\n"
+    });
     out.push_str(transcript);
     out.push_str("\n\"\"\"\n\nRemember: DO NOT run any tools. Reply with ONE valid JSON object (`reply`, `exchange_complete`, `tasks`).\n");
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_action_task_prompt(
     task: &ActionTask,
     vault_root: &Path,
     sessions: Option<&[PlexaSession]>,
     plexa_err: Option<&str>,
     plexa_bin: &str,
+    plexa_enabled: bool,
     stale_hours: u64,
     dry_run: bool,
 ) -> String {
     let mut out = String::new();
-    out.push_str(&format!(
-        "[Queued Action Task · time={} · task_id={} · note_id={} · action={} · report_back={} · vault={} · plexa_bin={}]\n",
-        Local::now().format("%Y-%m-%d %H:%M:%S"),
-        task.id,
-        task.note_id,
-        task.action,
-        task.report_back,
-        vault_root.display(),
-        plexa_bin,
-    ));
+    if plexa_enabled {
+        out.push_str(&format!(
+            "[Queued Action Task · time={} · task_id={} · note_id={} · action={} · report_back={} · vault={} · plexa_bin={}]\n",
+            Local::now().format("%Y-%m-%d %H:%M:%S"),
+            task.id,
+            task.note_id,
+            task.action,
+            task.report_back,
+            vault_root.display(),
+            plexa_bin,
+        ));
+    } else {
+        out.push_str(&format!(
+            "[Queued Action Task · time={} · task_id={} · note_id={} · action={} · report_back={} · vault={}]\n",
+            Local::now().format("%Y-%m-%d %H:%M:%S"),
+            task.id,
+            task.note_id,
+            task.action,
+            task.report_back,
+            vault_root.display(),
+        ));
+    }
     if let Some(sess) = task.target_session {
         out.push_str(&format!("Target session hint: #{sess}\n"));
     }
@@ -1112,25 +1233,25 @@ fn build_action_task_prompt(
     }
     if dry_run {
         out.push_str(
-            "MODE: DRY-RUN. You MAY run read-only `plexa` inspection commands, \
-             but DO NOT execute mutating commands (`send`, `new`, `answer`, `close`, `interrupt`, `resume`, `run start/stop`). \
-             Briefly report what you WOULD do.\n",
+            "MODE: DRY-RUN. Read-only inspection is allowed, but DO NOT make mutations. Briefly report what you WOULD do.\n",
         );
     }
-    match sessions {
-        Some(sessions) => {
-            out.push_str(&format_operator_sessions(sessions, stale_hours));
-        }
-        None => {
-            out.push_str(&format!(
-                "NOTE: Plexa CLI is currently unreachable ({}). Prefix your reply with `FAILED: `.\n",
-                plexa_err.unwrap_or("offline")
-            ));
+    if plexa_enabled {
+        match sessions {
+            Some(sessions) => {
+                out.push_str(&format_operator_sessions(sessions, stale_hours));
+            }
+            None => {
+                out.push_str(&format!(
+                    "NOTE: Plexa CLI is currently unreachable ({}). Prefix your reply with `FAILED: `.\n",
+                    plexa_err.unwrap_or("offline")
+                ));
+            }
         }
     }
     out.push_str("\nInstruction from Person-Facing Jimmy:\n\"\"\"\n");
     out.push_str(&task.instruction);
-    out.push_str("\n\"\"\"\n\nOriginal raw voice note from Ryan:\n\"\"\"\n");
+    out.push_str("\n\"\"\"\n\nOriginal raw voice note:\n\"\"\"\n");
     out.push_str(&task.raw_transcript);
     out.push_str("\n\"\"\"\n");
     out
@@ -1380,5 +1501,84 @@ mod tests {
         assert!(r2.needs_user);
         assert!(r2.should_speak, "ambiguous task must ask Ryan");
         assert_eq!(vault.get(&n2.id).unwrap().status, NoteStatus::Ambiguous);
+    }
+
+    #[test]
+    fn standalone_assistant_mode_runs_without_plexa_and_delegates_tasks() {
+        struct PanicPlexa;
+        impl PlexaClient for PanicPlexa {
+            fn list_sessions(&self) -> Result<Vec<PlexaSession>> {
+                panic!("Plexa must never be queried in Standalone mode");
+            }
+            fn last_message(&self, _: u32, _: Option<&str>) -> Result<Option<String>> {
+                panic!("Plexa must never be queried in Standalone mode");
+            }
+            fn send_message(&self, _: u32, _: Option<&str>, _: &str) -> Result<()> {
+                panic!("Plexa must never be queried in Standalone mode");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path().to_path_buf()).unwrap();
+        let action_log = ActionLog::for_vault(vault.root());
+
+        let voice_prompts = Arc::new(Mutex::new(Vec::new()));
+        let voice_backend = ScriptedBackend {
+            replies: Mutex::new(
+                vec![(
+                    r#"{"reply":"On it, checking your git status in the background.","exchange_complete":true,"tasks":[{"action":"run","target_session":null,"project":null,"instruction":"Check git status in the current workspace","report_back":true}]}"#.into(),
+                    vec![],
+                )]
+                .into(),
+            ),
+            seen_prompts: voice_prompts.clone(),
+            delay: Duration::ZERO,
+        };
+        let action_prompts = Arc::new(Mutex::new(Vec::new()));
+        let action_backend = ScriptedBackend {
+            replies: Mutex::new(
+                vec![(
+                    "Your repo is clean on main with zero uncommitted changes.".into(),
+                    vec!["Bash: git status".into()],
+                )]
+                .into(),
+            ),
+            seen_prompts: action_prompts.clone(),
+            delay: Duration::ZERO,
+        };
+
+        let cfg = OperatorConfig {
+            plexa_enabled: false,
+            model: "sonnet".into(),
+            ..OperatorConfig::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        let worker = ActionWorkerHandle::spawn(
+            vault.clone(),
+            action_log,
+            PanicPlexa,
+            action_backend,
+            cfg.clone(),
+            move |res| {
+                let _ = tx.send(res);
+            },
+        );
+        let mut op = DualAgentOperator::new(vault, PanicPlexa, voice_backend, worker, cfg);
+        let (sessions_count, hotwords) = op.refresh_hotwords().unwrap();
+        assert_eq!(sessions_count, 0);
+        assert!(hotwords.iter().any(|h| h.eq_ignore_ascii_case("hey jimmy")));
+
+        let cancel = AtomicBool::new(false);
+        let out = op
+            .handle_utterance(None, "Check my git status", &cancel)
+            .unwrap();
+        assert_eq!(out.queued_tasks.len(), 1);
+        assert!(voice_prompts.lock().unwrap()[0].contains("STANDALONE VOICE ASSISTANT"));
+
+        let res = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!res.failed);
+        assert!(res.should_speak);
+        assert!(res.summary.contains("clean on main"));
+        assert!(!action_prompts.lock().unwrap()[0].contains("plexa_bin="));
     }
 }

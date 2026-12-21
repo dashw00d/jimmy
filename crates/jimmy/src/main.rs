@@ -182,8 +182,8 @@ impl Options {
 #[derive(Parser)]
 #[command(
     version,
-    about = "Local speech recognition, synthesis, and wake detection",
-    after_help = "Run `jimmy` with no command to talk to the first agent it finds (same as `jimmy talk`)."
+    about = "Local speech recognition, synthesis, wake detection, and zero-config AI voice assistant",
+    after_help = "Run `jimmy` with no command to launch the full zero-config voice assistant (auto-detects Plexa, Claude Code, Codex, OpenCode, or Agy)."
 )]
 struct Cli {
     #[command(flatten)]
@@ -313,11 +313,18 @@ fn run() -> Result<()> {
         voice: settings.voice.clone(),
         rate: settings.rate,
     };
-    let command = cli.command.unwrap_or(Command::Talk {
-        agent: std::env::var("JIMMY_AGENT").ok(),
-        model: std::env::var("JIMMY_AGENT_MODEL").ok(),
-        api_key: std::env::var("JIMMY_API_KEY").ok(),
-        command: Vec::new(),
+    let command = cli.command.unwrap_or_else(|| {
+        let env_agent = std::env::var("JIMMY_AGENT").ok();
+        if options.agent.is_some() || env_agent.is_some() {
+            Command::Talk {
+                agent: env_agent,
+                model: std::env::var("JIMMY_AGENT_MODEL").ok(),
+                api_key: std::env::var("JIMMY_API_KEY").ok(),
+                command: Vec::new(),
+            }
+        } else {
+            Command::Plaud(plaud::PlaudArgs::default_zero_config())
+        }
     });
     match command {
         Command::Plaud(args) => {
@@ -342,12 +349,52 @@ fn run() -> Result<()> {
                 plaud_settings.wake_reply = false;
             }
             let vault = plaud::resolve_vault(args.notes_dir, options.notes_dir)?;
-            let router_model =
-                plaud::resolve_router_model(args.router_model, options.router_model);
+            let detected_env = jimmy_plaud::DetectedEnvironment::probe();
+            let saved_prefs = plaud::load_assistant_prefs();
+            let explicit_backend = args
+                .backend
+                .as_deref()
+                .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("auto"))
+                .map(|raw| {
+                    jimmy_plaud::BackendKind::parse(raw).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Unknown --backend \"{raw}\" (expected: auto, agy, claude, codex, or opencode)"
+                        )
+                    })
+                })
+                .transpose()?;
+            let selected_backend =
+                detected_env.choose_backend(explicit_backend.or(saved_prefs.backend));
+            let plexa_enabled = detected_env.has_plexa();
+            let plexa_bin = detected_env
+                .plexa_bin
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "plexa".into());
+
+            let explicit_model = args
+                .router_model
+                .clone()
+                .or(options.router_model.clone())
+                .filter(|s| !s.trim().is_empty());
+            let saved_model = if selected_backend.as_ref().map(|b| b.kind) == saved_prefs.backend {
+                saved_prefs.model.filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            };
+            let router_model = explicit_model
+                .or(saved_model)
+                .unwrap_or_else(|| {
+                    selected_backend
+                        .as_ref()
+                        .map(|b| b.kind.default_model().to_owned())
+                        .unwrap_or_else(|| jimmy_plaud::DEFAULT_OPERATOR_MODEL.to_owned())
+                });
+
             let brain = if args.strict_router {
                 plaud::PlaudBrain::StrictRouter(Box::new(jimmy_plaud::PlaudEngine::new(
                     vault,
-                    jimmy_plaud::CliPlexaClient::default(),
+                    jimmy_plaud::CliPlexaClient::new(plexa_bin),
                     jimmy_plaud::AgyRouter::new(router_model),
                     jimmy_plaud::PlaudConfig {
                         confidence_threshold: args.confidence,
@@ -359,6 +406,8 @@ fn run() -> Result<()> {
             } else if args.single_agent {
                 let op_cfg = jimmy_plaud::OperatorConfig {
                     model: router_model.clone(),
+                    plexa_bin: plexa_bin.clone(),
+                    plexa_enabled,
                     dry_run: args.dry_run,
                     max_turns_per_process: args.max_operator_turns.max(1),
                     stale_hours: args.stale_hours,
@@ -367,20 +416,38 @@ fn run() -> Result<()> {
                     custom_instructions_file: args.instructions_file.clone(),
                     ..jimmy_plaud::OperatorConfig::default()
                 };
-                let backend = jimmy_plaud::AgyOperatorBackend::new(
-                    op_cfg.agy_bin.clone(),
-                    router_model,
-                    vault.root().to_path_buf(),
-                    op_cfg.max_turns_per_process,
-                    op_cfg.turn_timeout,
-                )
-                .with_custom_instructions(args.instructions_file.clone());
-                plaud::PlaudBrain::Operator(Box::new(jimmy_plaud::PlexaOperator::new(
-                    vault,
-                    jimmy_plaud::CliPlexaClient::default(),
-                    backend,
-                    op_cfg,
-                )))
+                let backend: Box<dyn jimmy_plaud::OperatorBackend> = match &selected_backend {
+                    Some(det) => jimmy_plaud::build_operator_backend(jimmy_plaud::BackendSpec {
+                        kind: det.kind,
+                        program: det.program.clone(),
+                        model: router_model,
+                        notes_dir: vault.root().to_path_buf(),
+                        cwd_name: ".operator-cwd".into(),
+                        system_instructions: if plexa_enabled {
+                            jimmy_plaud::operator::OPERATOR_INSTRUCTIONS.to_owned()
+                        } else {
+                            jimmy_plaud::STANDALONE_ACTION_INSTRUCTIONS.to_owned()
+                        },
+                        custom_instructions_file: args.instructions_file.clone(),
+                        max_turns: op_cfg.max_turns_per_process,
+                        timeout: op_cfg.turn_timeout,
+                        role: jimmy_plaud::BackendRole::Action,
+                    }),
+                    None => Box::new(jimmy_plaud::MissingCliBackend::new(
+                        "I didn't find Claude Code, Codex, OpenCode, or Agy installed yet. Install one of them and restart me to get started.",
+                    )),
+                };
+                plaud::PlaudBrain::Operator {
+                    op: Box::new(jimmy_plaud::PlexaOperator::new(
+                        vault,
+                        jimmy_plaud::CliPlexaClient::new(plexa_bin),
+                        backend,
+                        op_cfg,
+                    )),
+                    backend_kind: selected_backend.as_ref().map(|b| b.kind),
+                    available_backends: detected_env.backends.iter().map(|b| b.kind).collect(),
+                    plexa_enabled,
+                }
             } else {
                 let action_model = args
                     .action_model
@@ -389,6 +456,8 @@ fn run() -> Result<()> {
                     .unwrap_or_else(|| router_model.clone());
                 let op_cfg = jimmy_plaud::OperatorConfig {
                     model: router_model.clone(),
+                    plexa_bin,
+                    plexa_enabled,
                     dry_run: args.dry_run,
                     max_turns_per_process: args.max_operator_turns.max(1),
                     stale_hours: args.stale_hours,
@@ -400,6 +469,8 @@ fn run() -> Result<()> {
                 plaud::PlaudBrain::DualAgentInit(Box::new(plaud::DualAgentInit {
                     vault,
                     config: op_cfg,
+                    env: detected_env,
+                    backend: selected_backend,
                     voice_model: router_model,
                     action_model,
                     instructions_file: args.instructions_file.clone(),

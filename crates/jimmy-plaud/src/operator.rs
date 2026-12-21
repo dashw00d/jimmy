@@ -36,7 +36,7 @@ const DEFAULT_MAX_TURNS: u32 = 25;
 const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(90);
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
 
-const OPERATOR_INSTRUCTIONS: &str = "\
+pub const OPERATOR_INSTRUCTIONS: &str = "\
 You are Jimmy, Ryan's always-on 24/7 voice middleman, interpreter, and local Plaud operator for Plexa.
 Ryan talks to you from bed across the room or while gaming. Your reply is spoken aloud over speakers or headphones via TTS.
 
@@ -118,6 +118,9 @@ pub struct OperatorConfig {
     pub model: String,
     pub agy_bin: String,
     pub plexa_bin: String,
+    /// When `true` (Plexa detected), Jimmy acts as a Plexa session operator.
+    /// When `false` (no Plexa installed), Jimmy runs in Standalone Assistant mode.
+    pub plexa_enabled: bool,
     pub dry_run: bool,
     pub max_turns_per_process: u32,
     pub turn_timeout: Duration,
@@ -134,6 +137,7 @@ impl Default for OperatorConfig {
             model: DEFAULT_OPERATOR_MODEL.into(),
             agy_bin: env::var("JIMMY_AGY_BIN").unwrap_or_else(|_| "agy".into()),
             plexa_bin: env::var("JIMMY_PLEXA_BIN").unwrap_or_else(|_| "plexa".into()),
+            plexa_enabled: true,
             dry_run: false,
             max_turns_per_process: DEFAULT_MAX_TURNS,
             turn_timeout: DEFAULT_TURN_TIMEOUT,

@@ -12,14 +12,17 @@ use anyhow::{Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 use jimmy_plaud::{
     ACTION_AGENT_INSTRUCTIONS, ActionKind, ActionLog, ActionLogEntry, ActionStatus,
-    ActionTaskResult, ActionWorkerHandle, AgyOperatorBackend, AgyRouter, CliPlexaClient,
-    DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_OPERATOR_MODEL, DEFAULT_STALE_HOURS, DualAgentOperator,
-    NoteRecord, NoteStatus, OperatorConfig, PlaudConfig, PlaudEngine, PlexaClient, PlexaEventKind,
-    PlexaEventUpdate, PlexaEventWatcher, PlexaOperator, StreamCallbacks, UnresolvedTracker,
-    VOICE_AGENT_INSTRUCTIONS, Vault, extract_touched_sessions, looks_like_waiting_for_approval,
-    spawn_plexa_event_watcher,
+    ActionTaskResult, ActionWorkerHandle, AgyRouter, BackendKind, BackendRole, BackendSpec,
+    CliPlexaClient, DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_OPERATOR_MODEL, DEFAULT_STALE_HOURS,
+    DetectedBackend, DetectedEnvironment, DualAgentOperator, MissingCliBackend, NoteRecord,
+    NoteStatus, OperatorBackend, OperatorConfig, PlaudConfig, PlaudEngine, PlexaClient,
+    PlexaEventKind, PlexaEventUpdate, PlexaEventWatcher, PlexaOperator,
+    STANDALONE_ACTION_INSTRUCTIONS, STANDALONE_VOICE_INSTRUCTIONS, StreamCallbacks,
+    UnresolvedTracker, VOICE_AGENT_INSTRUCTIONS, Vault, build_operator_backend,
+    extract_touched_sessions, looks_like_waiting_for_approval, spawn_plexa_event_watcher,
 };
 use jimmy_proto::{ClientEvent, Configure, EndReason, Mode, ServerEvent, Turn};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -46,7 +49,10 @@ pub enum UpdateScope {
 
 #[derive(Args, Debug, Clone)]
 pub struct PlaudArgs {
-    /// Antigravity (`agy`) model for the Plexa voice operator (e.g. gemini-helium-low, gemini-4-neon-low).
+    /// Relay/assistant CLI backend (`auto`, `agy`, `claude`, `codex`, `opencode`). Defaults to auto-detecting installed CLIs.
+    #[arg(long, env = "JIMMY_BACKEND")]
+    pub backend: Option<String>,
+    /// Assistant model (defaults per backend: `sonnet` for Claude Code, `gemini-helium-low` for Agy, or CLI default).
     #[arg(long, env = "JIMMY_ROUTER_MODEL")]
     pub router_model: Option<String>,
     /// Directory storing local Plaud audio recordings, JSON metadata, and Markdown notes.
@@ -118,6 +124,93 @@ pub struct PlaudArgs {
     /// Automatically download, install, and restart on new releases when idle (defaults to true on Windows, false on Linux).
     #[arg(long, env = "JIMMY_AUTO_UPDATE", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     pub auto_update: Option<bool>,
+}
+
+impl PlaudArgs {
+    /// Zero-config defaults used when Jimmy is launched with no subcommand
+    /// (e.g. double-clicking `jimmy.exe` on Windows or running `jimmy`).
+    pub fn default_zero_config() -> Self {
+        Self {
+            backend: std::env::var("JIMMY_BACKEND").ok(),
+            router_model: std::env::var("JIMMY_ROUTER_MODEL").ok(),
+            notes_dir: std::env::var("JIMMY_NOTES_DIR").ok().map(PathBuf::from),
+            max_utterance_secs: 300,
+            dry_run: false,
+            no_tts: false,
+            no_tray: false,
+            keep_awake: std::env::var("JIMMY_KEEP_AWAKE")
+                .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+                .unwrap_or(false),
+            no_aec: std::env::var("JIMMY_NO_AEC")
+                .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+                .unwrap_or(false),
+            mute_hotkey: std::env::var("JIMMY_MUTE_HOTKEY").ok(),
+            ptt_hotkey: std::env::var("JIMMY_PTT_HOTKEY").ok(),
+            stop_word: std::env::var("JIMMY_STOP_WORD")
+                .unwrap_or_else(|_| "over and out,send it".into()),
+            no_auto_updates: false,
+            auto_updates_scope: UpdateScope::All,
+            include_subagents: false,
+            stale_hours: std::env::var("JIMMY_STALE_HOURS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_STALE_HOURS),
+            action_model: std::env::var("JIMMY_ACTION_MODEL").ok(),
+            single_agent: false,
+            strict_router: false,
+            confidence: DEFAULT_CONFIDENCE_THRESHOLD,
+            hotword_refresh_secs: 60,
+            instructions_file: std::env::var("JIMMY_OPERATOR_INSTRUCTIONS")
+                .ok()
+                .map(PathBuf::from),
+            max_operator_turns: 25,
+            no_self_update: std::env::var("JIMMY_NO_SELF_UPDATE")
+                .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+                .unwrap_or(false),
+            auto_update: std::env::var("JIMMY_AUTO_UPDATE")
+                .ok()
+                .and_then(|v| v.parse().ok()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SavedAssistantPrefs {
+    #[serde(default)]
+    pub backend: Option<BackendKind>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+fn assistant_prefs_path() -> Option<PathBuf> {
+    directories::ProjectDirs::from("", "", "jimmy").map(|d| d.config_dir().join("assistant.toml"))
+}
+
+pub fn load_assistant_prefs() -> SavedAssistantPrefs {
+    let Some(path) = assistant_prefs_path() else {
+        return SavedAssistantPrefs::default();
+    };
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| toml::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_assistant_prefs(backend: Option<BackendKind>, model: Option<String>) {
+    let Some(path) = assistant_prefs_path() else {
+        return;
+    };
+    let prefs = SavedAssistantPrefs { backend, model };
+    let Ok(encoded) = toml::to_string_pretty(&prefs) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("toml.tmp");
+    if fs::write(&tmp, encoded).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -302,16 +395,81 @@ pub fn resolve_router_model(override_model: Option<String>, config_model: Option
 pub struct DualAgentInit {
     pub vault: Vault,
     pub config: OperatorConfig,
+    pub env: DetectedEnvironment,
+    pub backend: Option<DetectedBackend>,
     pub voice_model: String,
     pub action_model: String,
     pub instructions_file: Option<PathBuf>,
 }
 
+pub struct ActiveDualAgent {
+    pub op: DualAgentOperator<CliPlexaClient, Box<dyn OperatorBackend>>,
+    pub env: DetectedEnvironment,
+    pub backend_kind: Option<BackendKind>,
+    pub instructions_file: Option<PathBuf>,
+    pub config: OperatorConfig,
+}
+
 pub enum PlaudBrain {
     DualAgentInit(Box<DualAgentInit>),
-    DualAgent(Box<DualAgentOperator<CliPlexaClient, AgyOperatorBackend>>),
-    Operator(Box<PlexaOperator<CliPlexaClient, AgyOperatorBackend>>),
+    DualAgent(Box<ActiveDualAgent>),
+    Operator {
+        op: Box<PlexaOperator<CliPlexaClient, Box<dyn OperatorBackend>>>,
+        backend_kind: Option<BackendKind>,
+        available_backends: Vec<BackendKind>,
+        plexa_enabled: bool,
+    },
     StrictRouter(Box<PlaudEngine<CliPlexaClient, AgyRouter>>),
+}
+
+fn build_dual_backends(
+    detected: Option<&DetectedBackend>,
+    voice_model: &str,
+    action_model: &str,
+    vault_root: &Path,
+    config: &OperatorConfig,
+    instructions_file: Option<&PathBuf>,
+) -> (Box<dyn OperatorBackend>, Box<dyn OperatorBackend>) {
+    let (voice_sys, action_sys) = if config.plexa_enabled {
+        (VOICE_AGENT_INSTRUCTIONS, ACTION_AGENT_INSTRUCTIONS)
+    } else {
+        (
+            STANDALONE_VOICE_INSTRUCTIONS,
+            STANDALONE_ACTION_INSTRUCTIONS,
+        )
+    };
+    let Some(det) = detected else {
+        let msg = "I didn't find Claude Code, Codex, OpenCode, or Agy installed yet. Install one of them and restart me to get started.";
+        return (
+            Box::new(MissingCliBackend::new(msg)),
+            Box::new(MissingCliBackend::new(msg)),
+        );
+    };
+    let voice_backend = build_operator_backend(BackendSpec {
+        kind: det.kind,
+        program: det.program.clone(),
+        model: voice_model.to_owned(),
+        notes_dir: vault_root.to_path_buf(),
+        cwd_name: ".voice-cwd".into(),
+        system_instructions: voice_sys.to_owned(),
+        custom_instructions_file: instructions_file.cloned(),
+        max_turns: config.max_turns_per_process,
+        timeout: config.turn_timeout,
+        role: BackendRole::Voice,
+    });
+    let action_backend = build_operator_backend(BackendSpec {
+        kind: det.kind,
+        program: det.program.clone(),
+        model: action_model.to_owned(),
+        notes_dir: vault_root.to_path_buf(),
+        cwd_name: ".action-cwd".into(),
+        system_instructions: action_sys.to_owned(),
+        custom_instructions_file: instructions_file.cloned(),
+        max_turns: config.max_turns_per_process,
+        timeout: config.turn_timeout,
+        role: BackendRole::Action,
+    });
+    (voice_backend, action_backend)
 }
 
 impl PlaudBrain {
@@ -321,50 +479,48 @@ impl PlaudBrain {
                 let DualAgentInit {
                     vault,
                     config,
+                    env,
+                    backend,
                     voice_model,
                     action_model,
                     instructions_file,
                 } = *init;
                 let action_log = ActionLog::for_vault(vault.root());
-                let voice_backend = AgyOperatorBackend::new(
-                    config.agy_bin.clone(),
-                    voice_model,
-                    vault.root().to_path_buf(),
-                    config.max_turns_per_process,
-                    config.turn_timeout,
-                )
-                .with_cwd_name(".voice-cwd")
-                .with_system_instructions(VOICE_AGENT_INSTRUCTIONS)
-                .with_custom_instructions(instructions_file.clone());
-                let action_backend = AgyOperatorBackend::new(
-                    config.agy_bin.clone(),
-                    action_model.clone(),
-                    vault.root().to_path_buf(),
-                    config.max_turns_per_process,
-                    config.turn_timeout,
-                )
-                .with_cwd_name(".action-cwd")
-                .with_system_instructions(ACTION_AGENT_INSTRUCTIONS)
-                .with_custom_instructions(instructions_file);
+                let (voice_backend, action_backend) = build_dual_backends(
+                    backend.as_ref(),
+                    &voice_model,
+                    &action_model,
+                    vault.root(),
+                    &config,
+                    instructions_file.as_ref(),
+                );
                 let mut action_cfg = config.clone();
                 action_cfg.model = action_model;
+                let plexa_client = CliPlexaClient::new(config.plexa_bin.clone());
                 let worker = ActionWorkerHandle::spawn(
                     vault.clone(),
                     action_log,
-                    CliPlexaClient::default(),
+                    plexa_client.clone(),
                     action_backend,
                     action_cfg,
                     move |result| {
                         let _ = tx.send(PlaudMsg::ActionTaskResult(Box::new(result)));
                     },
                 );
-                Self::DualAgent(Box::new(DualAgentOperator::new(
+                let op = DualAgentOperator::new(
                     vault,
-                    CliPlexaClient::default(),
+                    plexa_client,
                     voice_backend,
                     worker,
+                    config.clone(),
+                );
+                Self::DualAgent(Box::new(ActiveDualAgent {
+                    op,
+                    env,
+                    backend_kind: backend.map(|b| b.kind),
+                    instructions_file,
                     config,
-                )))
+                }))
             }
             other => other,
         }
@@ -373,32 +529,101 @@ impl PlaudBrain {
     fn model_name(&self) -> &str {
         match self {
             Self::DualAgentInit(init) => &init.voice_model,
-            Self::DualAgent(dual) => dual.model_name(),
-            Self::Operator(op) => op.model_name(),
+            Self::DualAgent(dual) => dual.op.model_name(),
+            Self::Operator { op, .. } => op.model_name(),
             Self::StrictRouter(eng) => eng.router_model(),
         }
     }
 
-    fn mode_label(&self) -> &'static str {
+    fn backend_kind(&self) -> Option<BackendKind> {
         match self {
-            Self::DualAgentInit(_) | Self::DualAgent(_) => "Dual-agent (Voice + Action Jimmy)",
-            Self::Operator(_) => "Plexa operator",
-            Self::StrictRouter(_) => "strict router",
+            Self::DualAgentInit(init) => init.backend.as_ref().map(|b| b.kind),
+            Self::DualAgent(dual) => dual.backend_kind,
+            Self::Operator { backend_kind, .. } => *backend_kind,
+            Self::StrictRouter(_) => Some(BackendKind::Agy),
+        }
+    }
+
+    fn available_backends(&self) -> Vec<BackendKind> {
+        match self {
+            Self::DualAgentInit(init) => init.env.backends.iter().map(|b| b.kind).collect(),
+            Self::DualAgent(dual) => dual.env.backends.iter().map(|b| b.kind).collect(),
+            Self::Operator {
+                available_backends, ..
+            } => available_backends.clone(),
+            Self::StrictRouter(_) => vec![BackendKind::Agy],
+        }
+    }
+
+    fn is_plexa_enabled(&self) -> bool {
+        match self {
+            Self::DualAgentInit(init) => init.config.plexa_enabled,
+            Self::DualAgent(dual) => dual.op.is_plexa_enabled(),
+            Self::Operator { plexa_enabled, .. } => *plexa_enabled,
+            Self::StrictRouter(_) => true,
+        }
+    }
+
+    fn plexa_bin(&self) -> String {
+        match self {
+            Self::DualAgentInit(init) => init.config.plexa_bin.clone(),
+            Self::DualAgent(dual) => dual.config.plexa_bin.clone(),
+            _ => std::env::var("JIMMY_PLEXA_BIN").unwrap_or_else(|_| "plexa".into()),
+        }
+    }
+
+    fn mode_label(&self) -> String {
+        let backend_name = self
+            .backend_kind()
+            .map(BackendKind::display_name)
+            .unwrap_or("No AI CLI detected");
+        match self {
+            Self::DualAgentInit(_) | Self::DualAgent(_) => {
+                if self.is_plexa_enabled() {
+                    format!("Dual-agent · {backend_name} + Plexa")
+                } else {
+                    format!("Standalone Assistant · {backend_name}")
+                }
+            }
+            Self::Operator { .. } => format!("Operator · {backend_name}"),
+            Self::StrictRouter(_) => "strict router".into(),
+        }
+    }
+
+    fn first_run_greeting(&self, wake_phrase: &str) -> String {
+        match self.backend_kind() {
+            Some(kind) => {
+                let model_spoken = kind.spoken_model_label(self.model_name());
+                if self.is_plexa_enabled() {
+                    format!(
+                        "Hey, I'm Jimmy. I'm connected to Plexa using {} on {}. Say {wake_phrase} anytime.",
+                        kind.spoken_name(),
+                        model_spoken
+                    )
+                } else {
+                    format!(
+                        "Hey, I'm Jimmy. I found {} and set it to {}. Say {wake_phrase} anytime.",
+                        kind.spoken_name(),
+                        model_spoken
+                    )
+                }
+            }
+            None => "Hey, I'm Jimmy. I didn't find Claude Code, Codex, OpenCode, or Agy installed yet. Install one of them and restart me to get started.".into(),
         }
     }
 
     fn vault(&self) -> &Vault {
         match self {
             Self::DualAgentInit(init) => &init.vault,
-            Self::DualAgent(dual) => dual.vault(),
-            Self::Operator(op) => op.vault(),
+            Self::DualAgent(dual) => dual.op.vault(),
+            Self::Operator { op, .. } => op.vault(),
             Self::StrictRouter(eng) => eng.vault(),
         }
     }
 
     fn pending_task_count(&self) -> usize {
         match self {
-            Self::DualAgent(dual) => dual.queue_snapshot().pending_count(),
+            Self::DualAgent(dual) => dual.op.queue_snapshot().pending_count(),
             _ => 0,
         }
     }
@@ -406,40 +631,74 @@ impl PlaudBrain {
     fn refresh_hotwords(&self) -> Result<(usize, Vec<String>)> {
         match self {
             Self::DualAgentInit(_) => Ok((0, Vec::new())),
-            Self::DualAgent(dual) => dual.refresh_hotwords(),
-            Self::Operator(op) => op.refresh_hotwords(),
+            Self::DualAgent(dual) => dual.op.refresh_hotwords(),
+            Self::Operator { op, .. } => op.refresh_hotwords(),
             Self::StrictRouter(eng) => eng.refresh_hotwords(),
         }
     }
 
     fn warm_up(&mut self) -> Result<()> {
         match self {
-            Self::DualAgent(dual) => dual.warm_up(),
-            Self::Operator(op) => op.warm_up(),
+            Self::DualAgent(dual) => dual.op.warm_up(),
+            Self::Operator { op, .. } => op.warm_up(),
             Self::DualAgentInit(_) | Self::StrictRouter(_) => Ok(()),
         }
     }
 
+    fn set_backend(&mut self, kind: BackendKind) -> Option<String> {
+        let Self::DualAgent(dual) = self else {
+            return None;
+        };
+        let fresh_env = DetectedEnvironment::probe();
+        let found = fresh_env
+            .find_backend(kind)
+            .cloned()
+            .or_else(|| dual.env.find_backend(kind).cloned())?;
+        let next_model = kind.default_model().to_owned();
+        let (voice_b, action_b) = build_dual_backends(
+            Some(&found),
+            &next_model,
+            &next_model,
+            dual.op.vault().root(),
+            &dual.config,
+            dual.instructions_file.as_ref(),
+        );
+        dual.env = fresh_env;
+        dual.backend_kind = Some(kind);
+        dual.config.model = next_model.clone();
+        dual.op
+            .swap_voice_and_action(voice_b, action_b, next_model.clone());
+        let _ = dual.op.warm_up();
+        Some(if next_model.is_empty() {
+            "default".into()
+        } else {
+            next_model
+        })
+    }
+
     fn set_model(&mut self, model: String) {
         match self {
-            Self::DualAgent(dual) => dual.set_model(model),
-            Self::Operator(op) => op.set_model(model),
+            Self::DualAgent(dual) => {
+                dual.config.model = model.clone();
+                dual.op.set_model(model);
+            }
+            Self::Operator { op, .. } => op.set_model(model),
             _ => {}
         }
     }
 
     fn set_stale_hours(&mut self, hours: u64) {
         match self {
-            Self::DualAgent(dual) => dual.set_stale_hours(hours),
-            Self::Operator(op) => op.set_stale_hours(hours),
+            Self::DualAgent(dual) => dual.op.set_stale_hours(hours),
+            Self::Operator { op, .. } => op.set_stale_hours(hours),
             _ => {}
         }
     }
 
     fn reset_context(&mut self) {
         match self {
-            Self::DualAgent(dual) => dual.reset_context(),
-            Self::Operator(op) => op.reset_context(),
+            Self::DualAgent(dual) => dual.op.reset_context(),
+            Self::Operator { op, .. } => op.reset_context(),
             _ => {}
         }
     }
@@ -478,20 +737,23 @@ impl PlaudStarter {
         self.brain = self.brain.activate(tx.clone());
         let active_cancel: ActiveCancelSlot = Arc::new(Mutex::new(None));
         let stop_watcher = Arc::new(AtomicBool::new(false));
-        // Always run the Plexa watcher so toggling Watch Mode on later via
-        // voice or tray immediately starts delivering live & polled updates.
-        let alert_tx = tx.clone();
-        let plexa_bin = std::env::var("JIMMY_PLEXA_BIN").unwrap_or_else(|_| "plexa".into());
-        let watcher = Some(spawn_plexa_event_watcher(
-            plexa_bin,
-            true,
-            true,
-            self.include_subagents,
-            stop_watcher.clone(),
-            move |update| {
-                let _ = alert_tx.send(PlaudMsg::PlexaUpdate(update));
-            },
-        ));
+        // Only spawn the Plexa watcher when Plexa is actually installed on this machine.
+        let watcher = if self.brain.is_plexa_enabled() {
+            let alert_tx = tx.clone();
+            let plexa_bin = self.brain.plexa_bin();
+            Some(spawn_plexa_event_watcher(
+                plexa_bin,
+                true,
+                true,
+                self.include_subagents,
+                stop_watcher.clone(),
+                move |update| {
+                    let _ = alert_tx.send(PlaudMsg::PlexaUpdate(update));
+                },
+            ))
+        } else {
+            None
+        };
         let explicit_mute = self.mute_hotkey.is_some();
         let mute_spec = self
             .mute_hotkey
@@ -585,6 +847,9 @@ impl PlaudStarter {
                 aec_available: jimmy_audio::pipewire_aec_available(),
                 wake_reply: self.wake_reply,
                 dry_run: self.dry_run,
+                plexa_enabled: self.brain.is_plexa_enabled(),
+                backend: self.brain.backend_kind(),
+                available_backends: self.brain.available_backends(),
                 update_scope: self.update_scope,
                 model: self.brain.model_name().to_owned(),
                 stale_hours: self.stale_hours,
@@ -1967,10 +2232,39 @@ fn run_worker(
                                 eprintln!("jimmy: auto-updates scope -> {scope:?}");
                             }
                         }
+                        TrayCommand::SetBackend(kind) => {
+                            if let Some(next_model) = brain.set_backend(kind) {
+                                let stored_model = (next_model != "default").then_some(next_model.clone());
+                                save_assistant_prefs(Some(kind), stored_model);
+                                if let Some(t) = &tray {
+                                    let disp = next_model.clone();
+                                    t.update(move |s| {
+                                        s.backend = Some(kind);
+                                        s.model = disp;
+                                    });
+                                }
+                                if !json {
+                                    eprintln!(
+                                        "jimmy: switched assistant backend -> {} ({next_model})",
+                                        kind.display_name()
+                                    );
+                                }
+                            } else if !json {
+                                eprintln!(
+                                    "jimmy: backend {} is not installed on this machine",
+                                    kind.display_name()
+                                );
+                            }
+                        }
                         TrayCommand::SetModel(model) => {
                             if !json {
-                                eprintln!("jimmy: switching operator model -> {model}");
+                                eprintln!(
+                                    "jimmy: switching assistant model -> {}",
+                                    if model.is_empty() { "default" } else { &model }
+                                );
                             }
+                            let stored_model = (!model.trim().is_empty()).then_some(model.clone());
+                            save_assistant_prefs(brain.backend_kind(), stored_model);
                             brain.set_model(model);
                             let _ = brain.warm_up();
                         }
@@ -2199,6 +2493,27 @@ fn run_worker(
                                 && !json
                             {
                                 eprintln!("jimmy: operator warm-up deferred ({err:#})");
+                            }
+                            // Friendly one-time voice greeting for brand-new zero-config users
+                            // (skipped automatically on existing vaults so background restarts stay quiet).
+                            let welcome_marker = brain.vault().root().join(".welcomed");
+                            let has_existing_notes = brain
+                                .vault()
+                                .list(None, 1)
+                                .map(|v| !v.is_empty())
+                                .unwrap_or(false);
+                            if !welcome_marker.is_file() {
+                                let _ = fs::write(&welcome_marker, "1\n");
+                                if !has_existing_notes && !no_tts && !json {
+                                    let greeting = brain.first_run_greeting(&wake_phrase);
+                                    eprintln!("Jimmy (welcome): {greeting}");
+                                    exchange.jimmy_speaking = true;
+                                    send(ClientEvent::SpeakAppend {
+                                        text: greeting,
+                                        turn: None,
+                                    });
+                                    send(ClientEvent::SpeakFlush { turn: None });
+                                }
                             }
                             if let Some(period) = refresh_every {
                                 next_refresh = Instant::now() + period;
@@ -3822,7 +4137,7 @@ fn handle_proactive_update(
 ) -> (Option<String>, bool) {
     match brain {
         PlaudBrain::DualAgent(dual) => {
-            match dual.summarize_event_update_detailed(update, cancel) {
+            match dual.op.summarize_event_update_detailed(update, cancel) {
                 Ok((Some(reply), needs_go_ahead)) => {
                     if cancel.load(Ordering::Acquire) {
                         return (None, false);
@@ -3862,7 +4177,7 @@ fn handle_proactive_update(
             }
         }
         PlaudBrain::DualAgentInit(_) => (None, false),
-        PlaudBrain::Operator(op) => {
+        PlaudBrain::Operator { op, .. } => {
             let spoke_any = std::cell::Cell::new(false);
             let mut buf = String::new();
             let mut on_delta = |delta: &str| {
@@ -4005,7 +4320,7 @@ fn handle_turn(
     send: &impl Fn(ClientEvent),
 ) -> TurnResult {
     match brain {
-        PlaudBrain::DualAgent(dual) => match dual.handle_utterance(audio, text, cancel) {
+        PlaudBrain::DualAgent(dual) => match dual.op.handle_utterance(audio, text, cancel) {
             Ok(outcome) => {
                 let touched: Vec<u32> = outcome
                     .queued_tasks
@@ -4103,7 +4418,7 @@ fn handle_turn(
             exchange_complete: false,
             cancelled: false,
         },
-        PlaudBrain::Operator(op) => {
+        PlaudBrain::Operator { op, .. } => {
             let started = Instant::now();
             let spoke_any = std::cell::Cell::new(false);
             let played_heartbeat = std::cell::Cell::new(false);
@@ -4399,9 +4714,28 @@ pub fn run_notes(
         } => {
             let transcript = text.join(" ");
             let vault = resolve_vault(notes_dir, config_notes_dir)?;
-            let model = resolve_router_model(router_model, config_router_model);
+            let detected = DetectedEnvironment::probe();
+            let saved = load_assistant_prefs();
+            let chosen = detected.choose_backend(saved.backend);
+            let plexa_enabled = detected.has_plexa();
+            let plexa_bin = detected
+                .plexa_bin
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "plexa".into());
+            let model = router_model
+                .or(config_router_model)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    chosen
+                        .as_ref()
+                        .map(|b| b.kind.default_model().to_owned())
+                        .unwrap_or_else(|| DEFAULT_OPERATOR_MODEL.to_owned())
+                });
             let cfg = OperatorConfig {
                 model: model.clone(),
+                plexa_bin: plexa_bin.clone(),
+                plexa_enabled,
                 dry_run: !live,
                 stale_hours,
                 wake_phrase,
@@ -4409,15 +4743,28 @@ pub fn run_notes(
                 custom_instructions_file: instructions_file.clone(),
                 ..OperatorConfig::default()
             };
-            let backend = AgyOperatorBackend::new(
-                cfg.agy_bin.clone(),
-                model,
-                vault.root().to_path_buf(),
-                cfg.max_turns_per_process,
-                cfg.turn_timeout,
-            )
-            .with_custom_instructions(instructions_file);
-            let mut op = PlexaOperator::new(vault, CliPlexaClient::default(), backend, cfg);
+            let backend: Box<dyn OperatorBackend> = match chosen {
+                Some(det) => build_operator_backend(BackendSpec {
+                    kind: det.kind,
+                    program: det.program,
+                    model,
+                    notes_dir: vault.root().to_path_buf(),
+                    cwd_name: ".operator-cwd".into(),
+                    system_instructions: if plexa_enabled {
+                        jimmy_plaud::operator::OPERATOR_INSTRUCTIONS.to_owned()
+                    } else {
+                        STANDALONE_ACTION_INSTRUCTIONS.to_owned()
+                    },
+                    custom_instructions_file: instructions_file,
+                    max_turns: cfg.max_turns_per_process,
+                    timeout: cfg.turn_timeout,
+                    role: BackendRole::Action,
+                }),
+                None => Box::new(MissingCliBackend::new(
+                    "No AI CLI detected (install Claude Code, Codex, OpenCode, or Agy).",
+                )),
+            };
+            let mut op = PlexaOperator::new(vault, CliPlexaClient::new(plexa_bin), backend, cfg);
             let cancel = AtomicBool::new(false);
             let outcome = op.handle_utterance(
                 None,
