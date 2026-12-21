@@ -226,9 +226,9 @@ impl ActiveHandler {
         }
     }
 
-    fn hearing_changed(&self, hearing: bool) {
+    fn mic_state_changed(&self, hearing: bool, turn_open: bool) {
         if let Self::Plaud(link) = self {
-            link.hearing_changed(hearing);
+            link.mic_state_changed(hearing, turn_open);
         }
     }
 }
@@ -251,6 +251,7 @@ pub fn run(
         _ => Arc::new(AtomicBool::new(false)),
     };
     let listening_cue = synthesize_listening_cue();
+    let chunk_heard_cue = synthesize_chunk_heard_cue();
     let mut retry_input = None;
     let mut was_aec = false;
     let mut capture = match Capture::open_with_aec(aec_enabled.load(Ordering::Acquire)) {
@@ -369,6 +370,7 @@ pub fn run(
     let mut eof = false;
     let mut was_muted = false;
     let mut was_hearing = false;
+    let mut was_turn_open = false;
     let mut mic = [0; 1920];
     let mut out = [0; 480];
     let mut playback_tag = 0u32;
@@ -675,9 +677,31 @@ pub fn run(
             }
         }
         let hearing_now = !muted && session.is_hearing_speech();
-        if hearing_now != was_hearing {
+        let turn_open_now = !muted && session.is_turn_open();
+        if hearing_now != was_hearing || turn_open_now != was_turn_open {
             was_hearing = hearing_now;
-            active.hearing_changed(hearing_now);
+            was_turn_open = turn_open_now;
+            active.mic_state_changed(hearing_now, turn_open_now);
+        }
+        if session.take_chunk_heard()
+            && active.is_plaud()
+            && !muted
+            && cue_enabled.load(Ordering::Acquire)
+            && !session.is_speaking()
+            && staged.is_empty()
+            && let Some(device) = playback.as_ref()
+        {
+            let key = (session.turn(), session.playback_revision());
+            if playback_key != key {
+                playback_key = key;
+                playback_tag = playback_tag.wrapping_add(1);
+                device.set_turn(playback_tag);
+                staged.clear();
+                resampler = Some(Resampler::new(OUTPUT_RATE, device.rate));
+            }
+            let mut cue_resampler = Resampler::new(OUTPUT_RATE, device.rate);
+            cue_resampler.push(&chunk_heard_cue, &mut staged.pcm);
+            cue_resampler.finish(&mut staged.pcm);
         }
         if !mic_full {
             thread::sleep(POLL);
@@ -731,9 +755,38 @@ fn synthesize_listening_cue() -> Vec<i16> {
             buf.push(sample);
         }
     };
-    push_tone(&mut pcm, 523.25, note1_len, 0.085); // soft C5
+    push_tone(&mut pcm, 523.25, note1_len, 0.125); // soft C5
     pcm.extend(std::iter::repeat_n(0i16, gap_len));
-    push_tone(&mut pcm, 783.99, note2_len, 0.095); // soft G5
+    push_tone(&mut pcm, 783.99, note2_len, 0.14); // soft G5
+    pcm
+}
+
+/// Synthesizes a quick, warm single-tone courtesy "boop" (~65 ms at 24 kHz)
+/// played ~600 ms after the user stops speaking once that chunk is transcribed,
+/// letting them know Jimmy heard them while it waits out the rest of the pause
+/// window in case they add more.
+fn synthesize_chunk_heard_cue() -> Vec<i16> {
+    let sample_rate = OUTPUT_RATE as f32;
+    let len = (0.065 * sample_rate) as usize;
+    let mut pcm = Vec::with_capacity(len);
+    let mut phase = 0.0f32;
+    let attack = (0.008 * sample_rate) as usize;
+    for i in 0..len {
+        let frac = i as f32 / len as f32;
+        // Subtle warm pitch settle (600 Hz -> 545 Hz) like a soft marimba pop.
+        let freq_hz = 600.0 - 55.0 * frac;
+        phase += std::f32::consts::TAU * freq_hz / sample_rate;
+        let env = if i < attack {
+            0.5 * (1.0 - (std::f32::consts::PI * i as f32 / attack as f32).cos())
+        } else {
+            let decay_frac = (i - attack) as f32 / (len - attack) as f32;
+            0.5 * (1.0 + (std::f32::consts::PI * decay_frac).cos())
+        };
+        let wave = phase.sin() + 0.12 * (2.0 * phase).sin();
+        let sample = (wave * env * 0.165 * i16::MAX as f32)
+            .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        pcm.push(sample);
+    }
     pcm
 }
 
@@ -878,5 +931,15 @@ mod tests {
         assert!(peak > 1_000 && peak < 6_000, "unexpected cue peak: {peak}");
         assert!(cue.first().copied().unwrap_or(999).abs() < 50);
         assert!(cue.last().copied().unwrap_or(999).abs() < 50);
+
+        let heard = synthesize_chunk_heard_cue();
+        assert!(heard.len() > 1_000 && heard.len() < 2_500);
+        let heard_peak = heard.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(
+            heard_peak > 2_000 && heard_peak < 6_500,
+            "unexpected chunk_heard cue peak: {heard_peak}"
+        );
+        assert!(heard.first().copied().unwrap_or(999).abs() < 50);
+        assert!(heard.last().copied().unwrap_or(999).abs() < 50);
     }
 }

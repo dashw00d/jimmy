@@ -1018,3 +1018,79 @@ fn matrix_live_bluetooth_tails_prefix_strip_and_prompting_while_responding() {
         );
     }
 }
+
+/// Matrix 7: Post-speech courtesy "heard that chunk" bleep during generous 4 s pause:
+/// - 650 ms after finishing sentence 1, `take_chunk_heard()` fires once while Jimmy
+///   still waits out the remaining ~3.35 s in case Ryan adds more.
+/// - Continuing silence or a non-speech noise/bleep tail does NOT double-fire.
+/// - Adding sentence 2 and pausing 650 ms fires `take_chunk_heard()` a second time,
+///   then finalizes the full combined thought after 4.0 s.
+/// - Bare "Hey Jimmy" and trailing stop-words do NOT emit a stray courtesy bleep.
+#[test]
+fn matrix_courtesy_chunk_heard_bleep_fires_on_pauses_without_looping() {
+    let mut settings = plaud_settings();
+    settings.stop_words = vec!["over".into()];
+
+    let (stt, stt_ref) = LiveStt::new("Hey Jimmy check on session eighty four");
+    let mut session = Session::with_vad(stt, MockTts { frames: 2 }, EnergyVad::default(), settings.clone());
+    let _ = drain_events(&mut session);
+    session.push_audio(&noise_pcm(600, 20.0, 701));
+
+    // Sentence 1: speak 1.6s, pause 650 ms -> courtesy bleep fires, turn STILL open!
+    session.push_audio(&speech_pcm(1_600, 2_400.0));
+    assert!(!session.take_chunk_heard(), "must not bleep while still talking");
+    session.push_audio(&silence_pcm(650));
+    assert!(
+        session.take_chunk_heard(),
+        "courtesy bleep must fire ~600 ms after speech stops once chunk is transcribed"
+    );
+    assert!(session.is_turn_open(), "turn must stay open during the 4 s pause");
+    let mid = drain_events(&mut session);
+    assert!(
+        !mid.iter().any(|e| matches!(e, ServerEvent::Final { .. })),
+        "turn must not finalize yet at 650 ms silence: {mid:?}"
+    );
+
+    // Waiting 1.2s more (or a tiny non-word blip) must NOT fire a duplicate bleep!
+    session.push_audio(&silence_pcm(1_200));
+    assert!(!session.take_chunk_heard(), "must not duplicate bleep during same pause");
+
+    // Sentence 2 added before 4s expires -> pauses 650 ms -> second courtesy bleep!
+    *stt_ref.borrow_mut() =
+        make_transcript("Hey Jimmy check on session eighty four and skip benchmarks", 0.96);
+    session.push_audio(&speech_pcm(1_400, 2_400.0));
+    session.push_audio(&silence_pcm(650));
+    assert!(
+        session.take_chunk_heard(),
+        "courtesy bleep must fire again after a new spoken chunk is added"
+    );
+
+    // Remaining silence completes the 4 s endpoint and delivers full combined text.
+    session.push_audio(&silence_pcm(3_600));
+    let done = drain_events(&mut session);
+    assert!(
+        done.iter().any(|e| matches!(
+            e,
+            ServerEvent::Final { transcript, .. }
+                if transcript.text == "check on session eighty four and skip benchmarks"
+        )),
+        "combined multi-chunk utterance must arrive intact: {done:?}"
+    );
+
+    // Stop-word turn ("Hey Jimmy check status over") finalizes immediately with NO stray bleep.
+    *stt_ref.borrow_mut() = make_transcript("Hey Jimmy check status over", 0.95);
+    session.push_audio(&speech_pcm(1_200, 2_400.0));
+    session.push_audio(&silence_pcm(700));
+    assert!(
+        !session.take_chunk_heard(),
+        "stop-word early finalize must not emit a mid-pause courtesy bleep"
+    );
+    let sw = drain_events(&mut session);
+    assert!(
+        sw.iter().any(|e| matches!(
+            e,
+            ServerEvent::Final { transcript, .. } if transcript.text == "check status"
+        )),
+        "stop-word must still finalize immediately: {sw:?}"
+    );
+}

@@ -105,14 +105,223 @@ mod imp {
         }
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct CaptureTargetOverride {
+        node_name: String,
+        description: String,
+        reason: String,
+    }
+
+    /// Inspects `@DEFAULT_AUDIO_SOURCE@` and detects when PipeWire has selected
+    /// a Bluetooth headset's virtual loopback mic (`bluez_input.*`) while the
+    /// headset card is actually on an output-only `a2dp-sink` (or `off`) profile.
+    ///
+    /// On Linux with PipeWire + WirePlumber, attaching an echo-cancel filter chain
+    /// to an A2DP `bluez_input.*` loopback hits an upstream WirePlumber Lua bug
+    /// (`autoswitch-bluetooth-profile.lua`) and streams pure digital zeros forever.
+    /// When that happens, fall back to the highest-priority real physical mic
+    /// (e.g. USB Yeti Nano) while leaving the user's Bluetooth headphones in
+    /// high-fidelity stereo A2DP mode.
+    ///
+    /// Users can also pin any PipeWire source explicitly via `JIMMY_MIC_TARGET`.
+    fn detect_capture_target_override() -> Option<CaptureTargetOverride> {
+        if let Ok(raw) = env::var("JIMMY_MIC_TARGET") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(CaptureTargetOverride {
+                    node_name: trimmed.to_owned(),
+                    description: trimmed.to_owned(),
+                    reason: "JIMMY_MIC_TARGET override".into(),
+                });
+            }
+        }
+        let src_out = Command::new("wpctl")
+            .args(["inspect", "@DEFAULT_AUDIO_SOURCE@"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !src_out.status.success() {
+            return None;
+        }
+        let bt_source = parse_bluez_loopback_source(&String::from_utf8_lossy(&src_out.stdout))?;
+        let cards_out = Command::new("pactl")
+            .args(["list", "cards"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !cards_out.status.success() {
+            return None;
+        }
+        let active_profile = find_bluez_card_active_profile(
+            &String::from_utf8_lossy(&cards_out.stdout),
+            &bt_source.card_name,
+        )?;
+        if !is_output_only_bt_profile(&active_profile) {
+            return None;
+        }
+        let sources_out = Command::new("pactl")
+            .args(["list", "sources"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !sources_out.status.success() {
+            return None;
+        }
+        let (node_name, description) =
+            pick_best_physical_mic(&String::from_utf8_lossy(&sources_out.stdout))?;
+        Some(CaptureTargetOverride {
+            node_name,
+            description,
+            reason: format!(
+                "Bluetooth headset \"{}\" is in {} playback-only mode (no active mic)",
+                bt_source.description, active_profile
+            ),
+        })
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct BluezLoopbackSource {
+        card_name: String,
+        description: String,
+    }
+
+    fn parse_bluez_loopback_source(wpctl_inspect: &str) -> Option<BluezLoopbackSource> {
+        let mut node_name: Option<String> = None;
+        let mut description: Option<String> = None;
+        let mut is_loopback = false;
+        for raw_line in wpctl_inspect.lines() {
+            let line = raw_line.trim().trim_start_matches('*').trim();
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim().trim_matches('"');
+            match key {
+                "node.name" => node_name = Some(val.to_owned()),
+                "node.description" => description = Some(val.to_owned()),
+                "bluez5.loopback" if val.eq_ignore_ascii_case("true") => is_loopback = true,
+                _ => {}
+            }
+        }
+        let name = node_name?;
+        let rest = name.strip_prefix("bluez_input.")?;
+        if !is_loopback && !name.starts_with("bluez_input.") {
+            return None;
+        }
+        // `bluez_input.2F:62:DE:92:6C:5A` or `bluez_input.2F_62_DE_92_6C_5A.0` -> `bluez_card.2F_62_DE_92_6C_5A`
+        let addr_part = rest.split('.').next().unwrap_or(rest).replace(':', "_");
+        if addr_part.is_empty() {
+            return None;
+        }
+        Some(BluezLoopbackSource {
+            card_name: format!("bluez_card.{addr_part}"),
+            description: description.unwrap_or(name),
+        })
+    }
+
+    fn find_bluez_card_active_profile(pactl_cards: &str, card_name: &str) -> Option<String> {
+        let mut in_target = false;
+        for raw_line in pactl_cards.lines() {
+            let line = raw_line.trim();
+            if line.starts_with("Card #") {
+                in_target = false;
+            } else if let Some(name) = line.strip_prefix("Name:") {
+                in_target = name.trim().eq_ignore_ascii_case(card_name);
+            } else if in_target && let Some(profile) = line.strip_prefix("Active Profile:") {
+                return Some(profile.trim().to_owned());
+            }
+        }
+        None
+    }
+
+    fn is_output_only_bt_profile(profile: &str) -> bool {
+        let lower = profile.to_ascii_lowercase();
+        lower == "off" || lower.starts_with("a2dp-sink") || lower.starts_with("a2dp_sink")
+    }
+
+    /// Selects the highest-priority unmuted real hardware microphone from `pactl list sources`,
+    /// ignoring `.monitor` sinks, Jimmy's own virtual AEC sources, and Bluetooth loopbacks.
+    fn pick_best_physical_mic(pactl_sources: &str) -> Option<(String, String)> {
+        #[derive(Default)]
+        struct Candidate {
+            name: String,
+            description: String,
+            priority: i64,
+            muted: bool,
+            bluez_loopback: bool,
+        }
+        let mut best: Option<(i64, String, String)> = None;
+        let mut cur: Option<Candidate> = None;
+
+        let flush = |cand: Option<Candidate>, best: &mut Option<(i64, String, String)>| {
+            let Some(c) = cand else { return };
+            if c.name.is_empty()
+                || c.muted
+                || c.bluez_loopback
+                || c.name.ends_with(".monitor")
+                || c.name.starts_with("jimmy_aec_")
+                || c.name.starts_with("bluez_input.")
+            {
+                return;
+            }
+            let desc = if c.description.is_empty() {
+                c.name.clone()
+            } else {
+                c.description
+            };
+            if best.as_ref().is_none_or(|(p, _, _)| c.priority > *p) {
+                *best = Some((c.priority, c.name, desc));
+            }
+        };
+
+        for raw_line in pactl_sources.lines() {
+            let line = raw_line.trim();
+            if line.starts_with("Source #") {
+                flush(cur.take(), &mut best);
+                cur = Some(Candidate::default());
+                continue;
+            }
+            let Some(c) = cur.as_mut() else { continue };
+            if let Some(v) = line.strip_prefix("Name:") {
+                c.name = v.trim().to_owned();
+            } else if let Some(v) = line.strip_prefix("Description:") {
+                c.description = v.trim().to_owned();
+            } else if let Some(v) = line.strip_prefix("Mute:") {
+                c.muted = v.trim().eq_ignore_ascii_case("yes");
+            } else if let Some((k, v)) = line.split_once('=') {
+                let key = k.trim();
+                let val = v.trim().trim_matches('"');
+                if key == "priority.session"
+                    && let Ok(p) = val.parse::<i64>()
+                {
+                    c.priority = p;
+                } else if key == "bluez5.loopback" && val.eq_ignore_ascii_case("true") {
+                    c.bluez_loopback = true;
+                }
+            }
+        }
+        flush(cur.take(), &mut best);
+        best.map(|(_, name, desc)| (name, desc))
+    }
+
     fn render_aec_config(
         source_name: &str,
         capture_name: &str,
         monitor_name: &str,
         play_delay_ms: Option<u32>,
+        capture_target: Option<&str>,
     ) -> String {
         let play_delay_line = play_delay_ms
             .map(|ms| format!("            buffer.play_delay = {ms}/1000\n"))
+            .unwrap_or_default();
+        let capture_target_line = capture_target
+            .map(|target| {
+                let escaped = target.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("                target.object = \"{escaped}\"\n")
+            })
             .unwrap_or_default();
         format!(
             r#"# Temporary PipeWire WebRTC AEC3 filter client managed by Jimmy
@@ -149,7 +358,7 @@ context.modules = [
                 node.name = "{capture_name}"
                 node.description = "Jimmy AEC Mic Input"
                 node.passive = true
-            }}
+{capture_target_line}            }}
             sink.props = {{
                 node.name = "{monitor_name}"
                 node.description = "Jimmy AEC Speaker Reference"
@@ -174,6 +383,7 @@ context.modules = [
         child: Child,
         conf_path: PathBuf,
         source_name: String,
+        target_override: Option<String>,
     }
 
     impl PipeWireAecFilter {
@@ -184,7 +394,20 @@ context.modules = [
             let monitor_name = format!("jimmy_aec_monitor_{pid}");
             let conf_path = runtime_conf_path(pid);
             let play_delay_ms = detect_play_delay_ms();
-            let conf = render_aec_config(&source_name, &capture_name, &monitor_name, play_delay_ms);
+            let capture_override = detect_capture_target_override();
+            if let Some(ov) = &capture_override {
+                eprintln!(
+                    "jimmy: {}; using \"{}\" instead (switch headset to Headset/HFP profile in audio settings to use its built-in mic)",
+                    ov.reason, ov.description
+                );
+            }
+            let conf = render_aec_config(
+                &source_name,
+                &capture_name,
+                &monitor_name,
+                play_delay_ms,
+                capture_override.as_ref().map(|o| o.node_name.as_str()),
+            );
             fs::write(&conf_path, conf)
                 .with_context(|| format!("write PipeWire AEC config {}", conf_path.display()))?;
 
@@ -206,6 +429,7 @@ context.modules = [
                 child,
                 conf_path,
                 source_name,
+                target_override: capture_override.map(|o| o.node_name),
             };
 
             let deadline = Instant::now() + AEC_READY_TIMEOUT;
@@ -282,11 +506,15 @@ context.modules = [
                 .context("pw-record stdout pipe missing")?;
             let stop = Arc::new(AtomicBool::new(false));
             let reader_stop = stop.clone();
+            let current_target = filter.target_override.clone();
+            let zero_check_threshold = (rate as usize).saturating_mul(3);
 
             let reader = thread::spawn(move || {
                 // 20 ms at 16 kHz mono s16 = 320 samples = 640 bytes.
                 let mut buf = [0u8; 640];
                 let mut leftover: Option<u8> = None;
+                let mut consecutive_zeros: usize = 0;
+                let mut next_dead_check = Instant::now() + Duration::from_secs(3);
                 while !reader_stop.load(Ordering::Acquire) {
                     match stdout.read(&mut buf) {
                         Ok(0) => {
@@ -298,8 +526,12 @@ context.modules = [
                         Ok(n) => {
                             let mut idx = 0usize;
                             let mut dropped = 0usize;
+                            let mut any_nonzero = false;
+                            let mut chunk_samples = 0usize;
                             if let Some(prev) = leftover.take() {
                                 let sample = i16::from_le_bytes([prev, buf[0]]);
+                                any_nonzero |= sample != 0;
+                                chunk_samples += 1;
                                 if producer.push(sample).is_err() {
                                     dropped += 1;
                                 }
@@ -307,6 +539,8 @@ context.modules = [
                             }
                             while idx + 1 < n {
                                 let sample = i16::from_le_bytes([buf[idx], buf[idx + 1]]);
+                                any_nonzero |= sample != 0;
+                                chunk_samples += 1;
                                 if producer.push(sample).is_err() {
                                     dropped += 1;
                                 }
@@ -317,6 +551,25 @@ context.modules = [
                             }
                             if dropped > 0 {
                                 lost.fetch_add(dropped, Ordering::Relaxed);
+                            }
+                            if any_nonzero {
+                                consecutive_zeros = 0;
+                            } else {
+                                consecutive_zeros = consecutive_zeros.saturating_add(chunk_samples);
+                                if consecutive_zeros >= zero_check_threshold
+                                    && Instant::now() >= next_dead_check
+                                {
+                                    next_dead_check = Instant::now() + Duration::from_secs(5);
+                                    if let Some(ov) = detect_capture_target_override()
+                                        && current_target.as_deref() != Some(ov.node_name.as_str())
+                                    {
+                                        let _ = error.set(format!(
+                                            "{}; reconnecting to \"{}\"",
+                                            ov.reason, ov.description
+                                        ));
+                                        break;
+                                    }
+                                }
                             }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -356,19 +609,27 @@ context.modules = [
 
         #[test]
         fn renders_48khz_stereo_monitor_mode_webrtc_aec_config() {
-            let wired = render_aec_config("src_1", "cap_1", "mon_1", None);
+            let wired = render_aec_config("src_1", "cap_1", "mon_1", None, None);
             assert!(wired.contains("library.name = aec/libspa-aec-webrtc"));
             assert!(wired.contains("monitor.mode = true"));
             assert!(wired.contains("audio.rate = 48000"));
             assert!(wired.contains("audio.channels = 2"));
             assert!(wired.contains("buffer.max_size = 1000"));
             assert!(!wired.contains("buffer.play_delay"));
+            assert!(!wired.contains("target.object"));
             assert!(wired.contains("webrtc.noise_suppression = false"));
             assert!(wired.contains("priority.session = 0"));
             assert!(wired.contains("node.name = \"src_1\""));
 
-            let bt = render_aec_config("src_2", "cap_2", "mon_2", Some(220));
+            let bt = render_aec_config(
+                "src_2",
+                "cap_2",
+                "mon_2",
+                Some(220),
+                Some("alsa_input.usb-Yeti_Nano.analog-stereo"),
+            );
             assert!(bt.contains("buffer.play_delay = 220/1000"));
+            assert!(bt.contains("target.object = \"alsa_input.usb-Yeti_Nano.analog-stereo\""));
 
             assert_eq!(
                 parse_bluetooth_play_delay_ms(
@@ -380,6 +641,60 @@ context.modules = [
                 parse_bluetooth_play_delay_ms("node.name = \"alsa_output.pci.analog-stereo\""),
                 None
             );
+        }
+
+        #[test]
+        fn detects_dead_bluetooth_a2dp_loopback_and_picks_highest_priority_physical_mic() {
+            let inspect = r#"
+id 99, type PipeWire:Interface:Node
+    bluez5.loopback = "true"
+  * node.description = "i35"
+  * node.name = "bluez_input.2F:62:DE:92:6C:5A"
+"#;
+            let bt = parse_bluez_loopback_source(inspect).expect("bt loopback");
+            assert_eq!(bt.card_name, "bluez_card.2F_62_DE_92_6C_5A");
+            assert_eq!(bt.description, "i35");
+
+            let cards_a2dp = r#"
+Card #20614
+	Name: bluez_card.2F_62_DE_92_6C_5A
+	Active Profile: a2dp-sink
+"#;
+            let prof =
+                find_bluez_card_active_profile(cards_a2dp, &bt.card_name).expect("active profile");
+            assert!(is_output_only_bt_profile(&prof));
+            assert!(!is_output_only_bt_profile("headset-head-unit"));
+            assert!(!is_output_only_bt_profile("headset-head-unit-cvsd"));
+
+            let sources = r#"
+Source #11768
+	Name: alsa_input.pci-0000_09_00.4.analog-stereo
+	Description: Starship/Matisse HD Audio Controller Analog Stereo
+	Mute: no
+		priority.session = "2009"
+Source #11770
+	Name: alsa_input.usb-Blue_Microphones_Yeti_Nano.analog-stereo
+	Description: Yeti Nano Analog Stereo
+	Mute: no
+		priority.session = "2109"
+Source #20618
+	Name: bluez_input.2F:62:DE:92:6C:5A
+	Description: i35
+	Mute: no
+		bluez5.loopback = "true"
+		priority.session = "2500"
+Source #20621
+	Name: bluez_output.2F:62:DE:92:6C:5A.monitor
+	Description: Monitor of i35
+	Mute: no
+		priority.session = "2999"
+"#;
+            let picked = pick_best_physical_mic(sources).expect("fallback mic");
+            assert_eq!(
+                picked.0,
+                "alsa_input.usb-Blue_Microphones_Yeti_Nano.analog-stereo"
+            );
+            assert_eq!(picked.1, "Yeti Nano Analog Stereo");
         }
     }
 }

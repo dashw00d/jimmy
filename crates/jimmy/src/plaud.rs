@@ -702,7 +702,10 @@ enum PlaudMsg {
         event: ServerEvent,
         audio: Option<Vec<i16>>,
     },
-    HearingChanged(bool),
+    MicStateChanged {
+        hearing: bool,
+        turn_open: bool,
+    },
     ActionTaskResult(Box<ActionTaskResult>),
     PlexaUpdate(PlexaEventUpdate),
     AppUpdateFound {
@@ -730,8 +733,10 @@ impl PlaudLink {
         });
     }
 
-    pub fn hearing_changed(&self, hearing: bool) {
-        let _ = self.tx.send(PlaudMsg::HearingChanged(hearing));
+    pub fn mic_state_changed(&self, hearing: bool, turn_open: bool) {
+        let _ = self
+            .tx
+            .send(PlaudMsg::MicStateChanged { hearing, turn_open });
     }
 }
 
@@ -1357,7 +1362,7 @@ fn msg_priority(msg: &PlaudMsg) -> u8 {
         PlaudMsg::Stop => 0,
         PlaudMsg::Control(_) => 1,
         PlaudMsg::Tray(_) => 2,
-        PlaudMsg::HearingChanged(_) => 3,
+        PlaudMsg::MicStateChanged { .. } => 3,
         PlaudMsg::Event { .. } => 4,
         PlaudMsg::ActionTaskResult(_) => 5,
         PlaudMsg::PlexaUpdate(_) => 6,
@@ -1536,6 +1541,12 @@ fn run_worker(
                                 t.update(move |s| {
                                     s.mic_muted = muted;
                                     s.activity = TrayActivity::Listening;
+                                    if muted {
+                                        s.flags.turn_open = false;
+                                        s.flags.transcribing = false;
+                                        s.flags.speaking = false;
+                                        s.flags.follow_up = false;
+                                    }
                                 });
                             }
                             if muted {
@@ -1636,6 +1647,7 @@ fn run_worker(
                             if let Some(t) = &tray {
                                 t.update(move |s| {
                                     s.activity = TrayActivity::Hearing;
+                                    s.flags.turn_open = true;
                                     s.flags.transcribing = true;
                                     s.flags.speaking = false;
                                     s.flags.follow_up = false;
@@ -1687,6 +1699,15 @@ fn run_worker(
                                     }
                                 }
                                 exchange.reset_idle();
+                                if let Some(t) = &tray {
+                                    t.update(|s| {
+                                        s.activity = TrayActivity::Listening;
+                                        s.flags.turn_open = false;
+                                        s.flags.transcribing = false;
+                                        s.flags.speaking = false;
+                                        s.flags.follow_up = false;
+                                    });
+                                }
                                 send(ClientEvent::Cancel { turn: None });
                             }
                         }
@@ -1919,17 +1940,14 @@ fn run_worker(
                             eprintln!("jimmy: update check failed ({message})");
                         }
                     }
-                    PlaudMsg::HearingChanged(hearing) => {
+                    PlaudMsg::MicStateChanged { hearing, turn_open } => {
                         if let Some(t) = &tray {
                             t.update(move |s| {
                                 s.flags.transcribing = hearing;
-                                if hearing && !s.flags.speaking && !s.flags.voice_thinking {
-                                    s.activity = TrayActivity::Hearing;
-                                } else if !hearing && s.activity == TrayActivity::Hearing {
-                                    s.activity = if s.flags.speaking {
-                                        TrayActivity::Speaking
-                                    } else if s.flags.voice_thinking {
-                                        TrayActivity::Thinking
+                                s.flags.turn_open = turn_open;
+                                if !s.flags.speaking && !s.flags.voice_thinking {
+                                    s.activity = if hearing || turn_open {
+                                        TrayActivity::Hearing
                                     } else if s.flags.follow_up {
                                         TrayActivity::FollowUp
                                     } else {
@@ -2090,6 +2108,7 @@ fn run_worker(
                             if let Some(t) = &tray {
                                 t.update(move |s| {
                                     s.activity = TrayActivity::Hearing;
+                                    s.flags.turn_open = true;
                                     s.flags.transcribing = true;
                                     s.flags.follow_up = false;
                                     if did_interrupt {
@@ -2145,6 +2164,7 @@ fn run_worker(
                             if let Some(t) = &tray {
                                 t.update(move |s| {
                                     s.activity = TrayActivity::Hearing;
+                                    s.flags.turn_open = true;
                                     s.flags.transcribing = true;
                                     s.flags.follow_up = false;
                                     if did_interrupt {
@@ -2156,11 +2176,20 @@ fn run_worker(
                         }
                         ServerEvent::SpeechEnd { .. } => {
                             exchange.on_user_end(Instant::now());
+                            if let Some(t) = &tray {
+                                t.update(|s| {
+                                    s.flags.turn_open = false;
+                                    s.flags.transcribing = false;
+                                });
+                            }
                         }
                         ServerEvent::Error { .. } => {
                             exchange.on_stt_error();
                             if let Some(t) = &tray {
-                                t.update(|s| s.flags.transcribing = false);
+                                t.update(|s| {
+                                    s.flags.turn_open = false;
+                                    s.flags.transcribing = false;
+                                });
                             }
                         }
                         ServerEvent::SpeakStart { .. } => {
@@ -2300,7 +2329,11 @@ fn run_worker(
                                     } else {
                                         TrayActivity::Listening
                                     };
-                                    t.update(move |s| s.activity = next);
+                                    t.update(move |s| {
+                                        s.activity = next;
+                                        s.flags.turn_open = false;
+                                        s.flags.transcribing = false;
+                                    });
                                 }
                                 continue;
                             }
@@ -2679,6 +2712,7 @@ fn run_worker(
                             if let Some(t) = &tray {
                                 t.update(|s| {
                                     s.activity = TrayActivity::Thinking;
+                                    s.flags.turn_open = false;
                                     s.flags.transcribing = false;
                                     s.flags.voice_thinking = true;
                                     s.flags.follow_up = false;

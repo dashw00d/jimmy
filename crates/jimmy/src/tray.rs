@@ -17,14 +17,24 @@ pub enum TrayActivity {
     Speaking,
 }
 
-/// Concurrent live subsystem indicators rendered simultaneously as a ring tint
-/// + 4 non-overlapping corner badges on Jimmy's tray icon:
-/// - Top-Right (Red): actively hearing / transcribing user speech
-/// - Top-Left (Purple): Person-Facing Voice Jimmy thinking
-/// - Bottom-Right (Gold): Background Action Jimmy sub-agent running / queued
-/// - Bottom-Left (Orange / Cyan / Indigo): interrupted/paused speech, speaking TTS, or queued updates
+/// Concurrent live subsystem indicators rendered on Jimmy's tray icon.
+///
+/// Primary circle background answers **"Can I talk right now?"**:
+/// - **Slate Gray:** Standby — say `"Hey Jimmy"` (or hold Mouse 3) to wake
+/// - **Bright Green:** TALK NOW — `"Hey Jimmy"` is active or follow-up window is open
+/// - **Warm Amber:** Thinking — processing what you just said
+/// - **Sky Blue:** Speaking — Jimmy is talking aloud
+/// - **Red Slash:** Mic Muted
+///
+/// Recognizable white-on-pill mini-glyphs show live activity without mystery dots:
+/// - Top-Right `|‖|` (green): actively hearing / transcribing your voice
+/// - Top-Right `•••` (amber): Voice Jimmy thinking
+/// - Top-Right `))` (blue): Jimmy speaking aloud
+/// - Bottom-Right `»` (gold): Background Action Jimmy executing a Plexa task
+/// - Bottom-Left `!` (orange): paused speech or unresolved go-ahead waiting on you
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TrayStatusFlags {
+    pub turn_open: bool,
     pub transcribing: bool,
     pub interrupted: bool,
     pub voice_thinking: bool,
@@ -105,33 +115,68 @@ const ICON_MUTED_32: &[u8] = include_bytes!("../assets/tray-muted-32.argb");
 #[cfg(target_os = "linux")]
 const ICON_MUTED_64: &[u8] = include_bytes!("../assets/tray-muted-64.argb");
 
-/// Formats a human-readable concurrent status line listing every active
-/// subsystem at once (e.g. "Transcribing · Action Jimmy (2) · Paused speech").
+/// True when the user can speak freely right now without saying the wake phrase
+/// (either `"Hey Jimmy"` / PTT activated a turn, the post-reply follow-up window
+/// is open, or Open Mic mode is selected).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) fn can_talk_now(state: &TrayState) -> bool {
+    if state.mic_muted {
+        return false;
+    }
+    let f = state.flags;
+    let voice_thinking = f.voice_thinking || state.activity == TrayActivity::Thinking;
+    let speaking = f.speaking || state.activity == TrayActivity::Speaking;
+    if voice_thinking || speaking {
+        return false;
+    }
+    f.turn_open
+        || f.follow_up
+        || state.activity == TrayActivity::Hearing
+        || state.activity == TrayActivity::FollowUp
+        || state.mode == Mode::Open
+}
+
+/// Formats a plain-English live status line answering "Can I talk right now?"
+/// plus any active background work (Action Jimmy / unresolved go-aheads).
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn describe_concurrent_states(state: &TrayState) -> String {
     if state.mic_muted {
         return "Mic Muted".into();
     }
     let f = state.flags;
-    let transcribing = f.transcribing || state.activity == TrayActivity::Hearing;
+    let hearing = f.transcribing;
     let voice_thinking = f.voice_thinking || state.activity == TrayActivity::Thinking;
     let speaking = f.speaking || state.activity == TrayActivity::Speaking;
     let follow_up = f.follow_up || state.activity == TrayActivity::FollowUp;
+    let turn_open = f.turn_open || state.activity == TrayActivity::Hearing;
     let action_acting = f.action_acting || state.queued_tasks > 0;
 
     let mut parts: Vec<String> = Vec::new();
-    if transcribing {
-        parts.push("Transcribing".into());
-    }
-    if f.interrupted {
-        parts.push("Paused/Interrupted".into());
-    }
     if voice_thinking {
-        parts.push("Voice Thinking".into());
+        parts.push("Thinking...".into());
+    } else if speaking {
+        if hearing {
+            parts.push("Speaking · Hearing you".into());
+        } else {
+            parts.push("Speaking".into());
+        }
+    } else if turn_open {
+        if hearing {
+            parts.push("TALK NOW · Hearing your voice".into());
+        } else {
+            parts.push("TALK NOW (Listening for more)".into());
+        }
+    } else if follow_up {
+        parts.push("TALK NOW (Follow-up open)".into());
+    } else if state.mode == Mode::Open {
+        parts.push("TALK NOW (Open mic)".into());
+    } else if state.mode == Mode::Ptt {
+        let ptt = state.ptt_hotkey.as_deref().unwrap_or("PTT");
+        parts.push(format!("Standby — Hold {ptt} to talk"));
+    } else {
+        parts.push(format!("Standby — Say \"{}\"", state.wake_phrase));
     }
-    if speaking {
-        parts.push("Speaking".into());
-    }
+
     if action_acting {
         if state.queued_tasks > 0 {
             parts.push(format!("Action Jimmy ({})", state.queued_tasks));
@@ -139,33 +184,36 @@ pub(crate) fn describe_concurrent_states(state: &TrayState) -> String {
             parts.push("Action Jimmy".into());
         }
     }
+    if f.interrupted {
+        parts.push("Paused speech".into());
+    }
     if state.unresolved_count > 0 {
         parts.push(format!("Unresolved ({})", state.unresolved_count));
-    }
-    if parts.is_empty() {
-        if follow_up {
-            parts.push("Listening (follow-up)".into());
-        } else {
-            parts.push("Listening".into());
-        }
     }
     parts.join(" · ")
 }
 
-/// Composites a live ARGB32 tray icon (32x32 or 64x64) representing ALL active
-/// states simultaneously via base mascot ring tint + 4 non-overlapping corner
-/// indicator badges (Red=Transcribing, Purple=Voice Thinking, Gold=Action Jimmy,
-/// Orange/Cyan/Indigo=Interrupted/Speaking/Queued Updates).
+/// Composites a clear, traffic-light ARGB32 tray icon (32x32 or 64x64):
+/// - **Slate Gray circle:** Standby (say `"Hey Jimmy"` or hold Mouse 3)
+/// - **Bright Green circle:** TALK NOW (`"Hey Jimmy"` activated / follow-up open)
+/// - **Warm Amber circle:** Thinking
+/// - **Sky Blue circle:** Jimmy speaking
+/// - **Red Slash:** Mic muted
+///
+/// Plus crisp recognizable white-on-pill mini-glyphs (`|‖|` hearing voice,
+/// `•••` thinking, `))` speaking, `»` Action Jimmy working, `!` waiting on you).
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn compose_argb_icon(size: usize, state: &TrayState) -> Vec<u8> {
     let f = state.flags;
-    let transcribing = !state.mic_muted && (f.transcribing || state.activity == TrayActivity::Hearing);
+    let hearing = !state.mic_muted && f.transcribing;
     let voice_thinking = !state.mic_muted && (f.voice_thinking || state.activity == TrayActivity::Thinking);
     let speaking = !state.mic_muted && (f.speaking || state.activity == TrayActivity::Speaking);
-    let follow_up = !state.mic_muted && (f.follow_up || state.activity == TrayActivity::FollowUp);
+    let talk_now = can_talk_now(state);
     let action_acting = f.action_acting || state.queued_tasks > 0;
-    let interrupted = !state.mic_muted && f.interrupted;
+    let waiting_on_user =
+        !state.mic_muted && (f.interrupted || state.queued_updates > 0 || state.unresolved_count > 0);
 
+    let mut standby_desaturate = false;
     let base: &[u8] = if state.mic_muted {
         #[cfg(target_os = "linux")]
         {
@@ -175,16 +223,8 @@ pub(crate) fn compose_argb_icon(size: usize, state: &TrayState) -> Vec<u8> {
         {
             ICON_MUTED_32
         }
-    } else if speaking || follow_up || voice_thinking {
-        #[cfg(target_os = "linux")]
-        {
-            if size == 64 { ICON_ACTIVE_64 } else { ICON_ACTIVE_32 }
-        }
-        #[cfg(target_os = "windows")]
-        {
-            ICON_ACTIVE_32
-        }
-    } else if state.updates_muted || state.dry_run {
+    } else if voice_thinking {
+        // Warm amber circle = Thinking
         #[cfg(target_os = "linux")]
         {
             if size == 64 { ICON_QUIET_64 } else { ICON_QUIET_32 }
@@ -193,7 +233,29 @@ pub(crate) fn compose_argb_icon(size: usize, state: &TrayState) -> Vec<u8> {
         {
             ICON_QUIET_32
         }
+    } else if speaking {
+        // Sky blue circle = Speaking
+        #[cfg(target_os = "linux")]
+        {
+            if size == 64 { ICON_ACTIVE_64 } else { ICON_ACTIVE_32 }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            ICON_ACTIVE_32
+        }
+    } else if talk_now {
+        // Vivid green circle = TALK NOW! ("Hey Jimmy" active / follow-up open)
+        #[cfg(target_os = "linux")]
+        {
+            if size == 64 { ICON_LISTENING_64 } else { ICON_LISTENING_32 }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            ICON_LISTENING_32
+        }
     } else {
+        // Standby = Calm Slate Gray circle (recolored cleanly from ICON_LISTENING)
+        standby_desaturate = true;
         #[cfg(target_os = "linux")]
         {
             if size == 64 { ICON_LISTENING_64 } else { ICON_LISTENING_32 }
@@ -208,36 +270,52 @@ pub(crate) fn compose_argb_icon(size: usize, state: &TrayState) -> Vec<u8> {
     let s = size as f32;
     let c = (s - 1.0) * 0.5;
 
-    // Vividly color-code the outer ring for EVERY primary active state so the
-    // taskbar icon reads cleanly at a glance even on small 22px-24px panels:
-    //   Red = Transcribing | Orange = Interrupted/Paused | Purple = Voice Thinking
-    //   Cyan = Speaking    | Gold = Action Jimmy Acting  | Sky Blue = Follow-Up Open
-    let ring_tint: Option<(u8, u8, u8)> = if state.mic_muted {
+    if standby_desaturate {
+        // Chroma-key the bright green background circle to calm slate gray
+        // while keeping Jimmy's face, glasses, headset, cigarette, and cup intact.
+        for px in buf.as_chunks_mut::<4>().0 {
+            if px[0] < 40 {
+                continue;
+            }
+            let (r, g, b) = (px[1] as f32, px[2] as f32, px[3] as f32);
+            let max_rb = r.max(b);
+            if g > max_rb + 10.0 {
+                let w = ((g - max_rb - 10.0) / 85.0).clamp(0.0, 1.0);
+                // Preserve luminance variation while shifting green -> cool slate.
+                let lum = (0.299 * r + 0.587 * g + 0.114 * b) / 140.0;
+                let sr = (66.0 * lum).clamp(32.0, 108.0);
+                let sg = (78.0 * lum).clamp(38.0, 122.0);
+                let sb = (96.0 * lum).clamp(48.0, 144.0);
+                px[1] = (r * (1.0 - w) + sr * w).round() as u8;
+                px[2] = (g * (1.0 - w) + sg * w).round() as u8;
+                px[3] = (b * (1.0 - w) + sb * w).round() as u8;
+            }
+        }
+    }
+
+    // Crisp vivid outer ring reinforces the primary state even on tiny 22px panels.
+    let ring_rgb: Option<(u8, u8, u8)> = if state.mic_muted {
         None
-    } else if transcribing {
-        Some((255, 36, 76)) // vivid crimson-red
-    } else if interrupted {
-        Some((255, 115, 0)) // bright orange paused/barge-in
     } else if voice_thinking {
-        Some((168, 85, 247)) // vivid purple voice agent thinking
+        Some((245, 158, 11)) // warm amber
     } else if speaking {
-        Some((6, 214, 245)) // bright cyan speaking TTS
-    } else if action_acting {
-        Some((245, 158, 11)) // bright gold Action Jimmy working
-    } else if follow_up {
-        Some((59, 130, 246)) // sky blue follow-up window open
+        Some((14, 165, 233)) // bright sky blue
+    } else if talk_now {
+        Some((34, 197, 94)) // vivid neon green = GO / TALK NOW
+    } else if state.updates_muted || state.dry_run {
+        Some((148, 163, 184)) // muted light slate
     } else {
-        None
+        Some((100, 116, 139)) // calm slate gray = Standby
     };
-    if let Some((rr, rg, rb)) = ring_tint {
-        let r_inner = s * 0.405;
+    if let Some((rr, rg, rb)) = ring_rgb {
+        let r_inner = s * 0.42;
         let r_outer = s * 0.495;
         for y in 0..size {
             for x in 0..size {
                 let d = ((x as f32 - c).powi(2) + (y as f32 - c).powi(2)).sqrt();
                 if d >= r_inner && d <= r_outer {
                     let i = (y * size + x) * 4;
-                    if buf[i] > 160 {
+                    if buf[i] > 140 {
                         buf[i] = 255;
                         buf[i + 1] = rr;
                         buf[i + 2] = rg;
@@ -248,49 +326,100 @@ pub(crate) fn compose_argb_icon(size: usize, state: &TrayState) -> Vec<u8> {
         }
     }
 
-    // 4 simultaneous high-contrast corner indicator badges (large enough to stay
-    // crisp even when downscaled to 22px KDE / 16px Windows system trays).
-    let rad = s * 0.205;
-    let margin = s * 0.215;
-    // Top-Right: RED = actively transcribing speech
-    if transcribing {
-        draw_badge(&mut buf, size, s - margin, margin, rad, (255, 34, 68));
-    }
-    // Top-Left: PURPLE = Person-Facing Voice Jimmy thinking
-    if voice_thinking {
-        draw_badge(&mut buf, size, margin, margin, rad, (168, 85, 247));
-    }
-    // Bottom-Right: GOLD = Action Jimmy background sub-agent running / queued
-    if action_acting {
-        draw_badge(&mut buf, size, s - margin, s - margin, rad, (245, 158, 11));
-    }
-    // Bottom-Left: ORANGE = interrupted/paused speech | CYAN = speaking TTS | INDIGO = queued updates or unresolved items
-    if interrupted {
-        draw_badge(&mut buf, size, margin, s - margin, rad, (255, 107, 0));
+    // Iconic white-on-pill mini-badges (recognizable symbols instead of mystery dots!):
+    let top_rad = s * 0.22;
+    let top_margin = s * 0.235;
+    let bot_rad = s * 0.175;
+    let bot_margin = s * 0.195;
+
+    // Top-Right primary activity glyph:
+    //   `|‖|` (emerald pill) = Actively hearing your voice right now
+    //   `•••` (amber pill)   = Voice Jimmy thinking
+    //   `))`  (sky blue)     = Jimmy speaking aloud
+    if hearing {
+        draw_glyph_badge(
+            &mut buf,
+            size,
+            s - top_margin,
+            top_margin,
+            top_rad,
+            (22, 163, 74),
+            BadgeGlyph::AudioBars,
+        );
+    } else if voice_thinking {
+        draw_glyph_badge(
+            &mut buf,
+            size,
+            s - top_margin,
+            top_margin,
+            top_rad,
+            (217, 119, 6),
+            BadgeGlyph::ThinkingDots,
+        );
     } else if speaking {
-        draw_badge(&mut buf, size, margin, s - margin, rad, (6, 214, 245));
-    } else if (state.queued_updates > 0 || state.unresolved_count > 0) && !state.mic_muted {
-        draw_badge(&mut buf, size, margin, s - margin, rad, (99, 102, 241));
+        draw_glyph_badge(
+            &mut buf,
+            size,
+            s - top_margin,
+            top_margin,
+            top_rad,
+            (2, 132, 199),
+            BadgeGlyph::SpeakerWaves,
+        );
+    }
+
+    // Bottom-Right secondary badge: Gold `»` ONLY while Background Action Jimmy is working
+    if action_acting {
+        draw_glyph_badge(
+            &mut buf,
+            size,
+            s - bot_margin,
+            s - bot_margin,
+            bot_rad,
+            (202, 138, 4),
+            BadgeGlyph::ActionArrow,
+        );
+    }
+
+    // Bottom-Left secondary badge: Orange `!` ONLY when paused speech / unresolved go-ahead waits
+    if waiting_on_user {
+        draw_glyph_badge(
+            &mut buf,
+            size,
+            bot_margin,
+            s - bot_margin,
+            bot_rad,
+            (234, 88, 12),
+            BadgeGlyph::Exclamation,
+        );
     }
 
     buf
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-fn draw_badge(
+#[derive(Clone, Copy)]
+enum BadgeGlyph {
+    AudioBars,    // `|‖|` — hearing your voice
+    ThinkingDots, // `•••` — thinking
+    SpeakerWaves, // `))`  — Jimmy speaking
+    ActionArrow,  // `»`   — Action Jimmy running background task
+    Exclamation,  // `!`   — paused speech or unresolved go-ahead waiting
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn draw_glyph_badge(
     buf: &mut [u8],
     size: usize,
     cx: f32,
     cy: f32,
     radius: f32,
-    core_rgb: (u8, u8, u8),
+    fill_rgb: (u8, u8, u8),
+    glyph: BadgeGlyph,
 ) {
     let halo_r = radius + (size as f32 * 0.045).max(1.2);
     let rim_r = radius;
-    let core_r = radius * 0.74;
-    let glint_x = cx - radius * 0.25;
-    let glint_y = cy - radius * 0.25;
-    let glint_r = (radius * 0.22).max(0.8);
+    let core_r = radius * 0.84;
 
     let min_x = (cx - halo_r - 1.0).floor().max(0.0) as usize;
     let max_x = (cx + halo_r + 1.0).ceil().min((size - 1) as f32) as usize;
@@ -299,28 +428,60 @@ fn draw_badge(
 
     for y in min_y..=max_y {
         for x in min_x..=max_x {
-            let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let d = (dx * dx + dy * dy).sqrt();
             if d > halo_r + 0.5 {
                 continue;
             }
             let (r, g, b, a) = if d <= core_r {
-                let dg = ((x as f32 - glint_x).powi(2) + (y as f32 - glint_y).powi(2)).sqrt();
-                if dg <= glint_r {
-                    // Subtle bright highlight inside the LED dot
-                    (
-                        core_rgb.0.saturating_add(70),
-                        core_rgb.1.saturating_add(70),
-                        core_rgb.2.saturating_add(70),
-                        255u8,
-                    )
+                let nx = dx / core_r; // normalized [-1..1]
+                let ny = dy / core_r;
+                let is_white = match glyph {
+                    BadgeGlyph::AudioBars => {
+                        // 3 crisp vertical equalizer bars: short-tall-medium (`|‖|`)
+                        let bar1 = (-0.64..=-0.36).contains(&nx) && (-0.34..=0.42).contains(&ny);
+                        let bar2 = (-0.15..=0.15).contains(&nx) && (-0.66..=0.66).contains(&ny);
+                        let bar3 = (0.36..=0.64).contains(&nx) && (-0.48..=0.48).contains(&ny);
+                        bar1 || bar2 || bar3
+                    }
+                    BadgeGlyph::ThinkingDots => {
+                        // 3 crisp horizontal ellipsis dots (`•••`) with clean separation
+                        let dot_r2 = 0.17 * 0.17;
+                        ((nx + 0.57).powi(2) + ny * ny <= dot_r2)
+                            || (nx * nx + ny * ny <= dot_r2)
+                            || ((nx - 0.57).powi(2) + ny * ny <= dot_r2)
+                    }
+                    BadgeGlyph::SpeakerWaves => {
+                        // Crisp speaker dot on left + two right-facing sound arcs (`•))`)
+                        let left_dot = (nx + 0.45).powi(2) + ny * ny <= 0.22 * 0.22;
+                        let rd = ((nx + 0.45).powi(2) + ny * ny).sqrt();
+                        let angle_ok = nx > -0.25 && ny.abs() <= (nx + 0.48) * 0.85;
+                        let arc1 = angle_ok && (0.42..=0.62).contains(&rd);
+                        let arc2 = angle_ok && (0.78..=0.98).contains(&rd);
+                        left_dot || arc1 || arc2
+                    }
+                    BadgeGlyph::ActionArrow => {
+                        // Crisp right-pointing play/action chevron (`▸`)
+                        (-0.35..=0.48).contains(&nx) && ny.abs() <= (0.50 - nx) * 0.72
+                    }
+                    BadgeGlyph::Exclamation => {
+                        // Crisp exclamation mark (`!`)
+                        let stem = (-0.17..=0.17).contains(&nx) && (-0.64..=0.14).contains(&ny);
+                        let dot = nx * nx + (ny - 0.48).powi(2) <= 0.19 * 0.19;
+                        stem || dot
+                    }
+                };
+                if is_white {
+                    (255u8, 255u8, 255u8, 255u8)
                 } else {
-                    (core_rgb.0, core_rgb.1, core_rgb.2, 255u8)
+                    (fill_rgb.0, fill_rgb.1, fill_rgb.2, 255u8)
                 }
             } else if d <= rim_r {
                 (255u8, 255u8, 255u8, 255u8)
             } else {
                 let cov = (halo_r + 0.5 - d).clamp(0.0, 1.0);
-                (16u8, 18u8, 24u8, (cov * 255.0).round() as u8)
+                (15u8, 23u8, 42u8, (cov * 255.0).round() as u8)
             };
             let i = (y * size + x) * 4;
             blend_argb(&mut buf[i..i + 4], a, r, g, b);
@@ -569,6 +730,11 @@ mod imp {
             }
             hints.push("Middle-click: Mute updates".into());
             desc.push('\n');
+            desc.push_str(&format!(
+                "Colors: Gray = Say \"{}\" · Green = Talk Now · Amber = Thinking · Blue = Speaking · Red = Muted",
+                self.state.wake_phrase
+            ));
+            desc.push('\n');
             desc.push_str(&hints.join(" · "));
             ToolTip {
                 icon_name: String::new(),
@@ -596,6 +762,62 @@ mod imp {
                 StandardItem {
                     label: format!("Jimmy — {}", self.status_text()),
                     enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+                SubMenu {
+                    label: "Icon Guide (What Colors Mean)".into(),
+                    icon_name: "help-about".into(),
+                    submenu: vec![
+                        StandardItem {
+                            label: format!("Gray Circle — Standby (say \"{}\" or hold PTT)", self.state.wake_phrase),
+                            enabled: false,
+                            ..Default::default()
+                        }
+                        .into(),
+                        StandardItem {
+                            label: "Bright Green Circle — TALK NOW (mic open, no wake word needed)".into(),
+                            enabled: false,
+                            ..Default::default()
+                        }
+                        .into(),
+                        StandardItem {
+                            label: "Green ||| Badge — Actively picking up your voice".into(),
+                            enabled: false,
+                            ..Default::default()
+                        }
+                        .into(),
+                        StandardItem {
+                            label: "Amber Circle (...) — Thinking".into(),
+                            enabled: false,
+                            ..Default::default()
+                        }
+                        .into(),
+                        StandardItem {
+                            label: "Sky Blue Circle ()) — Jimmy speaking".into(),
+                            enabled: false,
+                            ..Default::default()
+                        }
+                        .into(),
+                        StandardItem {
+                            label: "Red Slash — Mic muted".into(),
+                            enabled: false,
+                            ..Default::default()
+                        }
+                        .into(),
+                        StandardItem {
+                            label: "Gold Corner (▸) — Background Action Jimmy running a task".into(),
+                            enabled: false,
+                            ..Default::default()
+                        }
+                        .into(),
+                        StandardItem {
+                            label: "Orange Corner (!) — Paused speech or unresolved go-ahead waiting".into(),
+                            enabled: false,
+                            ..Default::default()
+                        }
+                        .into(),
+                    ],
                     ..Default::default()
                 }
                 .into(),
@@ -1059,32 +1281,49 @@ mod imp {
 
         #[test]
         fn renders_valid_32x32_and_64x64_argb_icons_for_all_states_and_concurrent_badges() {
-            let mut idle = sample_state();
-            let idle64 = compose_argb_icon(64, &idle);
-            assert_eq!(idle64.len(), 64 * 64 * 4);
+            let standby = sample_state();
+            let standby64 = compose_argb_icon(64, &standby);
+            assert_eq!(standby64.len(), 64 * 64 * 4);
             // Center pixel is opaque.
-            assert_eq!(idle64[(32 * 64 + 32) * 4], 255);
+            assert_eq!(standby64[(32 * 64 + 32) * 4], 255);
+            assert!(!can_talk_now(&standby));
+            assert!(describe_concurrent_states(&standby).contains("Standby"));
 
-            // Light all 4 concurrent badges at once (transcribing + voice_thinking + action_acting + interrupted).
-            idle.flags = TrayStatusFlags {
+            // "Hey Jimmy" activated (turn_open = true): bright green TALK NOW state!
+            let mut talk_now = sample_state();
+            talk_now.flags.turn_open = true;
+            assert!(can_talk_now(&talk_now));
+            let talk64 = compose_argb_icon(64, &talk_now);
+            assert_ne!(
+                talk64, standby64,
+                "TALK NOW (bright green) must be visually distinct from Standby (slate gray)"
+            );
+            assert!(describe_concurrent_states(&talk_now).contains("TALK NOW"));
+
+            // Hearing voice + background Action Jimmy + paused/unresolved waiting:
+            let mut multi = sample_state();
+            multi.flags = TrayStatusFlags {
+                turn_open: true,
                 transcribing: true,
-                voice_thinking: true,
+                voice_thinking: false,
                 action_acting: true,
                 interrupted: true,
                 speaking: false,
                 follow_up: false,
             };
-            idle.queued_tasks = 2;
-            let multi32 = compose_argb_icon(32, &idle);
-            let multi64 = compose_argb_icon(64, &idle);
+            multi.queued_tasks = 2;
+            multi.unresolved_count = 1;
+            let multi32 = compose_argb_icon(32, &multi);
+            let multi64 = compose_argb_icon(64, &multi);
             assert_eq!(multi32.len(), 32 * 32 * 4);
             assert_eq!(multi64.len(), 64 * 64 * 4);
-            assert_ne!(multi64, idle64, "concurrent badges must visibly change icon");
-            let desc = describe_concurrent_states(&idle);
-            assert!(desc.contains("Transcribing"), "{desc}");
-            assert!(desc.contains("Voice Thinking"), "{desc}");
+            assert_ne!(multi64, talk64, "voice bars & corner badges must visibly change icon");
+            let desc = describe_concurrent_states(&multi);
+            assert!(desc.contains("TALK NOW"), "{desc}");
+            assert!(desc.contains("Hearing your voice"), "{desc}");
             assert!(desc.contains("Action Jimmy (2)"), "{desc}");
-            assert!(desc.contains("Paused/Interrupted"), "{desc}");
+            assert!(desc.contains("Paused speech"), "{desc}");
+            assert!(desc.contains("Unresolved (1)"), "{desc}");
         }
     }
 }
@@ -1483,6 +1722,8 @@ mod imp {
             }
             let title = wide_null(&tooltip_for(&state));
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, title.as_ptr());
+            let key = wide_null("Gray=Standby | Green=Talk Now | Amber=Think | Blue=Speak");
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, key.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
             let mute_label = match &state.mute_hotkey {

@@ -182,6 +182,10 @@ struct Utterance {
     followup_wake_checked: bool,
     /// True once we've checked for a trailing stop word during the current silence pause.
     stop_word_checked: bool,
+    /// Number of command words already acknowledged by a mid-turn courtesy bleep.
+    chunk_ack_words: usize,
+    /// Sample offset already acknowledged by a mid-turn courtesy bleep.
+    chunk_ack_samples: usize,
     /// Consecutive non-explicit barge-in passes that passed strict echo/confidence
     /// checks during active TTS, preventing single-pass residual AEC blips from
     /// cutting off Jimmy while preserving every opening word of real user speech.
@@ -212,6 +216,8 @@ impl Utterance {
             started_near_speak_end: false,
             followup_wake_checked: false,
             stop_word_checked: false,
+            chunk_ack_words: 0,
+            chunk_ack_samples: 0,
             barge_in_confirm_count: 0,
         }
     }
@@ -350,6 +356,10 @@ pub struct Session<S, T, V = EnergyVad> {
     /// captured while TTS was actively playing under AEC; delivered as `Final`
     /// right after TTS finishes so they never cut off Jimmy mid-sentence.
     deferred_finals: VecDeque<(Transcript, Option<Vec<i16>>)>,
+    /// Set to `true` right after a short post-speech pause (~600 ms) confirms new
+    /// transcribed words while Jimmy still waits out a generous `endpoint_ms`
+    /// pause window; polled by local audio output to play a quick courtesy bleep.
+    chunk_heard: bool,
 }
 
 impl<S: Stt, T: Tts> Session<S, T> {
@@ -405,6 +415,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             flush: false,
             last_audio: None,
             deferred_finals: VecDeque::new(),
+            chunk_heard: false,
         }
     }
 
@@ -415,12 +426,37 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         self.playback_revision
     }
 
-    /// True whenever VAD has opened an active capture buffer (including early
-    /// capture while TTS is playing, before a multi-word barge-in cuts off speech).
+    /// True while Jimmy has an active, wake-activated (or PTT) turn open and is
+    /// waiting for the user to speak or finish their thought (stays true across
+    /// mid-sentence pauses until the turn endpoints).
+    pub fn is_turn_open(&self) -> bool {
+        self.ptt
+            || self
+                .utterance
+                .as_ref()
+                .is_some_and(|u| !u.wake_required)
+    }
+
+    /// True while Jimmy is actively picking up the user's voice right now:
+    /// - inside an open post-wake / follow-up / PTT turn (`silence < 400 ms`), OR
+    /// - during active TTS playback when clear foreground speech (`raw_peak_rms >= 180`)
+    ///   is detected (barge-in capture).
+    ///
+    /// Never triggers on random room noise during standby before `"Hey Jimmy"` activates.
     pub fn is_hearing_speech(&self) -> bool {
-        self.utterance
-            .as_ref()
-            .is_some_and(|u| u.silence < samples(500))
+        self.utterance.as_ref().is_some_and(|u| {
+            u.silence < samples(400)
+                && (!u.wake_required
+                    || (self.is_actively_playing() && u.raw_peak_rms >= 180.0))
+        })
+    }
+
+    /// Returns `true` once right after a short pause (~600 ms) confirms a newly
+    /// transcribed chunk of speech while Jimmy is still waiting out a generous
+    /// `endpoint_ms` silence window (so the local audio runner can play a subtle
+    /// courtesy bleep).
+    pub fn take_chunk_heard(&mut self) -> bool {
+        std::mem::take(&mut self.chunk_heard)
     }
 
     pub fn codec(&self) -> Codec {
@@ -959,7 +995,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             self.check_followup_bare_wake();
         } else if !self.ptt
             && !utterance.stop_word_checked
-            && utterance.silence >= samples(if utterance.wake_match.is_some() && utterance.audio.len() <= samples(6_000) { 600 } else { 750 })
+            && utterance.silence >= samples(600)
             && utterance.audio.len() > samples(600)
         {
             self.check_stop_word();
@@ -1282,32 +1318,65 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         };
         let trim = utterance.silence.saturating_sub(samples(100));
         let kept = utterance.audio.len().saturating_sub(trim);
-        if kept > 0
-            && let Ok(Some(mut transcript)) = self
+        if kept > 0 {
+            let max_full = samples(15_000);
+            let is_tail_slice = kept > max_full;
+            let slice_start = if is_tail_slice {
+                kept.saturating_sub(samples(12_000))
+                    .max(utterance.wake_end_samples.min(kept))
+            } else {
+                0
+            };
+            if let Ok(Some(mut transcript)) = self
                 .stt
-                .try_partial(&utterance.audio[..kept], &self.settings.recognition)
-        {
-            filter_hallucination(&utterance.audio[..kept], &mut transcript);
-            let mut words = utterance.command_words(&transcript);
-            let early_repeat = utterance.audio.len() <= samples(4_000)
-                && is_quick_repeat_command(&words, &self.settings.wake);
-            // If a post-wake turn contains ONLY a repeated bare wake phrase
-            // (e.g. Ryan said "Hey Jimmy... Hey Jimmy" or cleared his throat
-            // after waking), finalize immediately instead of waiting out the
-            // full 4 s Plaud endpoint_ms!
-            let repeated_bare_wake = utterance.wake_match.is_some()
-                && utterance.audio.len() <= samples(6_000)
-                && (words.is_empty()
-                    || find_wake(&self.settings.wake, &words)
-                        .is_some_and(|m| m.index == 0 && m.count == words.len()));
-            if early_repeat
-                || repeated_bare_wake
-                || strip_trailing_stop_word(&mut words, &self.settings.stop_words)
+                .try_partial(&utterance.audio[slice_start..kept], &self.settings.recognition)
             {
-                utterance.stop_word_checked = true;
-                self.utterance = Some(utterance);
-                self.finish_speech(true);
-                return;
+                filter_hallucination(&utterance.audio[slice_start..kept], &mut transcript);
+                let mut words = if is_tail_slice {
+                    word_list(&transcript)
+                } else {
+                    utterance.command_words(&transcript)
+                };
+                let early_repeat = !is_tail_slice
+                    && utterance.audio.len() <= samples(4_000)
+                    && is_quick_repeat_command(&words, &self.settings.wake);
+                // If a post-wake turn contains ONLY a repeated bare wake phrase
+                // (e.g. Ryan said "Hey Jimmy... Hey Jimmy" or cleared his throat
+                // after waking), finalize immediately instead of waiting out the
+                // full 4 s Plaud endpoint_ms!
+                let repeated_bare_wake = !is_tail_slice
+                    && utterance.wake_match.is_some()
+                    && utterance.audio.len() <= samples(6_000)
+                    && (words.is_empty()
+                        || find_wake(&self.settings.wake, &words)
+                            .is_some_and(|m| m.index == 0 && m.count == words.len()));
+                if early_repeat
+                    || repeated_bare_wake
+                    || strip_trailing_stop_word(&mut words, &self.settings.stop_words)
+                {
+                    utterance.stop_word_checked = true;
+                    self.utterance = Some(utterance);
+                    self.finish_speech(true);
+                    return;
+                }
+                // Courtesy "heard that chunk" cue: when we have a generous
+                // endpoint delay (>= 1.5 s) and Parakeet just confirmed real
+                // new words in this pause, signal a quick subtle bleep so the
+                // user knows Jimmy heard them while it waits in case they add more.
+                let new_chunk_heard = if is_tail_slice {
+                    !words.is_empty() && kept >= utterance.chunk_ack_samples + samples(600)
+                } else {
+                    !words.is_empty() && words.len() > utterance.chunk_ack_words
+                };
+                if new_chunk_heard {
+                    if !is_tail_slice {
+                        utterance.chunk_ack_words = words.len();
+                    }
+                    utterance.chunk_ack_samples = kept;
+                    if self.settings.endpoint_ms >= 1_500 && !self.ptt && !self.is_speaking() {
+                        self.chunk_heard = true;
+                    }
+                }
             }
         }
         utterance.stop_word_checked = true;
@@ -1315,6 +1384,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
     }
 
     fn finish_speech(&mut self, endpoint: bool) {
+        self.chunk_heard = false;
         let Some(mut utterance) = self.utterance.take() else {
             return;
         };
@@ -1518,6 +1588,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         self.pre_roll.clear();
         self.frame.clear();
         self.deferred_finals.clear();
+        self.chunk_heard = false;
     }
 
     /// Forgets what the microphone made of the reply that was just stopped.
