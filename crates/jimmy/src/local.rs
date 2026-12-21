@@ -225,6 +225,12 @@ impl ActiveHandler {
             Self::Plaud(link) => link.event(event, audio),
         }
     }
+
+    fn hearing_changed(&self, hearing: bool) {
+        if let Self::Plaud(link) = self {
+            link.hearing_changed(hearing);
+        }
+    }
 }
 
 pub fn run(
@@ -362,6 +368,7 @@ pub fn run(
     let mut holding = false;
     let mut eof = false;
     let mut was_muted = false;
+    let mut was_hearing = false;
     let mut mic = [0; 1920];
     let mut out = [0; 480];
     let mut playback_tag = 0u32;
@@ -666,6 +673,11 @@ pub fn run(
                 }
                 Err(error) => return Err(error),
             }
+        }
+        let hearing_now = !muted && session.is_hearing_speech();
+        if hearing_now != was_hearing {
+            was_hearing = hearing_now;
+            active.hearing_changed(hearing_now);
         }
         if !mic_full {
             thread::sleep(POLL);

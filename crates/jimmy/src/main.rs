@@ -333,7 +333,7 @@ fn run() -> Result<()> {
             plaud_settings.endpoint_ms = options.endpoint_ms.unwrap_or(4_000);
             plaud_settings.followup_ms = options.followup_ms.unwrap_or(12_000);
             plaud_settings.partial_ms = options.partial_ms.unwrap_or(0);
-            plaud_settings.wake_pass_ms = 800;
+            plaud_settings.wake_pass_ms = 250;
             plaud_settings.max_utterance_secs = args.max_utterance_secs;
             plaud_settings.retain_audio = true;
             plaud_settings.post_speak_guard_ms = 450;

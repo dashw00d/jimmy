@@ -4,6 +4,7 @@ pub mod dual_agent;
 pub mod operator;
 pub mod plexa;
 pub mod router;
+pub mod unresolved;
 pub mod vault;
 
 pub use action_log::{ActionKind, ActionLog, ActionLogEntry, ActionStatus};
@@ -25,5 +26,8 @@ pub use plexa::{
 pub use router::{
     AgyRouter, DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_ROUTER_MODEL, PlaudConfig, PlaudEngine,
     RouterAction, RouterBackend, RouterCandidate, RouterDecision, TurnOutcome,
+};
+pub use unresolved::{
+    UnresolvedItem, UnresolvedStatus, UnresolvedTracker, looks_like_waiting_for_approval,
 };
 pub use vault::{CandidateTarget, NoteRecord, NoteStatus, RoutedTarget, Vault};

@@ -116,6 +116,7 @@ pub struct EnergyVad {
     sub_index: usize,
     sub_filled: usize,
     sub_frames: usize,
+    stationary_streak: u8,
     initialized: bool,
     onset: u8,
     hangover: u8,
@@ -135,6 +136,7 @@ impl Default for EnergyVad {
             sub_index: 0,
             sub_filled: 0,
             sub_frames: 0,
+            stationary_streak: 0,
             initialized: false,
             onset: 0,
             hangover: 0,
@@ -260,7 +262,9 @@ impl Vad for EnergyVad {
         }
 
         // Sliding minimum-statistics update runs on EVERY frame (even while voiced)
-        // so stationary background noise can never latch the detector.
+        // so stationary background noise (fans, AC, white noise) can never latch
+        // the detector — while modulated continuous human speech NEVER raises the
+        // noise floor upward, preventing VAD deafness during long monologues.
         self.sub_frames += 1;
         if self.sub_frames >= SUB_LEN {
             self.sub_min[self.sub_index] = self.cur_min;
@@ -268,6 +272,11 @@ impl Vad for EnergyVad {
                 .filter(|&b| self.cur_max[b] <= self.cur_min[b].max(1.0) * 4.0)
                 .count();
             let stationary = flat_bands >= 4;
+            if stationary {
+                self.stationary_streak = self.stationary_streak.saturating_add(1);
+            } else {
+                self.stationary_streak = 0;
+            }
             self.sub_index = (self.sub_index + 1) % SUB_WINDOWS;
             self.sub_filled = (self.sub_filled + 1).min(SUB_WINDOWS);
             for b in 0..BANDS {
@@ -278,10 +287,13 @@ impl Vad for EnergyVad {
                 let est = (floor * MIN_STAT_BIAS).max(MIN_BAND_FLOOR);
                 if est < self.noise[b] {
                     self.noise[b] = 0.5 * self.noise[b] + 0.5 * est;
-                } else if stationary || self.sub_filled == SUB_WINDOWS {
-                    // Rapidly absorb stationary noise; gradually track slow drift otherwise.
-                    let alpha = if stationary { 0.65 } else { 0.25 };
-                    self.noise[b] = (1.0 - alpha) * self.noise[b] + alpha * est;
+                } else if stationary && self.stationary_streak >= 2 {
+                    // Rapidly absorb genuine steady background noise (fan/hiss).
+                    self.noise[b] = 0.35 * self.noise[b] + 0.65 * est;
+                } else if !active && self.sub_filled == SUB_WINDOWS {
+                    // Track slow ambient drift only during non-speech silence,
+                    // never absorbing active modulated human speech.
+                    self.noise[b] = 0.80 * self.noise[b] + 0.20 * est;
                 }
             }
             self.cur_min = [f32::MAX; BANDS];
@@ -662,5 +674,39 @@ mod tests {
         };
         filter_hallucination(&vec![0i16; 16_000], &mut other);
         assert_eq!(other.text, "Open the list.");
+    }
+
+    #[test]
+    fn continuous_long_speech_never_raises_noise_floor_or_drops_out() {
+        let mut vad = EnergyVad::default();
+        // Prime with 1s of quiet room noise (~RMS 35).
+        let room = lcg_noise(16_000, 35.0, 7);
+        for frame in room.as_chunks::<320>().0 {
+            let _ = vad.speech(frame);
+        }
+        // 15 seconds of continuous loud modulated speech (~RMS 5000), followed by
+        // 5 seconds of softer speech (~RMS 350) with no pause in between.
+        let loud = speech_like(16_000 * 15, 5_000.0);
+        let soft = speech_like(16_000 * 5, 350.0);
+        let mut loud_voiced = 0usize;
+        for frame in loud.as_chunks::<320>().0 {
+            if vad.speech(frame) {
+                loud_voiced += 1;
+            }
+        }
+        let mut soft_voiced = 0usize;
+        for frame in soft.as_chunks::<320>().0 {
+            if vad.speech(frame) {
+                soft_voiced += 1;
+            }
+        }
+        assert!(
+            loud_voiced >= 700,
+            "15s continuous speech must stay voiced, got {loud_voiced}/750"
+        );
+        assert!(
+            soft_voiced >= 220,
+            "dropping to softer voice after 15s continuous speech must NOT cut off, got {soft_voiced}/250"
+        );
     }
 }

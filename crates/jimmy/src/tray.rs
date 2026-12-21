@@ -17,6 +17,22 @@ pub enum TrayActivity {
     Speaking,
 }
 
+/// Concurrent live subsystem indicators rendered simultaneously as a ring tint
+/// + 4 non-overlapping corner badges on Jimmy's tray icon:
+/// - Top-Right (Red): actively hearing / transcribing user speech
+/// - Top-Left (Purple): Person-Facing Voice Jimmy thinking
+/// - Bottom-Right (Gold): Background Action Jimmy sub-agent running / queued
+/// - Bottom-Left (Orange / Cyan / Indigo): interrupted/paused speech, speaking TTS, or queued updates
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrayStatusFlags {
+    pub transcribing: bool,
+    pub interrupted: bool,
+    pub voice_thinking: bool,
+    pub action_acting: bool,
+    pub speaking: bool,
+    pub follow_up: bool,
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub enum TrayCommand {
@@ -34,6 +50,7 @@ pub enum TrayCommand {
     SetStaleHours(u64),
     RefreshHotwords,
     ResetContext,
+    DismissAllUnresolved,
     CheckForUpdates,
     InstallUpdate,
     Quit,
@@ -43,6 +60,7 @@ pub enum TrayCommand {
 #[derive(Clone, Debug)]
 pub struct TrayState {
     pub activity: TrayActivity,
+    pub flags: TrayStatusFlags,
     pub mic_muted: bool,
     pub updates_muted: bool,
     pub tts_muted: bool,
@@ -62,11 +80,259 @@ pub struct TrayState {
     pub endpoint_ms: u32,
     pub queued_updates: usize,
     pub queued_tasks: usize,
+    pub unresolved_count: usize,
     pub sessions_count: usize,
     pub last_summary: Option<String>,
     pub available_update: Option<String>,
     pub notes_dir: PathBuf,
     pub instructions_path: Option<PathBuf>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const ICON_LISTENING_32: &[u8] = include_bytes!("../assets/tray-listening-32.argb");
+#[cfg(target_os = "linux")]
+const ICON_LISTENING_64: &[u8] = include_bytes!("../assets/tray-listening-64.argb");
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const ICON_ACTIVE_32: &[u8] = include_bytes!("../assets/tray-active-32.argb");
+#[cfg(target_os = "linux")]
+const ICON_ACTIVE_64: &[u8] = include_bytes!("../assets/tray-active-64.argb");
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const ICON_QUIET_32: &[u8] = include_bytes!("../assets/tray-quiet-32.argb");
+#[cfg(target_os = "linux")]
+const ICON_QUIET_64: &[u8] = include_bytes!("../assets/tray-quiet-64.argb");
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const ICON_MUTED_32: &[u8] = include_bytes!("../assets/tray-muted-32.argb");
+#[cfg(target_os = "linux")]
+const ICON_MUTED_64: &[u8] = include_bytes!("../assets/tray-muted-64.argb");
+
+/// Formats a human-readable concurrent status line listing every active
+/// subsystem at once (e.g. "Transcribing · Action Jimmy (2) · Paused speech").
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) fn describe_concurrent_states(state: &TrayState) -> String {
+    if state.mic_muted {
+        return "Mic Muted".into();
+    }
+    let f = state.flags;
+    let transcribing = f.transcribing || state.activity == TrayActivity::Hearing;
+    let voice_thinking = f.voice_thinking || state.activity == TrayActivity::Thinking;
+    let speaking = f.speaking || state.activity == TrayActivity::Speaking;
+    let follow_up = f.follow_up || state.activity == TrayActivity::FollowUp;
+    let action_acting = f.action_acting || state.queued_tasks > 0;
+
+    let mut parts: Vec<String> = Vec::new();
+    if transcribing {
+        parts.push("Transcribing".into());
+    }
+    if f.interrupted {
+        parts.push("Paused/Interrupted".into());
+    }
+    if voice_thinking {
+        parts.push("Voice Thinking".into());
+    }
+    if speaking {
+        parts.push("Speaking".into());
+    }
+    if action_acting {
+        if state.queued_tasks > 0 {
+            parts.push(format!("Action Jimmy ({})", state.queued_tasks));
+        } else {
+            parts.push("Action Jimmy".into());
+        }
+    }
+    if state.unresolved_count > 0 {
+        parts.push(format!("Unresolved ({})", state.unresolved_count));
+    }
+    if parts.is_empty() {
+        if follow_up {
+            parts.push("Listening (follow-up)".into());
+        } else {
+            parts.push("Listening".into());
+        }
+    }
+    parts.join(" · ")
+}
+
+/// Composites a live ARGB32 tray icon (32x32 or 64x64) representing ALL active
+/// states simultaneously via base mascot ring tint + 4 non-overlapping corner
+/// indicator badges (Red=Transcribing, Purple=Voice Thinking, Gold=Action Jimmy,
+/// Orange/Cyan/Indigo=Interrupted/Speaking/Queued Updates).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) fn compose_argb_icon(size: usize, state: &TrayState) -> Vec<u8> {
+    let f = state.flags;
+    let transcribing = !state.mic_muted && (f.transcribing || state.activity == TrayActivity::Hearing);
+    let voice_thinking = !state.mic_muted && (f.voice_thinking || state.activity == TrayActivity::Thinking);
+    let speaking = !state.mic_muted && (f.speaking || state.activity == TrayActivity::Speaking);
+    let follow_up = !state.mic_muted && (f.follow_up || state.activity == TrayActivity::FollowUp);
+    let action_acting = f.action_acting || state.queued_tasks > 0;
+    let interrupted = !state.mic_muted && f.interrupted;
+
+    let base: &[u8] = if state.mic_muted {
+        #[cfg(target_os = "linux")]
+        {
+            if size == 64 { ICON_MUTED_64 } else { ICON_MUTED_32 }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            ICON_MUTED_32
+        }
+    } else if speaking || follow_up || voice_thinking {
+        #[cfg(target_os = "linux")]
+        {
+            if size == 64 { ICON_ACTIVE_64 } else { ICON_ACTIVE_32 }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            ICON_ACTIVE_32
+        }
+    } else if state.updates_muted || state.dry_run {
+        #[cfg(target_os = "linux")]
+        {
+            if size == 64 { ICON_QUIET_64 } else { ICON_QUIET_32 }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            ICON_QUIET_32
+        }
+    } else {
+        #[cfg(target_os = "linux")]
+        {
+            if size == 64 { ICON_LISTENING_64 } else { ICON_LISTENING_32 }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            ICON_LISTENING_32
+        }
+    };
+
+    let mut buf = base.to_vec();
+    let s = size as f32;
+    let c = (s - 1.0) * 0.5;
+
+    // Tint the outer ring vividly when actively transcribing or interrupted so
+    // the primary state pops even from across the room.
+    let ring_tint: Option<(u8, u8, u8)> = if state.mic_muted {
+        None
+    } else if transcribing {
+        Some((255, 40, 82)) // vivid rose-crimson
+    } else if interrupted {
+        Some((255, 115, 0)) // bright orange barge-in/paused ring
+    } else {
+        None
+    };
+    if let Some((rr, rg, rb)) = ring_tint {
+        let r_inner = s * 0.43;
+        let r_outer = s * 0.495;
+        for y in 0..size {
+            for x in 0..size {
+                let d = ((x as f32 - c).powi(2) + (y as f32 - c).powi(2)).sqrt();
+                if d >= r_inner && d <= r_outer {
+                    let i = (y * size + x) * 4;
+                    if buf[i] > 180 {
+                        buf[i] = 255;
+                        buf[i + 1] = rr;
+                        buf[i + 2] = rg;
+                        buf[i + 3] = rb;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4 simultaneous corner indicator badges (radius scales cleanly at 32px & 64px).
+    let rad = s * 0.175;
+    let margin = s * 0.195;
+    // Top-Right: RED = actively transcribing speech
+    if transcribing {
+        draw_badge(&mut buf, size, s - margin, margin, rad, (255, 34, 68));
+    }
+    // Top-Left: PURPLE = Person-Facing Voice Jimmy thinking
+    if voice_thinking {
+        draw_badge(&mut buf, size, margin, margin, rad, (168, 85, 247));
+    }
+    // Bottom-Right: GOLD = Action Jimmy background sub-agent running / queued
+    if action_acting {
+        draw_badge(&mut buf, size, s - margin, s - margin, rad, (245, 158, 11));
+    }
+    // Bottom-Left: ORANGE = interrupted/paused speech | CYAN = speaking TTS | INDIGO = queued updates or unresolved items
+    if interrupted {
+        draw_badge(&mut buf, size, margin, s - margin, rad, (255, 107, 0));
+    } else if speaking {
+        draw_badge(&mut buf, size, margin, s - margin, rad, (6, 214, 245));
+    } else if (state.queued_updates > 0 || state.unresolved_count > 0) && !state.mic_muted {
+        draw_badge(&mut buf, size, margin, s - margin, rad, (99, 102, 241));
+    }
+
+    buf
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn draw_badge(
+    buf: &mut [u8],
+    size: usize,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    core_rgb: (u8, u8, u8),
+) {
+    let halo_r = radius + (size as f32 * 0.045).max(1.2);
+    let rim_r = radius;
+    let core_r = radius * 0.74;
+    let glint_x = cx - radius * 0.25;
+    let glint_y = cy - radius * 0.25;
+    let glint_r = (radius * 0.22).max(0.8);
+
+    let min_x = (cx - halo_r - 1.0).floor().max(0.0) as usize;
+    let max_x = (cx + halo_r + 1.0).ceil().min((size - 1) as f32) as usize;
+    let min_y = (cy - halo_r - 1.0).floor().max(0.0) as usize;
+    let max_y = (cy + halo_r + 1.0).ceil().min((size - 1) as f32) as usize;
+
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+            if d > halo_r + 0.5 {
+                continue;
+            }
+            let (r, g, b, a) = if d <= core_r {
+                let dg = ((x as f32 - glint_x).powi(2) + (y as f32 - glint_y).powi(2)).sqrt();
+                if dg <= glint_r {
+                    // Subtle bright highlight inside the LED dot
+                    (
+                        core_rgb.0.saturating_add(70),
+                        core_rgb.1.saturating_add(70),
+                        core_rgb.2.saturating_add(70),
+                        255u8,
+                    )
+                } else {
+                    (core_rgb.0, core_rgb.1, core_rgb.2, 255u8)
+                }
+            } else if d <= rim_r {
+                (255u8, 255u8, 255u8, 255u8)
+            } else {
+                let cov = (halo_r + 0.5 - d).clamp(0.0, 1.0);
+                (16u8, 18u8, 24u8, (cov * 255.0).round() as u8)
+            };
+            let i = (y * size + x) * 4;
+            blend_argb(&mut buf[i..i + 4], a, r, g, b);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn blend_argb(dst: &mut [u8], sa: u8, sr: u8, sg: u8, sb: u8) {
+    if sa == 255 || dst[0] == 0 {
+        dst[0] = sa;
+        dst[1] = sr;
+        dst[2] = sg;
+        dst[3] = sb;
+        return;
+    }
+    let af = f32::from(sa) / 255.0;
+    let inv = 1.0 - af;
+    let out_a = (af + (f32::from(dst[0]) / 255.0) * inv).clamp(0.0, 1.0);
+    dst[0] = (out_a * 255.0).round() as u8;
+    dst[1] = (f32::from(sr) * af + f32::from(dst[1]) * inv).round() as u8;
+    dst[2] = (f32::from(sg) * af + f32::from(dst[2]) * inv).round() as u8;
+    dst[3] = (f32::from(sb) * af + f32::from(dst[3]) * inv).round() as u8;
 }
 
 #[cfg(target_os = "linux")]
@@ -148,13 +414,7 @@ mod imp {
             if self.state.mic_muted {
                 return "Mic Muted".into();
             }
-            let base = match self.state.activity {
-                TrayActivity::Listening => "Listening",
-                TrayActivity::FollowUp => "Listening (follow-up)",
-                TrayActivity::Hearing => "Transcribing...",
-                TrayActivity::Thinking => "Thinking...",
-                TrayActivity::Speaking => "Speaking...",
-            };
+            let base = describe_concurrent_states(&self.state);
             let mut tags = Vec::new();
             if self.state.mode == Mode::Ptt {
                 tags.push("PTT only");
@@ -172,7 +432,7 @@ mod imp {
                 tags.push("silent");
             }
             if tags.is_empty() {
-                base.to_owned()
+                base
             } else {
                 format!("{base} ({})", tags.join(", "))
             }
@@ -212,12 +472,19 @@ mod imp {
         }
 
         fn status(&self) -> Status {
-            match self.state.activity {
-                TrayActivity::FollowUp
-                | TrayActivity::Hearing
-                | TrayActivity::Thinking
-                | TrayActivity::Speaking => Status::NeedsAttention,
-                TrayActivity::Listening => Status::Active,
+            let f = self.state.flags;
+            if f.transcribing
+                || f.interrupted
+                || f.voice_thinking
+                || f.action_acting
+                || f.speaking
+                || f.follow_up
+                || self.state.queued_tasks > 0
+                || !matches!(self.state.activity, TrayActivity::Listening)
+            {
+                Status::NeedsAttention
+            } else {
+                Status::Active
             }
         }
 
@@ -226,18 +493,18 @@ mod imp {
         }
 
         fn icon_pixmap(&self) -> Vec<Icon> {
-            let kind = if self.state.mic_muted {
-                IconState::MicMuted
-            } else if self.state.activity == TrayActivity::Hearing {
-                IconState::Transcribing
-            } else if !matches!(self.state.activity, TrayActivity::Listening) {
-                IconState::Active
-            } else if self.state.updates_muted || self.state.dry_run {
-                IconState::Quiet
-            } else {
-                IconState::Listening
-            };
-            render_icons(kind)
+            vec![
+                Icon {
+                    width: 32,
+                    height: 32,
+                    data: compose_argb_icon(32, &self.state),
+                },
+                Icon {
+                    width: 64,
+                    height: 64,
+                    data: compose_argb_icon(64, &self.state),
+                },
+            ]
         }
 
         fn tool_tip(&self) -> ToolTip {
@@ -269,6 +536,12 @@ mod imp {
             }
             if self.state.queued_updates > 0 {
                 desc.push_str(&format!(" · Queued updates: {}", self.state.queued_updates));
+            }
+            if self.state.unresolved_count > 0 {
+                desc.push_str(&format!(
+                    " · Unresolved go-aheads: {}",
+                    self.state.unresolved_count
+                ));
             }
             if let Some(last) = &self.state.last_summary {
                 desc.push_str("\nLast: ");
@@ -618,6 +891,23 @@ mod imp {
                 }
                 .into(),
             );
+            if self.state.unresolved_count > 0 {
+                items.push(
+                    StandardItem {
+                        label: format!(
+                            "Dismiss All Unresolved ({})",
+                            self.state.unresolved_count
+                        ),
+                        icon_name: "dialog-ok-apply".into(),
+                        activate: Box::new(|this: &mut Self| {
+                            this.state.unresolved_count = 0;
+                            this.emit(TrayCommand::DismissAllUnresolved);
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
             items.push(
                 StandardItem {
                     label: "Reset Operator Context".into(),
@@ -720,74 +1010,70 @@ mod imp {
         Ok(TrayHandle { handle })
     }
 
-    #[derive(Clone, Copy)]
-    pub(crate) enum IconState {
-        Listening,
-        Transcribing,
-        Active,
-        Quiet,
-        MicMuted,
-    }
-
-    const ICON_LISTENING_32: &[u8] = include_bytes!("../assets/tray-listening-32.argb");
-    const ICON_LISTENING_64: &[u8] = include_bytes!("../assets/tray-listening-64.argb");
-    const ICON_TRANSCRIBING_32: &[u8] = include_bytes!("../assets/tray-transcribing-32.argb");
-    const ICON_TRANSCRIBING_64: &[u8] = include_bytes!("../assets/tray-transcribing-64.argb");
-    const ICON_ACTIVE_32: &[u8] = include_bytes!("../assets/tray-active-32.argb");
-    const ICON_ACTIVE_64: &[u8] = include_bytes!("../assets/tray-active-64.argb");
-    const ICON_QUIET_32: &[u8] = include_bytes!("../assets/tray-quiet-32.argb");
-    const ICON_QUIET_64: &[u8] = include_bytes!("../assets/tray-quiet-64.argb");
-    const ICON_MUTED_32: &[u8] = include_bytes!("../assets/tray-muted-32.argb");
-    const ICON_MUTED_64: &[u8] = include_bytes!("../assets/tray-muted-64.argb");
-
-    /// Returns crisp embedded 32x32 and 64x64 HiDPI ARGB32 mascot icons for KDE Plasma's tray.
-    pub(crate) fn render_icons(kind: IconState) -> Vec<Icon> {
-        let (small, large) = match kind {
-            IconState::Listening => (ICON_LISTENING_32, ICON_LISTENING_64),
-            IconState::Transcribing => (ICON_TRANSCRIBING_32, ICON_TRANSCRIBING_64),
-            IconState::Active => (ICON_ACTIVE_32, ICON_ACTIVE_64),
-            IconState::Quiet => (ICON_QUIET_32, ICON_QUIET_64),
-            IconState::MicMuted => (ICON_MUTED_32, ICON_MUTED_64),
-        };
-        vec![
-            Icon {
-                width: 32,
-                height: 32,
-                data: small.to_vec(),
-            },
-            Icon {
-                width: 64,
-                height: 64,
-                data: large.to_vec(),
-            },
-        ]
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
 
-        #[test]
-        fn renders_valid_32x32_and_64x64_argb_icons_for_all_states() {
-            for state in [
-                IconState::Listening,
-                IconState::Transcribing,
-                IconState::Active,
-                IconState::Quiet,
-                IconState::MicMuted,
-            ] {
-                let icons = render_icons(state);
-                assert_eq!(icons.len(), 2);
-                for (icon, size) in icons.iter().zip([32usize, 64usize]) {
-                    assert_eq!(icon.width, size as i32);
-                    assert_eq!(icon.height, size as i32);
-                    assert_eq!(icon.data.len(), size * size * 4);
-                    // Corner pixel (0,0) is transparent; center pixel is opaque.
-                    assert_eq!(icon.data[0], 0);
-                    let center = ((size / 2) * size + (size / 2)) * 4;
-                    assert_eq!(icon.data[center], 255);
-                }
+        fn sample_state() -> TrayState {
+            TrayState {
+                activity: TrayActivity::Listening,
+                flags: TrayStatusFlags::default(),
+                mic_muted: false,
+                updates_muted: false,
+                tts_muted: false,
+                cue_enabled: true,
+                keep_awake: true,
+                aec_enabled: true,
+                aec_available: true,
+                wake_reply: true,
+                dry_run: false,
+                update_scope: UpdateScope::All,
+                model: "gemini-helium-low".into(),
+                stale_hours: 24,
+                wake_phrase: "hey jimmy".into(),
+                mute_hotkey: None,
+                ptt_hotkey: None,
+                mode: Mode::Wake,
+                endpoint_ms: 4_000,
+                queued_updates: 0,
+                queued_tasks: 0,
+                unresolved_count: 0,
+                sessions_count: 1,
+                last_summary: None,
+                available_update: None,
+                notes_dir: PathBuf::from("/tmp"),
+                instructions_path: None,
             }
+        }
+
+        #[test]
+        fn renders_valid_32x32_and_64x64_argb_icons_for_all_states_and_concurrent_badges() {
+            let mut idle = sample_state();
+            let idle64 = compose_argb_icon(64, &idle);
+            assert_eq!(idle64.len(), 64 * 64 * 4);
+            // Center pixel is opaque.
+            assert_eq!(idle64[(32 * 64 + 32) * 4], 255);
+
+            // Light all 4 concurrent badges at once (transcribing + voice_thinking + action_acting + interrupted).
+            idle.flags = TrayStatusFlags {
+                transcribing: true,
+                voice_thinking: true,
+                action_acting: true,
+                interrupted: true,
+                speaking: false,
+                follow_up: false,
+            };
+            idle.queued_tasks = 2;
+            let multi32 = compose_argb_icon(32, &idle);
+            let multi64 = compose_argb_icon(64, &idle);
+            assert_eq!(multi32.len(), 32 * 32 * 4);
+            assert_eq!(multi64.len(), 64 * 64 * 4);
+            assert_ne!(multi64, idle64, "concurrent badges must visibly change icon");
+            let desc = describe_concurrent_states(&idle);
+            assert!(desc.contains("Transcribing"), "{desc}");
+            assert!(desc.contains("Voice Thinking"), "{desc}");
+            assert!(desc.contains("Action Jimmy (2)"), "{desc}");
+            assert!(desc.contains("Paused/Interrupted"), "{desc}");
         }
     }
 }
@@ -846,6 +1132,7 @@ mod imp {
     const ID_OPEN_NOTES: usize = 1008;
     const ID_QUIT: usize = 1009;
     const ID_CUE: usize = 1010;
+    const ID_DISMISS_UNRESOLVED: usize = 1011;
 
     #[repr(C)]
     struct Point {
@@ -912,8 +1199,31 @@ mod imp {
         fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
     }
 
+    #[repr(C)]
+    struct IconInfo {
+        f_icon: i32,
+        x_hotspot: u32,
+        y_hotspot: u32,
+        hbm_mask: *mut c_void,
+        hbm_color: *mut c_void,
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateBitmap(
+            n_width: i32,
+            n_height: i32,
+            n_planes: u32,
+            n_bit_count: u32,
+            lp_bits: *const c_void,
+        ) -> *mut c_void;
+        fn DeleteObject(ho: *mut c_void) -> i32;
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
+        fn CreateIconIndirect(piconinfo: *const IconInfo) -> *mut c_void;
+        fn DestroyIcon(h_icon: *mut c_void) -> i32;
         fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
         fn CreateWindowExW(
             dw_ex_style: u32,
@@ -982,6 +1292,7 @@ mod imp {
         icon_listening: usize,
         icon_transcribing: usize,
         icon_muted: usize,
+        dynamic_icon: Mutex<usize>,
         taskbar_created_msg: u32,
     }
 
@@ -1029,21 +1340,60 @@ mod imp {
     }
 
     fn tooltip_for(state: &TrayState) -> String {
-        let status = if state.mic_muted {
-            "Mic Muted"
-        } else {
-            match state.activity {
-                TrayActivity::Listening => "Listening",
-                TrayActivity::FollowUp => "Follow-up",
-                TrayActivity::Hearing => "Transcribing...",
-                TrayActivity::Thinking => "Thinking...",
-                TrayActivity::Speaking => "Speaking...",
-            }
-        };
+        let status = describe_concurrent_states(state);
         if let Some(ver) = &state.available_update {
             format!("Jimmy — {status} (Update v{ver} ready)")
         } else {
             format!("Jimmy — {status} (v{})", crate::updater::CURRENT_VERSION)
+        }
+    }
+
+    unsafe fn create_hicon_from_argb(size: usize, argb: &[u8]) -> *mut c_void {
+        if argb.len() != size * size * 4 {
+            return ptr::null_mut();
+        }
+        // Convert ARGB -> BGRA for 32-bit Windows DIB icon bitmap.
+        let mut bgra = Vec::with_capacity(argb.len());
+        for px in argb.as_chunks::<4>().0 {
+            bgra.push(px[3]); // B
+            bgra.push(px[2]); // G
+            bgra.push(px[1]); // R
+            bgra.push(px[0]); // A
+        }
+        let mask_bytes = vec![0u8; (size * size).div_ceil(8)];
+        unsafe {
+            let color_bmp = CreateBitmap(
+                size as i32,
+                size as i32,
+                1,
+                32,
+                bgra.as_ptr() as *const c_void,
+            );
+            if color_bmp.is_null() {
+                return ptr::null_mut();
+            }
+            let mask_bmp = CreateBitmap(
+                size as i32,
+                size as i32,
+                1,
+                1,
+                mask_bytes.as_ptr() as *const c_void,
+            );
+            if mask_bmp.is_null() {
+                DeleteObject(color_bmp);
+                return ptr::null_mut();
+            }
+            let info = IconInfo {
+                f_icon: 1,
+                x_hotspot: 0,
+                y_hotspot: 0,
+                hbm_mask: mask_bmp,
+                hbm_color: color_bmp,
+            };
+            let hicon = CreateIconIndirect(&info);
+            DeleteObject(color_bmp);
+            DeleteObject(mask_bmp);
+            hicon
         }
     }
 
@@ -1075,23 +1425,38 @@ mod imp {
     }
 
     unsafe fn refresh_icon(hwnd: *mut c_void, shared: &SharedTray, add: bool) {
-        let (tip, h_icon) = shared
-            .state
-            .lock()
-            .map(|s| {
-                let icon = if s.mic_muted {
-                    shared.icon_muted
-                } else if s.activity == TrayActivity::Hearing {
-                    shared.icon_transcribing
-                } else {
-                    shared.icon_listening
-                };
-                (tooltip_for(&s), icon as *mut c_void)
-            })
-            .unwrap_or_else(|_| ("Jimmy".into(), shared.icon_listening as *mut c_void));
+        let state = shared.state.lock().ok().map(|s| s.clone());
+        let (tip, h_icon, new_dynamic) = if let Some(s) = &state {
+            let argb = compose_argb_icon(32, s);
+            let dyn_icon = unsafe { create_hicon_from_argb(32, &argb) };
+            let fallback = if s.mic_muted {
+                shared.icon_muted
+            } else if s.flags.transcribing || s.activity == TrayActivity::Hearing {
+                shared.icon_transcribing
+            } else {
+                shared.icon_listening
+            } as *mut c_void;
+            if !dyn_icon.is_null() {
+                (tooltip_for(s), dyn_icon, Some(dyn_icon as usize))
+            } else {
+                (tooltip_for(s), fallback, None)
+            }
+        } else {
+            ("Jimmy".into(), shared.icon_listening as *mut c_void, None)
+        };
         let mut nid = make_nid(hwnd, h_icon, &tip);
         unsafe {
             Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &mut nid);
+        }
+        if let Some(next_dyn) = new_dynamic
+            && let Ok(mut prev) = shared.dynamic_icon.lock()
+        {
+            let old = std::mem::replace(&mut *prev, next_dyn);
+            if old != 0 {
+                unsafe {
+                    DestroyIcon(old as *mut c_void);
+                }
+            }
         }
     }
 
@@ -1172,6 +1537,14 @@ mod imp {
 
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
+            if state.unresolved_count > 0 {
+                let unres_w = wide_null(&format!(
+                    "Dismiss All Unresolved ({})",
+                    state.unresolved_count
+                ));
+                AppendMenuW(menu, MF_STRING, ID_DISMISS_UNRESOLVED, unres_w.as_ptr());
+            }
+
             let update_label = match &state.available_update {
                 Some(ver) => format!("Install Update (v{ver})"),
                 None => format!("Check for Updates (v{})", crate::updater::CURRENT_VERSION),
@@ -1250,6 +1623,13 @@ mod imp {
                     }
                     let _ = shared.tx.send(TrayCommand::SetMode(Mode::Ptt));
                 }
+                ID_DISMISS_UNRESOLVED => {
+                    if let Ok(mut g) = shared.state.lock() {
+                        g.unresolved_count = 0;
+                    }
+                    let _ = shared.tx.send(TrayCommand::DismissAllUnresolved);
+                    refresh_icon(hwnd, shared, false);
+                }
                 ID_UPDATE => {
                     let _ = shared.tx.send(if state.available_update.is_some() {
                         TrayCommand::InstallUpdate
@@ -1306,6 +1686,12 @@ mod imp {
                     let mut nid = make_nid(hwnd, ptr::null_mut(), "");
                     unsafe {
                         Shell_NotifyIconW(NIM_DELETE, &mut nid);
+                        if let Ok(mut prev) = shared.dynamic_icon.lock() {
+                            let old = std::mem::take(&mut *prev);
+                            if old != 0 {
+                                DestroyIcon(old as *mut c_void);
+                            }
+                        }
                         DestroyWindow(hwnd);
                     }
                     return 0;
@@ -1412,6 +1798,7 @@ mod imp {
                 icon_listening: icon_listening as usize,
                 icon_transcribing: icon_transcribing as usize,
                 icon_muted: icon_muted as usize,
+                dynamic_icon: Mutex::new(0),
                 taskbar_created_msg,
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::as_ptr(&shared) as isize);

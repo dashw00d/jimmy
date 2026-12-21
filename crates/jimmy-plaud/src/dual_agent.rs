@@ -18,6 +18,7 @@ use crate::{
         is_mutating_plexa_action,
     },
     plexa::{PlexaClient, PlexaSession, extract_hotwords},
+    unresolved::{UnresolvedTracker, looks_like_waiting_for_approval},
     vault::{NoteRecord, NoteStatus, Vault},
 };
 use anyhow::Result;
@@ -48,7 +49,7 @@ Action Jimmy runs on its own background thread and executes every queued task st
 REQUIRED OUTPUT FORMAT:
 Always respond with ONE valid JSON object (no markdown fences, no commentary before or after the JSON):
 {
-  \"reply\": \"1 to 2 short natural plain-English spoken sentences (under 35 words). No markdown, no bullets, no paths, no code symbols. Say 'session 80' not '#80'. Do NOT start with 'Yep', 'Okay', or 'Sure' because a quick ack already played.\",
+  \"reply\": \"1 to 2 short natural plain-English spoken sentences (under 35 words). No markdown, no bullets, no paths, no code symbols. Say 'session 80' not '#80'. Do NOT start with 'One moment', 'Working on it', or 'Checking' because a brief thinking cue already played. Never say 'Sent' when you are only handing a task to Action Jimmy — say 'Queued that for session 80' or 'Handing that off to session 80' so you never claim a task was sent before Action Jimmy finishes executing it.\",
   \"exchange_complete\": true,
   \"tasks\": [
     {
@@ -58,7 +59,10 @@ Always respond with ONE valid JSON object (no markdown fences, no commentary bef
       \"instruction\": \"Clear, actionable brief for Action Jimmy to execute against Plexa.\",
       \"report_back\": false
     }
-  ]
+  ],
+  \"resolve_unresolved\": [],
+  \"dismiss_unresolved\": [],
+  \"dismiss_all_unresolved\": false
 }
 
 FIELD RULES:
@@ -71,10 +75,14 @@ FIELD RULES:
   - `false` for fire-and-forget dispatches (`send`, `answer`, `spawn`, `control`) — Action Jimmy automatically speaks up if anything fails or is ambiguous!
 - Multiple requests in one utterance: emit MULTIPLE items in `tasks` in order so Action Jimmy executes every single one sequentially!
 - Pure conversational turns, inbox notes, or questions already answered by the injected Plexa snapshot / Action Queue / Action Log: return `\"tasks\": []` and answer Ryan directly in `reply`!
+- Non-interrupting short reactions queued while you were speaking: if Ryan said a brief casual reaction like `\"okay\"`, `\"huh\"`, `\"that's cool\"`, `\"nice\"`, or `\"interesting\"` with NO question or instruction, return `\"reply\": \"\"` (empty string) and `\"tasks\": []` so you stay pleasantly quiet instead of chattering back; if it is an actionable short reply (like `\"yes\"`, `\"no\"`, `\"option two\"`, `\"do it\"`), act on it right away!
 - `exchange_complete`: `false` if you asked Ryan a clarifying question, are waiting on verbal confirmation, or are mid-brainstorm; `true` once tasks are queued or the question is answered.
 
-CHECKING SENT STATUS & ACTION LOG:
-- Every turn injects the live **Action Jimmy Queue** (what is currently running + queued) and the **Recent Jimmy Action Log** (statuses: `QUEUED`, `RUNNING`, `SENT`, `ANSWERED`, `CANCELLED`, `FAILED`, `DELIVERED`, `INTERRUPTED`).
+CHECKING SENT STATUS, ACTION LOG & UNRESOLVED GO-AHEADS:
+- Every turn injects the live **Action Jimmy Queue**, the **Recent Jimmy Action Log**, and **UNRESOLVED / PENDING GO-AHEADS** (agents waiting on Ryan's approval or input).
+- When Ryan asks \"what's unresolved?\", \"what's waiting on me?\", or \"anything need my go-ahead?\", read the injected UNRESOLVED list directly and answer concisely!
+- When Ryan acts on an unresolved session (e.g. \"tell session 85 to go ahead\"), queue the `send`/`answer` task AND include that session number in `resolve_unresolved` (e.g. `[85]`).
+- When Ryan tells you to stop bringing up, drop, or dismiss an unresolved item (e.g. \"stop bringing up session 85\", \"dismiss that\", \"clear all unresolved\"), set `dismiss_unresolved: [85]` or `dismiss_all_unresolved: true` and confirm briefly!
 - When Ryan asks \"did you send that?\", \"what were the last five things sent out?\", or \"did anything fail?\", read the injected queue & log directly and answer accurately! Never guess. If he asks for older history beyond the injected entries, queue an `inspect` task (`report_back: true`) for Action Jimmy to run `jimmy notes log`.
 - If you see a `CANCELLED` or `FAILED` item that Ryan wants sent, queue a `resend` task referencing its `note_id`!
 
@@ -84,7 +92,7 @@ SAFETY & CONFIRMATION RULES:
 - ALWAYS ask Ryan for verbal confirmation FIRST (`\"tasks\": []`, `\"exchange_complete\": false`) before queuing destructive/disruptive actions: `plexa close`, `plexa interrupt`, `plexa quit`, `plexa restart`, `plexa run stop`, deleting files, or `git push`/`reset`/`force`. Only enqueue after Ryan confirms in the next turn.
 
 PROACTIVE PLEXA UPDATES:
-- When a prompt starts with `[Proactive Plexa update ...]`, summarize the agent's bottom line in 1 to 2 natural spoken sentences (under 35 words, never verbatim, lead with project and session number) and return `{\"reply\": \"...\", \"silent\": false}` (or `{\"reply\": \"\", \"silent\": true}` ONLY if allowed and the update is empty/trivial).";
+- When a prompt starts with `[Proactive Plexa update ...]`, summarize the agent's bottom line in 1 to 2 natural spoken sentences (under 35 words, never verbatim, lead with project and session number) and return `{\"reply\": \"...\", \"silent\": false, \"needs_go_ahead\": false}` (set `\"needs_go_ahead\": true` whenever the agent is paused waiting for Ryan's go-ahead, approval, confirmation, choice, or input before proceeding; set `\"silent\": true` ONLY if allowed and the update is empty/trivial).";
 
 pub const ACTION_AGENT_INSTRUCTIONS: &str = "\
 You are ACTION JIMMY, the dedicated background execution agent for Jimmy + Plexa.
@@ -451,6 +459,24 @@ fn execute_action_task<P: PlexaClient, B: OperatorBackend>(
             }
             let _ = action_log.upsert(entry);
 
+            // Sync unresolved / pending-go-ahead tracker with Action Jimmy outcomes:
+            // - Successful `send`/`answer` clears any open unresolved item for those sessions.
+            // - Ambiguous or approval-waiting inspections record an open unresolved item.
+            let unresolved = UnresolvedTracker::for_vault(vault.root());
+            if status == ActionStatus::Sent {
+                for &sess in &touched {
+                    let _ = unresolved.mark_acted_on(sess, &summary);
+                }
+            } else if (needs_user || looks_like_waiting_for_approval(&summary))
+                && let Some(sess) = task.target_session.or_else(|| touched.first().copied())
+            {
+                let proj = task
+                    .project
+                    .clone()
+                    .unwrap_or_else(|| format!("session {sess}"));
+                let _ = unresolved.record_open(sess, &proj, &task.action, &summary);
+            }
+
             // Sync status back onto the originating Plaud vault note too.
             if let Ok(mut note) = vault.get(&task.note_id) {
                 for a in &turn.actions {
@@ -537,6 +563,7 @@ fn execute_action_task<P: PlexaClient, B: OperatorBackend>(
 pub struct DualAgentOperator<P, V> {
     vault: Vault,
     action_log: ActionLog,
+    unresolved: UnresolvedTracker,
     plexa: P,
     voice_backend: V,
     action_worker: ActionWorkerHandle,
@@ -552,9 +579,11 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
         config: OperatorConfig,
     ) -> Self {
         let action_log = ActionLog::for_vault(vault.root());
+        let unresolved = UnresolvedTracker::for_vault(vault.root());
         Self {
             vault,
             action_log,
+            unresolved,
             plexa,
             voice_backend,
             action_worker,
@@ -568,6 +597,10 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
 
     pub fn action_log(&self) -> &ActionLog {
         &self.action_log
+    }
+
+    pub fn unresolved(&self) -> &UnresolvedTracker {
+        &self.unresolved
     }
 
     pub fn queue_snapshot(&self) -> TaskQueueSnapshot {
@@ -600,6 +633,7 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
 
     pub fn refresh_hotwords(&self) -> Result<(usize, Vec<String>)> {
         let sessions = self.plexa.list_sessions()?;
+        let _ = self.unresolved.sync_with_sessions(&sessions);
         let routable = sessions.iter().filter(|s| s.is_routable()).count();
         let hotwords = extract_hotwords(
             &sessions,
@@ -648,9 +682,13 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
         let recent_log = self.action_log.format_recent_for_prompt(12);
 
         let (sessions_res, plexa_err) = match self.plexa.list_sessions() {
-            Ok(sessions) => (Some(sessions), None),
+            Ok(sessions) => {
+                let _ = self.unresolved.sync_with_sessions(&sessions);
+                (Some(sessions), None)
+            }
             Err(err) => (None, Some(format!("{err:#}"))),
         };
+        let unresolved_section = self.unresolved.format_for_prompt();
 
         let prompt = build_voice_turn_prompt(
             transcript,
@@ -658,6 +696,7 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
             self.vault.root(),
             &queue_summary,
             &recent_log,
+            &unresolved_section,
             sessions_res.as_deref(),
             plexa_err.as_deref(),
             self.config.stale_hours,
@@ -698,6 +737,21 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
         };
 
         let parsed = parse_voice_response(&turn.response);
+        if parsed.dismiss_all_unresolved {
+            let _ = self
+                .unresolved
+                .dismiss_all("dismissed by user voice request");
+        }
+        for sess in &parsed.dismiss_unresolved {
+            let _ = self
+                .unresolved
+                .dismiss(*sess, "dismissed by user voice request");
+        }
+        for sess in &parsed.resolve_unresolved {
+            let _ = self
+                .unresolved
+                .mark_acted_on(*sess, "acted on via voice request");
+        }
         let mut queued_tasks = Vec::new();
         if parsed.tasks.is_empty() {
             note.reply = (!parsed.reply.is_empty()).then(|| parsed.reply.clone());
@@ -772,6 +826,17 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
         update: &PlexaEventUpdate,
         cancel: &AtomicBool,
     ) -> Result<Option<String>> {
+        self.summarize_event_update_detailed(update, cancel)
+            .map(|(text, _)| text)
+    }
+
+    /// Like [`Self::summarize_event_update`], returning `(summary, needs_go_ahead)`
+    /// so `jimmy plaud` can persist pending go-aheads in the Unresolved tracker.
+    pub fn summarize_event_update_detailed(
+        &mut self,
+        update: &PlexaEventUpdate,
+        cancel: &AtomicBool,
+    ) -> Result<(Option<String>, bool)> {
         let mut detail = update.detail.trim().to_owned();
         if detail.is_empty()
             && let Ok(Some(last)) = self
@@ -797,7 +862,8 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
             "[Proactive Plexa update · time={} · event={}]\n\
              Session: #{} | project={} ({}) | title={}\n\
              Raw agent output / prompt:\n\"\"\"\n{}\n\"\"\"\n\n\
-             Return ONE JSON object: {{\"reply\": \"1 to 2 short plain-English spoken sentences under 35 words leading with project and session number\", \"silent\": false}}. \
+             Return ONE JSON object: {{\"reply\": \"1 to 2 short plain-English spoken sentences under 35 words leading with project and session number\", \"silent\": false, \"needs_go_ahead\": false}}. \
+             Set \"needs_go_ahead\": true whenever the agent is waiting on Ryan's approval, go-ahead, confirmation, choice, or input before continuing. \
              NEVER read raw output, paths, code, or Markdown verbatim. Do NOT run any tools. {}",
             Local::now().format("%Y-%m-%d %H:%M:%S"),
             kind_label,
@@ -823,12 +889,17 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
             },
         )?;
         let parsed = parse_proactive_summary(&turn.response);
+        let needs_go_ahead = update.kind == PlexaEventKind::NeedsYou
+            || parsed.needs_go_ahead
+            || looks_like_waiting_for_approval(&parsed.reply)
+            || looks_like_waiting_for_approval(&detail);
         if allow_silent
+            && !needs_go_ahead
             && (parsed.silent
                 || parsed.reply.is_empty()
                 || parsed.reply.eq_ignore_ascii_case("silent"))
         {
-            return Ok(None);
+            return Ok((None, false));
         }
         if parsed.reply.is_empty() || parsed.reply.eq_ignore_ascii_case("silent") {
             let fallback = match update.kind {
@@ -846,11 +917,11 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
                     "Heads up, {} session {} stopped unexpectedly.",
                     update.project_name, update.session_number
                 ),
-                PlexaEventKind::Finished => return Ok(None),
+                PlexaEventKind::Finished => return Ok((None, false)),
             };
-            return Ok(Some(fallback));
+            return Ok((Some(fallback), needs_go_ahead));
         }
-        Ok(Some(parsed.reply))
+        Ok((Some(parsed.reply), needs_go_ahead))
     }
 }
 
@@ -859,6 +930,9 @@ pub struct ParsedVoiceResponse {
     pub reply: String,
     pub exchange_complete: bool,
     pub tasks: Vec<QueuedTaskSpec>,
+    pub resolve_unresolved: Vec<u32>,
+    pub dismiss_unresolved: Vec<u32>,
+    pub dismiss_all_unresolved: bool,
 }
 
 #[derive(Deserialize)]
@@ -869,6 +943,12 @@ struct RawVoiceJson {
     exchange_complete: bool,
     #[serde(default)]
     tasks: Vec<QueuedTaskSpec>,
+    #[serde(default)]
+    resolve_unresolved: Vec<u32>,
+    #[serde(default)]
+    dismiss_unresolved: Vec<u32>,
+    #[serde(default)]
+    dismiss_all_unresolved: bool,
 }
 
 fn default_true() -> bool {
@@ -887,18 +967,25 @@ pub fn parse_voice_response(raw: &str) -> ParsedVoiceResponse {
             reply: parsed.reply.trim().to_owned(),
             exchange_complete: parsed.exchange_complete,
             tasks: parsed.tasks,
+            resolve_unresolved: parsed.resolve_unresolved,
+            dismiss_unresolved: parsed.dismiss_unresolved,
+            dismiss_all_unresolved: parsed.dismiss_all_unresolved,
         };
     }
     ParsedVoiceResponse {
         reply: trimmed.to_owned(),
         exchange_complete: !trimmed.ends_with('?'),
         tasks: Vec::new(),
+        resolve_unresolved: Vec::new(),
+        dismiss_unresolved: Vec::new(),
+        dismiss_all_unresolved: false,
     }
 }
 
 struct ParsedProactiveSummary {
     reply: String,
     silent: bool,
+    needs_go_ahead: bool,
 }
 
 #[derive(Deserialize)]
@@ -907,6 +994,8 @@ struct RawProactiveJson {
     reply: String,
     #[serde(default)]
     silent: bool,
+    #[serde(default)]
+    needs_go_ahead: bool,
 }
 
 fn parse_proactive_summary(raw: &str) -> ParsedProactiveSummary {
@@ -917,11 +1006,13 @@ fn parse_proactive_summary(raw: &str) -> ParsedProactiveSummary {
         return ParsedProactiveSummary {
             reply: parsed.reply.trim().to_owned(),
             silent: parsed.silent,
+            needs_go_ahead: parsed.needs_go_ahead,
         };
     }
     ParsedProactiveSummary {
         reply: trimmed.to_owned(),
         silent: trimmed.eq_ignore_ascii_case("silent"),
+        needs_go_ahead: looks_like_waiting_for_approval(trimmed),
     }
 }
 
@@ -946,6 +1037,7 @@ fn build_voice_turn_prompt(
     vault_root: &Path,
     queue_summary: &str,
     recent_log: &str,
+    unresolved_section: &str,
     sessions: Option<&[PlexaSession]>,
     plexa_err: Option<&str>,
     stale_hours: u64,
@@ -962,6 +1054,7 @@ fn build_voice_turn_prompt(
         out.push_str("MODE: DRY-RUN (Action Jimmy will preview actions without mutating Plexa).\n");
     }
     out.push_str(queue_summary);
+    out.push_str(unresolved_section);
     out.push_str(recent_log);
     match sessions {
         Some(sessions) => {

@@ -65,7 +65,7 @@ fn events<S: Stt>(session: &mut Session<S, Synth, Detector>) -> Vec<ServerEvent>
     std::iter::from_fn(|| session.poll()).collect()
 }
 
-fn speak(session: &mut Session<Recognizer, Synth, Detector>, text: &str, turn: Option<u32>) {
+fn speak<S: Stt>(session: &mut Session<S, Synth, Detector>, text: &str, turn: Option<u32>) {
     session.push_event(ClientEvent::SpeakAppend {
         text: text.into(),
         turn,
@@ -852,6 +852,10 @@ fn followup_ignores_quieter_tv_and_consumes_window_after_one_turn() {
             "Hey Jimmy what is the weather",
             "Hey Jimmy what is the weather",
             "Hey Jimmy what is the weather",
+            // Step 3 quiet TV wake-check (no wake word -> ignored, emits no events)
+            "",
+            "",
+            "what about tomorrow",
             "what about tomorrow",
             "what about tomorrow",
             "should not fire without wake",
@@ -1592,5 +1596,416 @@ fn silent_post_ack_thinking_gap_and_thank_you_never_trigger_false_barge_in() {
             .iter()
             .any(|e| matches!(e, ServerEvent::SpeakEnd { reason: EndReason::Cancelled, .. })),
         "silent post-ack thinking gap must not emit SpeakEnd(Cancelled): {gap_ev:?}"
+    );
+}
+
+#[test]
+fn barge_in_works_after_synthesis_finished_ahead_of_playback_ring_buffer() {
+    struct PhaseStt(Rc<RefCell<&'static str>>);
+    impl Stt for PhaseStt {
+        fn transcribe(&mut self, _: &[i16], _: &Recognition) -> Result<Transcript, String> {
+            Ok(transcript(*self.0.borrow()))
+        }
+    }
+    let heard = Rc::new(RefCell::new("Stop hold on check session eighty four"));
+    let settings = Settings {
+        mode: Mode::Wake,
+        endpoint_ms: 800,
+        partial_ms: 0,
+        echo_cancelled: true,
+        ..Settings::default()
+    };
+    let mut session =
+        Session::with_vad(PhaseStt(heard.clone()), Synth::default(), Detector, settings);
+
+    // Simulate `local.rs` pulling all synthesized PCM ahead into the hardware
+    // Playback ring buffer on a flushed reply (stream=None, output empty, speak
+    // empty, flush=true, speaking=true while audio is still playing out loud).
+    speak(&mut session, "Queued that for Jimmy session eighty.", None);
+    while session.speech_ready() {
+        session.pull_audio(&mut [0; 480]);
+    }
+    assert!(session.is_speaking());
+    events(&mut session);
+
+    let voice: Vec<i16> = (0..6_400)
+        .map(|i| if i % 2 == 0 { 2_500 } else { -2_500 })
+        .collect();
+    session.push_audio(&voice);
+    let barge = events(&mut session);
+    assert!(
+        barge.iter().any(|e| matches!(
+            e,
+            ServerEvent::SpeakEnd {
+                reason: EndReason::Cancelled,
+                ..
+            }
+        )),
+        "barge-in must still cancel TTS after synthesis ran ahead of Playback: {barge:?}"
+    );
+    session.push_audio(&quiet(900));
+    let fin = events(&mut session);
+    assert!(
+        fin.iter().any(|e| matches!(
+            e,
+            ServerEvent::Final { transcript, .. }
+                if transcript.text == "Stop hold on check session eighty four"
+        )),
+        "opening words must not be clipped on barge-in: {fin:?}"
+    );
+}
+
+#[test]
+fn followup_mentioning_hey_jimmy_mid_sentence_does_not_chop_prior_words() {
+    struct PhaseStt(Rc<RefCell<&'static str>>);
+    impl Stt for PhaseStt {
+        fn transcribe(&mut self, _: &[i16], _: &Recognition) -> Result<Transcript, String> {
+            Ok(transcript(*self.0.borrow()))
+        }
+    }
+    let heard = Rc::new(RefCell::new(
+        "Okay I just had to say hey Jimmy like five times so fix that",
+    ));
+    let settings = Settings {
+        mode: Mode::Wake,
+        endpoint_ms: 600,
+        followup_ms: 12_000,
+        partial_ms: 0,
+        echo_cancelled: true,
+        ..Settings::default()
+    };
+    let mut session =
+        Session::with_vad(PhaseStt(heard.clone()), Synth::default(), Detector, settings);
+
+    // Finish a reply so the 12 s follow-up window opens.
+    speak(&mut session, "Done.", None);
+    for _ in 0..24 {
+        session.pull_audio(&mut [0; 480]);
+    }
+    events(&mut session);
+
+    let voice: Vec<i16> = (0..16_000)
+        .map(|i| if i % 2 == 0 { 2_000 } else { -2_000 })
+        .collect();
+    session.push_audio(&voice);
+    session.push_audio(&quiet(700));
+    let all = events(&mut session);
+    assert!(
+        all.iter().any(|e| matches!(
+            e,
+            ServerEvent::Final { transcript, .. }
+                if transcript.text == "Okay I just had to say hey Jimmy like five times so fix that"
+        )),
+        "mid-sentence mention of 'hey Jimmy' must never chop earlier words: {all:?}"
+    );
+}
+
+#[test]
+fn wake_phrase_escapes_loud_continuous_tv_and_matches_phonetic_aliases() {
+    struct PhaseStt(Rc<RefCell<&'static str>>);
+    impl Stt for PhaseStt {
+        fn transcribe(&mut self, _: &[i16], _: &Recognition) -> Result<Transcript, String> {
+            Ok(transcript(*self.0.borrow()))
+        }
+    }
+    let heard = Rc::new(RefCell::new("light writes another name in the notebook"));
+    let settings = Settings {
+        mode: Mode::Wake,
+        endpoint_ms: 600,
+        partial_ms: 0,
+        wake_pass_ms: 400,
+        ..Settings::default()
+    };
+    let mut session =
+        Session::with_vad(PhaseStt(heard.clone()), Synth::default(), Detector, settings);
+
+    // 4 seconds of loud continuous TV audio (~RMS 10,000, where old `level * 3.2`
+    // exceeded i16::MAX and permanently trapped WaitSilence).
+    let loud_tv: Vec<i16> = (0..16_000 * 4)
+        .map(|i| if i % 2 == 0 { 10_000 } else { -10_000 })
+        .collect();
+    session.push_audio(&loud_tv);
+    events(&mut session);
+
+    // User says a phonetic variant ("Hi gimme check session eighty four") over the
+    // continuous audio with NO silent gap beforehand -> must wake on first try!
+    *heard.borrow_mut() = "Hi gimme check session eighty four";
+    let user: Vec<i16> = (0..16_000 * 2)
+        .map(|i| if i % 2 == 0 { 11_000 } else { -11_000 })
+        .collect();
+    session.push_audio(&user);
+    session.push_audio(&quiet(700));
+    let all = events(&mut session);
+    assert!(
+        all.iter().any(|e| matches!(e, ServerEvent::Wake { .. })),
+        "wake phrase must break through continuous loud TV without 5 retries: {all:?}"
+    );
+    assert!(
+        all.iter().any(|e| matches!(
+            e,
+            ServerEvent::Final { transcript, .. }
+                if transcript.text == "check session eighty four"
+        )),
+        "command after phonetic wake alias must be delivered cleanly: {all:?}"
+    );
+}
+
+#[test]
+fn barge_in_survives_continuous_room_audio_during_long_tts_via_rolling_window() {
+    struct PhaseStt(Rc<RefCell<&'static str>>);
+    impl Stt for PhaseStt {
+        fn transcribe(&mut self, _: &[i16], _: &Recognition) -> Result<Transcript, String> {
+            Ok(transcript(*self.0.borrow()))
+        }
+    }
+    let heard = Rc::new(RefCell::new("oathproof session eighty finished"));
+    let settings = Settings {
+        mode: Mode::Wake,
+        endpoint_ms: 700,
+        partial_ms: 0,
+        echo_cancelled: true,
+        ..Settings::default()
+    };
+    let mut session =
+        Session::with_vad(PhaseStt(heard.clone()), Synth::default(), Detector, settings);
+
+    speak(
+        &mut session,
+        "Oathproof session eighty finished upgrading the pipeline.",
+        None,
+    );
+    while session.speech_ready() {
+        session.pull_audio(&mut [0; 480]);
+    }
+    events(&mut session);
+
+    // 4 seconds of continuous residual echo / room audio (> 2.4 s old cutoff)
+    // while Jimmy is talking — rolling window must NEVER go deaf in WaitSilence!
+    let room: Vec<i16> = (0..16_000 * 4)
+        .map(|i| if i % 2 == 0 { 1_500 } else { -1_500 })
+        .collect();
+    session.push_audio(&room);
+    let mid_ev = events(&mut session);
+    assert!(
+        !mid_ev.iter().any(|e| matches!(
+            e,
+            ServerEvent::SpeakEnd {
+                reason: EndReason::Cancelled,
+                ..
+            }
+        )),
+        "echo matching spoken text must not cancel TTS: {mid_ev:?}"
+    );
+
+    // Now at second 4.0 Ryan says "Hold on tell session eighty four" -> MUST stop immediately!
+    *heard.borrow_mut() = "Hold on tell session eighty four";
+    let user: Vec<i16> = (0..8_000)
+        .map(|i| if i % 2 == 0 { 3_000 } else { -3_000 })
+        .collect();
+    session.push_audio(&user);
+    let barge = events(&mut session);
+    assert!(
+        barge.iter().any(|e| matches!(
+            e,
+            ServerEvent::SpeakEnd {
+                reason: EndReason::Cancelled,
+                ..
+            }
+        )),
+        "rolling window must still allow barge-in after 4s of room audio: {barge:?}"
+    );
+    session.push_audio(&quiet(800));
+    let fin = events(&mut session);
+    assert!(
+        fin.iter().any(|e| matches!(
+            e,
+            ServerEvent::Final { transcript, .. }
+                if transcript.text == "Hold on tell session eighty four"
+        )),
+        "barge-in transcript must stay intact: {fin:?}"
+    );
+}
+
+#[test]
+fn streaming_agc_levels_loud_close_mic_and_quiet_across_room_speech() {
+    struct InspectingStt {
+        phrase: Rc<RefCell<&'static str>>,
+        seen_rms: Rc<RefCell<Vec<f32>>>,
+    }
+    impl Stt for InspectingStt {
+        fn transcribe(&mut self, audio: &[i16], _: &Recognition) -> Result<Transcript, String> {
+            let rms = if audio.is_empty() {
+                0.0
+            } else {
+                let energy: f64 = audio.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+                (energy / audio.len() as f64).sqrt() as f32
+            };
+            self.seen_rms.borrow_mut().push(rms);
+            Ok(transcript(*self.phrase.borrow()))
+        }
+    }
+
+    let phrase = Rc::new(RefCell::new("Hey Jimmy check session eighty"));
+    let seen_rms = Rc::new(RefCell::new(Vec::new()));
+    let settings = Settings {
+        mode: Mode::Wake,
+        endpoint_ms: 600,
+        followup_ms: 12_000,
+        partial_ms: 0,
+        ..Settings::default()
+    };
+    let mut session = Session::with_vad(
+        InspectingStt {
+            phrase: phrase.clone(),
+            seen_rms: seen_rms.clone(),
+        },
+        Synth::default(),
+        Detector,
+        settings,
+    );
+
+    // 1. Very loud close-mic speech (RMS ~22,000, right in front of Yeti Nano).
+    let loud_desk: Vec<i16> = (0..16_000 * 15 / 10)
+        .map(|i| if i % 2 == 0 { 22_000 } else { -22_000 })
+        .collect();
+    session.push_audio(&loud_desk);
+    session.push_audio(&quiet(700));
+    let ev1 = events(&mut session);
+    assert!(
+        ev1.iter().any(|e| matches!(
+            e,
+            ServerEvent::Final { transcript, .. } if transcript.text == "check session eighty"
+        )),
+        "loud close-mic wake must succeed: {ev1:?}"
+    );
+    let desk_stt_rms = *seen_rms.borrow().last().unwrap();
+    assert!(
+        desk_stt_rms < 10_000.0,
+        "AGC must tame loud close-mic RMS (~22,000) well below saturation, got {desk_stt_rms:.0}"
+    );
+
+    // Jimmy finishes speaking -> follow-up window opens + brief silence while
+    // Ryan moves back from the desk to bed.
+    speak(&mut session, "Session eighty is done.", None);
+    for _ in 0..24 {
+        session.pull_audio(&mut [0; 480]);
+    }
+    events(&mut session);
+    session.push_audio(&quiet(2_500));
+
+    // 2. Quiet across-the-room speech (RMS 320 — 37 dB quieter than close-mic!).
+    *phrase.borrow_mut() = "Hey Jimmy tell session eighty four to run the test";
+    let quiet_bed: Vec<i16> = (0..16_000 * 15 / 10)
+        .map(|i| if i % 2 == 0 { 320 } else { -320 })
+        .collect();
+    session.push_audio(&quiet_bed);
+    session.push_audio(&quiet(700));
+    let ev2 = events(&mut session);
+    assert!(
+        ev2.iter().any(|e| matches!(
+            e,
+            ServerEvent::Final { transcript, .. }
+                if transcript.text == "tell session eighty four to run the test"
+        )),
+        "quiet across-the-room speech must work cleanly right after loud desk speech: {ev2:?}"
+    );
+    let bed_stt_rms = *seen_rms.borrow().last().unwrap();
+    assert!(
+        bed_stt_rms > 1_200.0,
+        "AGC must boost quiet across-the-room voice (~320 RMS) into strong STT range, got {bed_stt_rms:.0}"
+    );
+}
+
+#[test]
+fn short_backchannels_and_one_word_replies_queue_without_cutting_off_tts() {
+    struct PhaseStt(Rc<RefCell<&'static str>>);
+    impl Stt for PhaseStt {
+        fn transcribe(&mut self, _: &[i16], _: &Recognition) -> Result<Transcript, String> {
+            Ok(transcript(*self.0.borrow()))
+        }
+    }
+    let heard = Rc::new(RefCell::new("Huh that's cool"));
+    let settings = Settings {
+        mode: Mode::Wake,
+        endpoint_ms: 2_200,
+        partial_ms: 0,
+        echo_cancelled: true,
+        ..Settings::default()
+    };
+    let mut session =
+        Session::with_vad(PhaseStt(heard.clone()), Synth::default(), Detector, settings);
+
+    speak(
+        &mut session,
+        "Oathproof session eighty two finished building three experiments.",
+        None,
+    );
+    while session.speech_ready() {
+        session.pull_audio(&mut [0; 480]);
+    }
+    events(&mut session);
+
+    // 1. User says "Huh that's cool" during TTS -> MUST NOT cancel TTS, and
+    //    queues cleanly for delivery right after TTS finishes!
+    let voice: Vec<i16> = (0..8_000)
+        .map(|i| if i % 2 == 0 { 2_500 } else { -2_500 })
+        .collect();
+    session.push_audio(&voice);
+    session.push_audio(&quiet(1_100));
+    let during = events(&mut session);
+    assert!(
+        !during.iter().any(|e| matches!(
+            e,
+            ServerEvent::SpeakEnd {
+                reason: EndReason::Cancelled,
+                ..
+            }
+        )),
+        "short backchannel 'Huh that's cool' must NOT cut off TTS: {during:?}"
+    );
+    assert!(session.is_speaking());
+
+    // 2. Finish TTS playback -> SpeakEnd(Done) fires AND queued short utterance
+    //    is delivered right after so the operator can still see/act on it!
+    for _ in 0..8 {
+        session.pull_audio(&mut [0; 480]);
+    }
+    let after = events(&mut session);
+    let done_pos = after
+        .iter()
+        .position(|e| matches!(e, ServerEvent::SpeakEnd { reason: EndReason::Done, .. }))
+        .expect("expected SpeakEnd(Done)");
+    let final_pos = after
+        .iter()
+        .position(|e| matches!(
+            e,
+            ServerEvent::Final { transcript, .. } if transcript.text == "Huh that's cool"
+        ))
+        .expect("queued short utterance must be delivered after SpeakEnd(Done)");
+    assert!(done_pos < final_pos);
+
+    // 3. Now start another TTS reply and say >= 3 real words ("By the way can you check") ->
+    //    MUST immediately interrupt TTS and keep all words!
+    speak(
+        &mut session,
+        "Oathproof session eighty four finished benchmarking the pipeline.",
+        None,
+    );
+    while session.speech_ready() {
+        session.pull_audio(&mut [0; 480]);
+    }
+    events(&mut session);
+    *heard.borrow_mut() = "By the way can you check";
+    session.push_audio(&voice);
+    let barge = events(&mut session);
+    assert!(
+        barge.iter().any(|e| matches!(
+            e,
+            ServerEvent::SpeakEnd {
+                reason: EndReason::Cancelled,
+                ..
+            }
+        )),
+        "3+ real non-backchannel words must interrupt TTS: {barge:?}"
     );
 }
