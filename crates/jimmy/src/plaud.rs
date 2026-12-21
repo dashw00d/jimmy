@@ -20,9 +20,12 @@ use jimmy_plaud::{
     spawn_plexa_event_watcher,
 };
 use jimmy_proto::{ClientEvent, Configure, EndReason, Mode, ServerEvent, Turn};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::PathBuf,
+    fmt::Write as _,
+    fs,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -1132,11 +1135,51 @@ struct InFlightUpdate {
     progress: SpokenProgress,
 }
 
+const MAX_DELIVERED_UPDATE_HASHES: usize = 256;
+/// Canonical prefix length hashed for proactive update deduplication.
+/// Kept below `parse_plexa_event`'s 2,500-char truncation limit so a truncated
+/// `session.finished` event and a full `plexa last` fallback fetch produce the
+/// exact same SHA-256 digest.
+const DEDUP_HASH_PREFIX_CHARS: usize = 2_000;
+
+/// Computes a deterministic SHA-256 fingerprint for `(session_number, kind, raw_text)`
+/// after normalizing whitespace and taking a canonical prefix. Returns `None` when
+/// `raw_text` has no non-whitespace content.
+fn update_content_hash(
+    session_number: u32,
+    kind: PlexaEventKind,
+    raw_text: &str,
+) -> Option<String> {
+    let normalized: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    let canonical: String = normalized.chars().take(DEDUP_HASH_PREFIX_CHARS).collect();
+    let kind_tag = match kind {
+        PlexaEventKind::Finished => "finished",
+        PlexaEventKind::NeedsYou => "needs_you",
+        PlexaEventKind::Ended => "ended",
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(session_number.to_string().as_bytes());
+    hasher.update(b":");
+    hasher.update(kind_tag.as_bytes());
+    hasher.update(b":");
+    hasher.update(canonical.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
+}
+
 /// State machine guaranteeing proactive Plexa updates are NEVER lost when the
 /// user interrupts Jimmy before or during speech, tracking exact spoken-word
-/// playback position so interrupted updates resume right where they left off:
+/// playback position so interrupted updates resume right where they left off,
+/// AND deduplicating repeated events by SHA-256 `(session_number, kind, text)`:
 ///   `Queued -> Summarizing -> Speaking (progress.fully_delivered=false, spoken_words=N)`
-///     - on `SpeakEnd(Done)` -> `Delivered` (`fully_delivered=true`, recorded in `last_announced`)
+///     - on `SpeakEnd(Done)` -> `Delivered` (`fully_delivered=true`, hash recorded & persisted)
 ///     - on `SpeakEnd(Cancelled|Error)` / `SpeechStart` / `Wake` / `PttStart` ->
 ///       advances `spoken_words` position marker and re-queues to front of `pending`
 ///       for zero-LLM resume once the user's conversation wraps up.
@@ -1145,9 +1188,76 @@ struct UpdateDeliveryState {
     pending: VecDeque<QueuedUpdate>,
     in_flight: Option<InFlightUpdate>,
     last_announced: HashMap<(u32, PlexaEventKind), (Instant, String)>,
+    delivered_hashes: HashSet<String>,
+    delivered_order: VecDeque<String>,
+    persist_path: Option<PathBuf>,
 }
 
 impl UpdateDeliveryState {
+    /// Creates an `UpdateDeliveryState` backed by a small JSON file of recently
+    /// delivered SHA-256 update hashes so repeats are skipped even across restarts.
+    fn with_persistence(path: PathBuf) -> Self {
+        let mut st = Self {
+            persist_path: Some(path.clone()),
+            ..Self::default()
+        };
+        if let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(hashes) = serde_json::from_str::<Vec<String>>(&raw)
+        {
+            for h in hashes {
+                st.insert_delivered_hash_in_memory(h);
+            }
+        }
+        st
+    }
+
+    fn insert_delivered_hash_in_memory(&mut self, hash: String) -> bool {
+        if !self.delivered_hashes.insert(hash.clone()) {
+            return false;
+        }
+        self.delivered_order.push_back(hash);
+        while self.delivered_order.len() > MAX_DELIVERED_UPDATE_HASHES {
+            if let Some(evicted) = self.delivered_order.pop_front() {
+                self.delivered_hashes.remove(&evicted);
+            }
+        }
+        true
+    }
+
+    fn record_delivered_hash(&mut self, update: &PlexaEventUpdate) {
+        let Some(hash) = update_content_hash(update.session_number, update.kind, &update.detail)
+        else {
+            return;
+        };
+        if !self.insert_delivered_hash_in_memory(hash) {
+            return;
+        }
+        if let Some(path) = &self.persist_path {
+            Self::save_hashes(path, &self.delivered_order);
+        }
+    }
+
+    fn save_hashes(path: &Path, order: &VecDeque<String>) {
+        let list: Vec<&String> = order.iter().collect();
+        let Ok(json) = serde_json::to_string(&list) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+
+    /// True if an update with the exact same `(session_number, kind, normalized raw text)`
+    /// hash was already read aloud (or intentionally silenced).
+    fn is_already_delivered(&self, update: &PlexaEventUpdate) -> bool {
+        update_content_hash(update.session_number, update.kind, &update.detail)
+            .is_some_and(|h| self.delivered_hashes.contains(&h))
+    }
+
     fn len(&self) -> usize {
         self.pending.len()
     }
@@ -1165,37 +1275,61 @@ impl UpdateDeliveryState {
         self.in_flight = None;
     }
 
-    /// Enqueues a new Plexa event if not already freshly delivered or identical
-    /// to an already-speaking update. Returns `true` if queued/updated.
+    /// Enqueues a new Plexa event if not already delivered (by SHA-256 content
+    /// hash or recent empty-detail poll echo) or identical to an already-speaking
+    /// or already-queued update. Returns `true` if queued/updated.
     fn enqueue(&mut self, update: PlexaEventUpdate, now: Instant) -> bool {
         let key = (update.session_number, update.kind);
+        let incoming_hash =
+            update_content_hash(update.session_number, update.kind, &update.detail);
+
+        if let Some(ref hash) = incoming_hash
+            && self.delivered_hashes.contains(hash)
+        {
+            return false;
+        }
         if let Some((at, prev_detail)) = self.last_announced.get(&key) {
             let elapsed = now.saturating_duration_since(*at);
-            if elapsed < Duration::from_secs(10)
-                || (elapsed < Duration::from_secs(60)
-                    && (update.detail.is_empty() || *prev_detail == update.detail))
-            {
+            if incoming_hash.is_none() {
+                if elapsed < Duration::from_secs(60) {
+                    return false;
+                }
+            } else if elapsed < Duration::from_secs(60) && *prev_detail == update.detail {
                 return false;
             }
         }
         if let Some(active) = &self.in_flight
             && active.update.session_number == update.session_number
             && active.update.kind == update.kind
-            && (update.detail.is_empty() || active.update.detail == update.detail)
         {
-            return false;
+            let active_hash = update_content_hash(
+                active.update.session_number,
+                active.update.kind,
+                &active.update.detail,
+            );
+            if incoming_hash.is_none() || incoming_hash == active_hash {
+                return false;
+            }
         }
         if let Some(existing) = self.pending.iter_mut().find(|q| {
             q.update.session_number == update.session_number && q.update.kind == update.kind
         }) {
-            if !update.detail.is_empty() && existing.update.detail != update.detail {
+            let existing_hash = update_content_hash(
+                existing.update.session_number,
+                existing.update.kind,
+                &existing.update.detail,
+            );
+            if incoming_hash.is_some() && incoming_hash == existing_hash {
+                return false;
+            }
+            if incoming_hash.is_some() {
                 existing.update = update;
                 // Newer detail supersedes any cached summary/position from an earlier interruption.
                 existing.progress = None;
-            } else if existing.update.detail.is_empty() {
-                existing.update = update;
+                return true;
             }
-            return true;
+            // Empty-detail poll echo while an entry for this (session, kind) is already queued.
+            return false;
         }
         const MAX_QUEUED_UPDATES: usize = 16;
         if self.pending.len() >= MAX_QUEUED_UPDATES {
@@ -1236,7 +1370,8 @@ impl UpdateDeliveryState {
         }
     }
 
-    /// Marks the currently speaking proactive update as fully delivered.
+    /// Marks the currently speaking proactive update as fully delivered and
+    /// records its SHA-256 content hash so identical repeats are never read twice.
     /// Returns the completed in-flight record if one just finished.
     fn mark_delivered(&mut self, now: Instant) -> Option<InFlightUpdate> {
         let mut active = self.in_flight.take()?;
@@ -1244,6 +1379,7 @@ impl UpdateDeliveryState {
         let key = (active.update.session_number, active.update.kind);
         self.last_announced
             .insert(key, (now, active.update.detail.clone()));
+        self.record_delivered_hash(&active.update);
         Some(active)
     }
 
@@ -1292,6 +1428,7 @@ impl UpdateDeliveryState {
     fn record_silent_skip(&mut self, update: &PlexaEventUpdate, now: Instant) {
         let key = (update.session_number, update.kind);
         self.last_announced.insert(key, (now, update.detail.clone()));
+        self.record_delivered_hash(update);
     }
 }
 
@@ -1423,7 +1560,9 @@ fn run_worker(
     let refresh_every = (hotword_refresh_secs > 0).then(|| Duration::from_secs(hotword_refresh_secs));
     let mut next_refresh = Instant::now();
     let mut exchange = ExchangeTracker::default();
-    let mut updates = UpdateDeliveryState::default();
+    let mut updates = UpdateDeliveryState::with_persistence(
+        brain.vault().root().join("announced-updates.json"),
+    );
     let mut task_results = TaskResultDeliveryState::default();
     let mut active_reply: Option<SpokenProgress> = None;
     let mut paused_reply: Option<SpokenProgress> = None;
@@ -2931,6 +3070,31 @@ fn run_worker(
             let queued = updates.len();
             if let Some(t) = &tray {
                 t.update(move |s| s.queued_updates = queued);
+            }
+            // Resolve empty-detail poller events to the actual latest session
+            // message BEFORE deduplication & LLM summarization so repeated
+            // `session.finished` events with identical text are never read twice.
+            if item.progress.is_none() {
+                if item.update.detail.trim().is_empty() {
+                    let plexa_bin =
+                        std::env::var("JIMMY_PLEXA_BIN").unwrap_or_else(|_| "plexa".into());
+                    if let Ok(Some(last)) = CliPlexaClient::new(plexa_bin)
+                        .last_message(item.update.session_number, Some(&item.update.project))
+                    {
+                        item.update.detail = last;
+                    }
+                }
+                if updates.is_already_delivered(&item.update) {
+                    if !json {
+                        eprintln!(
+                            "jimmy: skipped duplicate Plexa update #{} {} ({:?}) — identical text already read aloud",
+                            item.update.session_number,
+                            item.update.project_name,
+                            item.update.kind
+                        );
+                    }
+                    continue;
+                }
             }
             if !json {
                 let pos_note = item
@@ -5048,5 +5212,95 @@ mod tests {
         let second = st.pop_next().unwrap();
         assert!(second.needs_user);
         assert!(!second.progress.was_interrupted);
+    }
+
+    #[test]
+    fn proactive_update_dedup_hashes_session_and_text_across_time_truncation_and_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let persist = dir.path().join("announced-updates.json");
+        let t0 = Instant::now();
+        let mk = |n: u32, kind: PlexaEventKind, detail: &str| PlexaEventUpdate {
+            kind,
+            session_number: n,
+            project: "/hq/projects/dev/games/oathproof".into(),
+            project_name: "oathproof".into(),
+            title: "Direct3D".into(),
+            detail: detail.into(),
+            is_subagent: false,
+        };
+
+        let mut st = UpdateDeliveryState::with_persistence(persist.clone());
+        let long_body = format!(
+            "Switched Asset Studio to ComfyUI 0.49 with fallback. {}",
+            "benchmark detail ".repeat(200)
+        );
+        // Simulate parse_plexa_event's 2,500-char truncation on the initial event.
+        let mut truncated: String = long_body.chars().take(2_500).collect();
+        truncated.push_str("...");
+
+        assert!(st.enqueue(mk(84, PlexaEventKind::Finished, &truncated), t0));
+        // Duplicate while already queued (e.g. double session.finished 1s apart) is ignored.
+        assert!(!st.enqueue(
+            mk(84, PlexaEventKind::Finished, &truncated),
+            t0 + Duration::from_secs(1)
+        ));
+        let item = st.pop_next().unwrap();
+        st.mark_speaking(
+            item.log_id,
+            item.update,
+            SpokenProgress::new("Oathproof session 84 finished.".into(), None),
+        );
+        assert!(st.mark_delivered(t0 + Duration::from_secs(15)).is_some());
+
+        // 1. Exact 09:57 incident: same update arrives 68s later (past the old 60s timer!)
+        //    OR 10 minutes later with whitespace changes -> must be skipped!
+        assert!(
+            !st.enqueue(
+                mk(84, PlexaEventKind::Finished, &truncated),
+                t0 + Duration::from_secs(83)
+            ),
+            "identical session.finished 68s after delivery must be skipped"
+        );
+        let whitespace_variant = format!("  {}\n\n", truncated.replace("  ", "   "));
+        assert!(
+            !st.enqueue(
+                mk(84, PlexaEventKind::Finished, &whitespace_variant),
+                t0 + Duration::from_secs(600)
+            ),
+            "whitespace-normalized identical update 10m later must be skipped"
+        );
+
+        // 2. Fallback poller fetches untruncated full text via `plexa last`:
+        //    must match the exact same canonical prefix SHA-256 hash!
+        assert!(
+            st.is_already_delivered(&mk(84, PlexaEventKind::Finished, &long_body)),
+            "full untruncated plexa last text must match truncated event hash"
+        );
+
+        // 3. Genuinely NEW finished update on the same session #84 arrives 2s later -> accepted!
+        assert!(
+            st.enqueue(
+                mk(84, PlexaEventKind::Finished, "Textured the big monster and imported into Rigsmith."),
+                t0 + Duration::from_secs(17)
+            ),
+            "genuinely new text on the same session must never be blocked"
+        );
+
+        // 4. Reloaded after service restart -> persisted hash still suppresses repeats!
+        let mut reloaded = UpdateDeliveryState::with_persistence(persist);
+        assert!(
+            !reloaded.enqueue(
+                mk(84, PlexaEventKind::Finished, &long_body),
+                t0 + Duration::from_secs(1_200)
+            ),
+            "persisted hash must skip already-read updates even after service restart"
+        );
+        assert!(
+            reloaded.enqueue(
+                mk(85, PlexaEventKind::Finished, &long_body),
+                t0 + Duration::from_secs(1_200)
+            ),
+            "different session number with same text must have a distinct hash"
+        );
     }
 }
