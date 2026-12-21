@@ -6,6 +6,7 @@
 //! messaging sessions, answering prompts, spawning new agents or swarms,
 //! resuming sessions, or saving ideas to the local Plaud vault.
 use crate::{
+    action_log::{ActionLog, ActionLogEntry, ActionStatus},
     plexa::{
         PlexaClient, PlexaSession, extract_hotwords, format_filtered_session_index,
     },
@@ -84,8 +85,11 @@ You already receive a fresh snapshot of recently active Plexa sessions (working,
 - Wait briefly when explicitly asked:
   - `plexa wait <N> --timeout 45s`
 
-LOCAL PLAUD VAULT:
+LOCAL PLAUD VAULT & ACTION LOG:
 - Every voice utterance is ALREADY saved locally as WAV + JSON + Markdown before it reaches you.
+- Every turn is tracked in Jimmy's persistent Action Log (`action-log.jsonl`) with exact status (`SENT`, `ANSWERED`, `PENDING`, `CANCELLED`, `FAILED`, `DELIVERED`, `INTERRUPTED`) and target session numbers. The newest entries are injected on every turn as `Recent Jimmy action log`.
+- When Ryan asks \"did you send that?\", \"what were the last five things sent out?\", or \"did anything fail or get cancelled?\", ALWAYS check the injected action log (or run `jimmy notes log --status sent --limit 10` / `jimmy notes log --limit 25` for older entries) — NEVER guess from memory.
+- If you spot a `CANCELLED`, `FAILED`, or `PENDING` instruction that never got sent, tell Ryan plainly and offer to send it (or send it right away if he asked you to catch up / fix missed items), reading its full raw transcript from `<vault>/<note_id>.md` if needed.
 - If Ryan shares a personal reminder, general idea, or something not tied to any Plexa session, you do NOT need to call Plexa — just confirm concisely (e.g. \"Saved to your inbox: buy coffee beans.\").
 
 SAFETY & CONFIRMATION RULES:
@@ -206,6 +210,7 @@ pub struct AgyOperatorBackend {
     model: String,
     cwd: PathBuf,
     notes_dir: PathBuf,
+    system_instructions: String,
     custom_instructions_file: Option<PathBuf>,
     max_turns: u32,
     timeout: Duration,
@@ -226,11 +231,22 @@ impl AgyOperatorBackend {
             model: model.into(),
             cwd,
             notes_dir,
+            system_instructions: OPERATOR_INSTRUCTIONS.to_owned(),
             custom_instructions_file: None,
             max_turns: max_turns.max(1),
             timeout,
             live: None,
         }
+    }
+
+    pub fn with_cwd_name(mut self, dir_name: &str) -> Self {
+        self.cwd = self.notes_dir.join(dir_name);
+        self
+    }
+
+    pub fn with_system_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.system_instructions = instructions.into();
+        self
     }
 
     pub fn with_custom_instructions(mut self, path: Option<PathBuf>) -> Self {
@@ -378,9 +394,10 @@ impl OperatorBackend for AgyOperatorBackend {
         let full_prompt = if is_first {
             match load_custom_instructions(self.custom_instructions_file.as_deref()) {
                 Some(extra) => format!(
-                    "{OPERATOR_INSTRUCTIONS}\n\nRYAN'S CUSTOM INSTRUCTIONS:\n{extra}\n\n---\n\n{prompt}"
+                    "{}\n\nRYAN'S CUSTOM INSTRUCTIONS:\n{extra}\n\n---\n\n{prompt}",
+                    self.system_instructions
                 ),
-                None => format!("{OPERATOR_INSTRUCTIONS}\n\n---\n\n{prompt}"),
+                None => format!("{}\n\n---\n\n{prompt}", self.system_instructions),
             }
         } else {
             prompt.to_owned()
@@ -499,6 +516,7 @@ impl OperatorBackend for AgyOperatorBackend {
 /// Plexa session discovery/hotwords, and a persistent streaming `OperatorBackend`.
 pub struct PlexaOperator<P, B> {
     vault: Vault,
+    action_log: ActionLog,
     plexa: P,
     backend: B,
     config: OperatorConfig,
@@ -506,8 +524,10 @@ pub struct PlexaOperator<P, B> {
 
 impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
     pub fn new(vault: Vault, plexa: P, backend: B, config: OperatorConfig) -> Self {
+        let action_log = ActionLog::for_vault(vault.root());
         Self {
             vault,
+            action_log,
             plexa,
             backend,
             config,
@@ -516,6 +536,10 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
 
     pub fn vault(&self) -> &Vault {
         &self.vault
+    }
+
+    pub fn action_log(&self) -> &ActionLog {
+        &self.action_log
     }
 
     pub fn model_name(&self) -> &str {
@@ -589,6 +613,10 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
 
         // Persist the raw voice capture immediately so nothing is ever lost.
         let mut note = self.vault.save_new(pcm, transcript)?;
+        let recent_log = self.action_log.format_recent_for_prompt(12);
+        let mut log_entry = ActionLogEntry::new_user_request(&note.id, transcript);
+        let _ = self.action_log.upsert(log_entry.clone());
+
         let (sessions_res, plexa_err) = match self.plexa.list_sessions() {
             Ok(sessions) => (Some(sessions), None),
             Err(err) => (None, Some(format!("{err:#}"))),
@@ -598,6 +626,7 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
             transcript,
             &note.id,
             self.vault.root(),
+            &recent_log,
             sessions_res.as_deref(),
             plexa_err.as_deref(),
             &self.config.plexa_bin,
@@ -608,9 +637,22 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
         let turn = match self.backend.run_turn(&prompt, cancel, callbacks) {
             Ok(turn) => turn,
             Err(err) => {
-                note.status = NoteStatus::Inbox;
+                let is_cancel = cancel.load(Ordering::Acquire)
+                    || err.to_string().eq_ignore_ascii_case("cancelled");
+                note.status = if is_cancel {
+                    NoteStatus::Cancelled
+                } else {
+                    NoteStatus::Error
+                };
                 note.error = Some(format!("Operator error: {err:#}"));
                 self.vault.update(&note)?;
+                log_entry.status = if is_cancel {
+                    ActionStatus::Cancelled
+                } else {
+                    ActionStatus::Failed
+                };
+                log_entry.error = Some(format!("{err:#}"));
+                let _ = self.action_log.upsert(log_entry);
                 return Err(err);
             }
         };
@@ -629,6 +671,19 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
             note.error = Some(err);
         }
         self.vault.update(&note)?;
+
+        log_entry.target_sessions = extract_touched_sessions(&turn.actions);
+        log_entry.commands = turn.actions.clone();
+        log_entry.reply = note.reply.clone();
+        log_entry.error = note.error.clone();
+        log_entry.status = if self.config.dry_run {
+            ActionStatus::DryRun
+        } else if mutated {
+            ActionStatus::Sent
+        } else {
+            ActionStatus::Answered
+        };
+        let _ = self.action_log.upsert(log_entry);
 
         Ok(OperatorTurnOutcome {
             note: Some(note),
@@ -729,6 +784,7 @@ fn build_operator_turn_prompt(
     transcript: &str,
     note_id: &str,
     vault_root: &Path,
+    recent_action_log: &str,
     sessions: Option<&[PlexaSession]>,
     plexa_err: Option<&str>,
     plexa_bin: &str,
@@ -743,6 +799,9 @@ fn build_operator_turn_prompt(
         vault_root.display(),
         plexa_bin,
     ));
+    if !recent_action_log.is_empty() {
+        out.push_str(recent_action_log);
+    }
     if dry_run {
         out.push_str(
             "MODE: DRY-RUN. You MAY run read-only `plexa` inspection commands (`list`, `last`, `screen`, `changes`, `status`), \
@@ -778,7 +837,7 @@ fn build_operator_turn_prompt(
     out
 }
 
-fn format_operator_sessions(sessions: &[PlexaSession], stale_hours: u64) -> String {
+pub(crate) fn format_operator_sessions(sessions: &[PlexaSession], stale_hours: u64) -> String {
     // Include projects map for all known projects so `plexa new -C <path>` always works.
     let mut projects = std::collections::BTreeMap::<String, String>::new();
     for s in sessions {
@@ -808,7 +867,7 @@ fn format_operator_sessions(sessions: &[PlexaSession], stale_hours: u64) -> Stri
     out
 }
 
-fn is_mutating_plexa_action(action: &str) -> bool {
+pub(crate) fn is_mutating_plexa_action(action: &str) -> bool {
     let lower = action.to_ascii_lowercase();
     if !lower.contains("plexa") {
         return false;
@@ -831,7 +890,7 @@ fn is_mutating_plexa_action(action: &str) -> bool {
     .any(|verb| lower.contains(verb))
 }
 
-fn is_cancel_phrase(text: &str) -> bool {
+pub(crate) fn is_cancel_phrase(text: &str) -> bool {
     let norm: String = text
         .chars()
         .map(|c| {
@@ -851,7 +910,7 @@ fn is_cancel_phrase(text: &str) -> bool {
     )
 }
 
-fn first_line_short(text: &str, max_chars: usize) -> String {
+pub(crate) fn first_line_short(text: &str, max_chars: usize) -> String {
     let first = text.lines().next().unwrap_or(text).trim();
     if first.chars().count() <= max_chars {
         first.to_owned()

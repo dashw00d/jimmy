@@ -125,9 +125,11 @@ jobs:
           - **macOS (Apple Silicon):** `jimmy-aarch64-apple-darwin.tar.gz`
 
           ### Key Highlights
-          - CPU-only NVIDIA **Parakeet TDT 0.6B INT8** STT (0 MB VRAM) with SNR-adaptive far-field audio conditioning + **Phonon 31m** TTS
-          - 24/7 **Plexa Voice Operator** (`jimmy plaud`) with plain-English summarization, conversation-aware update queueing, instant canned acknowledgments, generous pause tolerance + spoken `"over"` stop word, and local Plaud vault
-          - Native system tray app (Windows Win32 + Linux KDE Plasma), Keep Awake, safe non-F-key global hotkeys (`Ctrl+Alt+M` / Hold `Ctrl+Alt+N`), and built-in SHA-256 verified self-updater (`jimmy update`)
+          - **Two-Agent Architecture (Voice Jimmy + Action Jimmy):** Fast person-facing voice agent stays free to converse and queue work while an independent background Action Jimmy executes Plexa tasks strictly sequentially without ever dropping requests
+          - **Interruption & Update Delivery State Machine:** Proactive updates and inspection results never cut off speech, immediately stop and re-queue on user barge-in, and automatically replay once your exchange wraps up
+          - **Active Transcription Feedback:** Subtle 72 ms audio cue + distinct **Transcribing (REC)** system tray icon on both Windows and Linux, plus instant local `<name> repeat` shortcut (supports custom `--wake` names)
+          - **Persistent Action & Instruction Log (`action-log.jsonl` / `jimmy notes log`):** Tracks `QUEUED`, `RUNNING`, `SENT`, `ANSWERED`, `FAILED`, `CANCELLED`, and `DELIVERED` statuses so you can ask Jimmy what was sent and catch missed items
+          - CPU-only NVIDIA **Parakeet TDT 0.6B INT8** STT (0 MB VRAM) with SNR-adaptive far-field audio conditioning + **Phonon 31m** TTS, PipeWire WebRTC AEC3 on Linux, Keep Awake, safe non-F-key global hotkeys (`Ctrl+Alt+M` / Hold `Ctrl+Alt+N`), and SHA-256 verified self-updater (`jimmy update`)
           EOF
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \

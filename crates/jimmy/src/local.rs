@@ -240,6 +240,11 @@ pub fn run(
         Handler::Plaud(starter) => starter.aec_enabled.clone(),
         _ => Arc::new(AtomicBool::new(false)),
     };
+    let cue_enabled = match &handler {
+        Handler::Plaud(starter) => starter.cue_enabled.clone(),
+        _ => Arc::new(AtomicBool::new(false)),
+    };
+    let listening_cue = synthesize_listening_cue();
     let mut retry_input = None;
     let mut was_aec = false;
     let mut capture = match Capture::open_with_aec(aec_enabled.load(Ordering::Acquire)) {
@@ -274,6 +279,7 @@ pub fn run(
     };
     let cues = read_cues(cue_dir)?;
     settings.input_rate = capture.as_ref().map_or(INPUT_RATE, |c| c.rate);
+    settings.echo_cancelled = was_aec;
     let mode = settings.mode;
     let ptt = mode == jimmy_proto::Mode::Ptt;
     let mut session = Session::new(stt, LocalTts(tts), settings);
@@ -409,6 +415,7 @@ pub fn run(
                     aec_enabled.store(active_aec, Ordering::Release);
                     session.push_event(ClientEvent::Configure(Configure {
                         input_rate: Some(cap.rate),
+                        echo_cancelled: Some(active_aec),
                         ..Configure::default()
                     }));
                     capture = Some(cap);
@@ -438,6 +445,7 @@ pub fn run(
                     aec_enabled.store(active_aec, Ordering::Release);
                     session.push_event(ClientEvent::Configure(Configure {
                         input_rate: Some(cap.rate),
+                        echo_cancelled: Some(active_aec),
                         ..Configure::default()
                     }));
                     capture = Some(cap);
@@ -542,6 +550,26 @@ pub fn run(
         }
         while let Some(event) = session.poll() {
             match &event {
+                ServerEvent::SpeechStart { .. }
+                    if active.is_plaud()
+                        && cue_enabled.load(Ordering::Acquire)
+                        && !session.is_speaking()
+                        && let Some(device) = playback.as_ref() =>
+                {
+                    let key = (session.turn(), session.playback_revision());
+                    if playback_key != key {
+                        playback_key = key;
+                        playback_tag = playback_tag.wrapping_add(1);
+                        device.set_turn(playback_tag);
+                        staged.clear();
+                        resampler = Some(Resampler::new(OUTPUT_RATE, device.rate));
+                    }
+                    if staged.is_empty() {
+                        let mut cue_resampler = Resampler::new(OUTPUT_RATE, device.rate);
+                        cue_resampler.push(&listening_cue, &mut staged.pcm);
+                        cue_resampler.finish(&mut staged.pcm);
+                    }
+                }
                 ServerEvent::Cue { id, .. } => {
                     if let Some(pcm) = cues.get(id) {
                         let Some(device) = playback.as_ref() else {
@@ -667,6 +695,34 @@ fn retry_playback(error: &anyhow::Error) -> Instant {
 jimmy: Still listening and retrying playback."
     );
     Instant::now() + OUTPUT_RETRY
+}
+
+/// Synthesizes a subtle, warm two-note rising sine chime (~72 ms at 24 kHz)
+/// played when Jimmy starts actively listening/transcribing so the user gets
+/// gentle confirmation without startling volume or speech-like formants.
+fn synthesize_listening_cue() -> Vec<i16> {
+    let sample_rate = OUTPUT_RATE as f32;
+    let note1_len = (0.032 * sample_rate) as usize;
+    let gap_len = (0.008 * sample_rate) as usize;
+    let note2_len = (0.042 * sample_rate) as usize;
+    let mut pcm = Vec::with_capacity(note1_len + gap_len + note2_len);
+    let push_tone = |buf: &mut Vec<i16>, freq_hz: f32, len: usize, gain: f32| {
+        for i in 0..len {
+            let t = i as f32 / sample_rate;
+            let phase = i as f32 / len as f32;
+            // Smooth raised-cosine (Hann) envelope eliminates start/end clicks.
+            let env = 0.5 * (1.0 - (std::f32::consts::TAU * phase).cos());
+            let wave = (std::f32::consts::TAU * freq_hz * t).sin()
+                + 0.20 * (std::f32::consts::TAU * freq_hz * 2.0 * t).sin();
+            let sample = (wave * env * gain * i16::MAX as f32)
+                .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+            buf.push(sample);
+        }
+    };
+    push_tone(&mut pcm, 523.25, note1_len, 0.085); // soft C5
+    pcm.extend(std::iter::repeat_n(0i16, gap_len));
+    push_tone(&mut pcm, 783.99, note2_len, 0.095); // soft G5
+    pcm
 }
 
 fn read_cues(dir: Option<&Path>) -> Result<HashMap<String, Vec<i16>>> {
@@ -800,5 +856,15 @@ mod tests {
         // Between replies the clock stops.
         pace.update(false, false);
         assert!(pace.since.is_none());
+    }
+
+    #[test]
+    fn listening_cue_is_subtle_bounded_and_click_free() {
+        let cue = synthesize_listening_cue();
+        assert!(cue.len() > 1_000 && cue.len() < 3_000);
+        let peak = cue.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(peak > 1_000 && peak < 6_000, "unexpected cue peak: {peak}");
+        assert!(cue.first().copied().unwrap_or(999).abs() < 50);
+        assert!(cue.last().copied().unwrap_or(999).abs() < 50);
     }
 }

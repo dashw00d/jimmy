@@ -1399,3 +1399,198 @@ fn spoken_stop_word_finalizes_early_and_strips_trailing_word() {
         "trailing stop word 'over' should finalize immediately and be stripped: {done:?}"
     );
 }
+
+#[test]
+fn custom_assistant_name_repeat_wakes_and_finalizes_quickly() {
+    struct StaticStt(&'static str);
+    impl Stt for StaticStt {
+        fn transcribe(&mut self, _: &[i16], _: &Recognition) -> Result<Transcript, String> {
+            Ok(transcript(self.0))
+        }
+    }
+    let settings = Settings {
+        wake: "hey anna".into(),
+        endpoint_ms: 4_000,
+        partial_ms: 0,
+        stop_words: Vec::new(),
+        ..Settings::default()
+    };
+    let mut session = Session::with_vad(StaticStt("Anna, repeat."), Synth::default(), Detector, settings);
+
+    let voice: Vec<i16> = (0..1_000 * 16)
+        .map(|i| if i % 2 == 0 { 2_000 } else { -2_000 })
+        .collect();
+    session.push_audio(&voice);
+    // Only 800 ms pause (well under 4.0 s endpoint) must wake on "Anna repeat" and finalize quickly.
+    session.push_audio(&quiet(800));
+    let all = events(&mut session);
+    assert!(
+        all.iter()
+            .any(|e| matches!(e, ServerEvent::Wake { phrase, .. } if phrase == "anna")),
+        "expected 'Anna repeat' to wake using custom assistant name: {all:?}"
+    );
+    assert!(
+        all.iter().any(|e| matches!(
+            e,
+            ServerEvent::Final { transcript, .. } if transcript.text == "repeat."
+        )),
+        "expected quick Final('repeat.') without waiting 4s endpoint: {all:?}"
+    );
+}
+
+#[test]
+fn aec_barge_in_interrupts_speech_on_user_words_but_rejects_self_echo() {
+    struct PhaseStt(Rc<RefCell<&'static str>>);
+    impl Stt for PhaseStt {
+        fn transcribe(&mut self, _: &[i16], _: &Recognition) -> Result<Transcript, String> {
+            Ok(transcript(*self.0.borrow()))
+        }
+    }
+    let heard = Rc::new(RefCell::new("finished upgrading the weapon"));
+    let settings = Settings {
+        mode: Mode::Wake,
+        endpoint_ms: 800,
+        partial_ms: 0,
+        echo_cancelled: true,
+        ..Settings::default()
+    };
+    let mut session = Session::with_vad(PhaseStt(heard.clone()), Synth::default(), Detector, settings);
+
+    // Start speaking a proactive update (streaming enough audio so TTS stays speaking).
+    session.push_event(ClientEvent::SpeakAppend {
+        text: "Oathproof session eighty two finished upgrading the weapon visualizer.".into(),
+        turn: None,
+    });
+    session.push_event(ClientEvent::SpeakFlush { turn: None });
+    // Pull 1 frame so TTS enters `speaking = true` without finishing the whole clip.
+    assert!(session.pull_audio(&mut [0; 480]) > 0);
+    let start_ev = events(&mut session);
+    assert!(
+        start_ev.iter().any(|e| matches!(e, ServerEvent::SpeakStart { .. })),
+        "expected SpeakStart: {start_ev:?}"
+    );
+
+    let voice = |ms: usize| -> Vec<i16> {
+        (0..ms * 16)
+            .map(|i| if i % 2 == 0 { 2_000 } else { -2_000 })
+            .collect()
+    };
+
+    // 1. Residual echo matching Jimmy's own spoken text must NOT interrupt TTS!
+    session.push_audio(&voice(500));
+    session.push_audio(&quiet(600));
+    let echo_ev = events(&mut session);
+    assert!(
+        !echo_ev
+            .iter()
+            .any(|e| matches!(e, ServerEvent::SpeakEnd { reason: EndReason::Cancelled, .. })),
+        "self-echo matching current spoken text must NOT barge in: {echo_ev:?}"
+    );
+
+    // 2. Genuine user interruption ("Hold on, check session five") with no "Hey Jimmy"
+    //    MUST immediately cancel TTS, keep the user's words, and emit Final!
+    *heard.borrow_mut() = "Hold on check session five";
+    session.push_audio(&voice(500));
+    let barge_ev = events(&mut session);
+    assert!(
+        barge_ev.iter().any(|e| matches!(
+            e,
+            ServerEvent::SpeakEnd {
+                reason: EndReason::Cancelled,
+                ..
+            }
+        )),
+        "user barge-in words must immediately stop TTS: {barge_ev:?}"
+    );
+    assert!(
+        barge_ev
+            .iter()
+            .any(|e| matches!(e, ServerEvent::SpeechStart { .. })),
+        "barge-in must open a speech turn: {barge_ev:?}"
+    );
+
+    session.push_audio(&quiet(900));
+    let final_ev = events(&mut session);
+    assert!(
+        final_ev.iter().any(|e| matches!(
+            e,
+            ServerEvent::Final { transcript, .. } if transcript.text == "Hold on check session five"
+        )),
+        "user's barge-in words must be preserved in Final: {final_ev:?}"
+    );
+}
+
+#[test]
+fn silent_post_ack_thinking_gap_and_thank_you_never_trigger_false_barge_in() {
+    struct PhaseStt(Rc<RefCell<&'static str>>);
+    impl Stt for PhaseStt {
+        fn transcribe(&mut self, _: &[i16], _: &Recognition) -> Result<Transcript, String> {
+            Ok(transcript(*self.0.borrow()))
+        }
+    }
+    let heard = Rc::new(RefCell::new("Thank you"));
+    let settings = Settings {
+        mode: Mode::Wake,
+        endpoint_ms: 800,
+        partial_ms: 0,
+        echo_cancelled: true,
+        ..Settings::default()
+    };
+    let mut session = Session::with_vad(PhaseStt(heard.clone()), Synth::default(), Detector, settings);
+
+    let voice = |ms: usize| -> Vec<i16> {
+        (0..ms * 16)
+            .map(|i| if i % 2 == 0 { 2_000 } else { -2_000 })
+            .collect()
+    };
+
+    // 1. Even during active TTS, saying "Thank you" must NOT cancel TTS!
+    session.push_event(ClientEvent::SpeakAppend {
+        text: "Oathproof session eighty finished the weapon matrix.".into(),
+        turn: None,
+    });
+    session.push_event(ClientEvent::SpeakFlush { turn: None });
+    assert!(session.pull_audio(&mut [0; 480]) > 0);
+    events(&mut session);
+    session.push_audio(&voice(500));
+    session.push_audio(&quiet(600));
+    let ev = events(&mut session);
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(e, ServerEvent::SpeakEnd { reason: EndReason::Cancelled, .. })),
+        "\"Thank you\" must not trigger barge-in cancel: {ev:?}"
+    );
+    // Drain remaining speech cleanly.
+    for _ in 0..32 {
+        session.pull_audio(&mut [0; 480]);
+    }
+    events(&mut session);
+
+    // 2. After an unflushed 1-word ack ("On it. ") finishes playing out, the
+    //    speaker is silent while the LLM is thinking. Background speech (even 4
+    //    words from TV!) must NOT trigger barge-in and kill the open turn!
+    session.push_event(ClientEvent::SpeakAppend {
+        text: "On it. ".into(),
+        turn: None,
+    });
+    for _ in 0..16 {
+        session.pull_audio(&mut [0; 480]);
+    }
+    events(&mut session);
+    let turn_before = session.turn();
+    *heard.borrow_mut() = "Light Yagami writes another name";
+    session.push_audio(&voice(600));
+    session.push_audio(&quiet(900));
+    let gap_ev = events(&mut session);
+    assert_eq!(
+        session.turn(),
+        turn_before,
+        "silent post-ack thinking gap must not cancel open turn on TV speech: {gap_ev:?}"
+    );
+    assert!(
+        !gap_ev
+            .iter()
+            .any(|e| matches!(e, ServerEvent::SpeakEnd { reason: EndReason::Cancelled, .. })),
+        "silent post-ack thinking gap must not emit SpeakEnd(Cancelled): {gap_ev:?}"
+    );
+}

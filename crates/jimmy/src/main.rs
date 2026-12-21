@@ -356,7 +356,7 @@ fn run() -> Result<()> {
                         extra_keywords: plaud_settings.recognition.keywords.clone(),
                     },
                 )))
-            } else {
+            } else if args.single_agent {
                 let op_cfg = jimmy_plaud::OperatorConfig {
                     model: router_model.clone(),
                     dry_run: args.dry_run,
@@ -381,6 +381,29 @@ fn run() -> Result<()> {
                     backend,
                     op_cfg,
                 )))
+            } else {
+                let action_model = args
+                    .action_model
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| router_model.clone());
+                let op_cfg = jimmy_plaud::OperatorConfig {
+                    model: router_model.clone(),
+                    dry_run: args.dry_run,
+                    max_turns_per_process: args.max_operator_turns.max(1),
+                    stale_hours: args.stale_hours,
+                    wake_phrase: plaud_settings.wake.clone(),
+                    extra_keywords: plaud_settings.recognition.keywords.clone(),
+                    custom_instructions_file: args.instructions_file.clone(),
+                    ..jimmy_plaud::OperatorConfig::default()
+                };
+                plaud::PlaudBrain::DualAgentInit(Box::new(plaud::DualAgentInit {
+                    vault,
+                    config: op_cfg,
+                    voice_model: router_model,
+                    action_model,
+                    instructions_file: args.instructions_file.clone(),
+                }))
             };
             let stt = models.stt(stt_choice)?;
             let tts = (!args.no_tts)
@@ -393,6 +416,7 @@ fn run() -> Result<()> {
                 endpoint_ms: plaud_settings.endpoint_ms,
                 followup_ms: plaud_settings.followup_ms,
                 no_tts: args.no_tts,
+                cue_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(!args.no_tts)),
                 tray_enabled: !args.no_tray,
                 keep_awake: args.keep_awake,
                 aec_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(

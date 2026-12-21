@@ -23,6 +23,7 @@ pub enum TrayCommand {
     SetMicMuted(bool),
     SetUpdatesMuted(bool),
     SetTtsMuted(bool),
+    SetCueEnabled(bool),
     SetKeepAwake(bool),
     SetAecEnabled(bool),
     SetWakeReply(bool),
@@ -45,6 +46,7 @@ pub struct TrayState {
     pub mic_muted: bool,
     pub updates_muted: bool,
     pub tts_muted: bool,
+    pub cue_enabled: bool,
     pub keep_awake: bool,
     pub aec_enabled: bool,
     pub aec_available: bool,
@@ -59,6 +61,7 @@ pub struct TrayState {
     pub mode: Mode,
     pub endpoint_ms: u32,
     pub queued_updates: usize,
+    pub queued_tasks: usize,
     pub sessions_count: usize,
     pub last_summary: Option<String>,
     pub available_update: Option<String>,
@@ -148,7 +151,7 @@ mod imp {
             let base = match self.state.activity {
                 TrayActivity::Listening => "Listening",
                 TrayActivity::FollowUp => "Listening (follow-up)",
-                TrayActivity::Hearing => "Hearing...",
+                TrayActivity::Hearing => "Transcribing...",
                 TrayActivity::Thinking => "Thinking...",
                 TrayActivity::Speaking => "Speaking...",
             };
@@ -225,6 +228,8 @@ mod imp {
         fn icon_pixmap(&self) -> Vec<Icon> {
             let kind = if self.state.mic_muted {
                 IconState::MicMuted
+            } else if self.state.activity == TrayActivity::Hearing {
+                IconState::Transcribing
             } else if !matches!(self.state.activity, TrayActivity::Listening) {
                 IconState::Active
             } else if self.state.updates_muted || self.state.dry_run {
@@ -258,6 +263,9 @@ mod imp {
             );
             if self.state.aec_available {
                 desc.push_str(&format!(" · AEC: {aec}"));
+            }
+            if self.state.queued_tasks > 0 {
+                desc.push_str(&format!(" · Action queue: {}", self.state.queued_tasks));
             }
             if self.state.queued_updates > 0 {
                 desc.push_str(&format!(" · Queued updates: {}", self.state.queued_updates));
@@ -360,6 +368,19 @@ mod imp {
                         let next = !this.state.tts_muted;
                         this.state.tts_muted = next;
                         this.emit(TrayCommand::SetTtsMuted(next));
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(
+                CheckmarkItem {
+                    label: "Transcription Audio Cue".into(),
+                    checked: self.state.cue_enabled,
+                    activate: Box::new(|this: &mut Self| {
+                        let next = !this.state.cue_enabled;
+                        this.state.cue_enabled = next;
+                        this.emit(TrayCommand::SetCueEnabled(next));
                     }),
                     ..Default::default()
                 }
@@ -702,6 +723,7 @@ mod imp {
     #[derive(Clone, Copy)]
     pub(crate) enum IconState {
         Listening,
+        Transcribing,
         Active,
         Quiet,
         MicMuted,
@@ -709,6 +731,8 @@ mod imp {
 
     const ICON_LISTENING_32: &[u8] = include_bytes!("../assets/tray-listening-32.argb");
     const ICON_LISTENING_64: &[u8] = include_bytes!("../assets/tray-listening-64.argb");
+    const ICON_TRANSCRIBING_32: &[u8] = include_bytes!("../assets/tray-transcribing-32.argb");
+    const ICON_TRANSCRIBING_64: &[u8] = include_bytes!("../assets/tray-transcribing-64.argb");
     const ICON_ACTIVE_32: &[u8] = include_bytes!("../assets/tray-active-32.argb");
     const ICON_ACTIVE_64: &[u8] = include_bytes!("../assets/tray-active-64.argb");
     const ICON_QUIET_32: &[u8] = include_bytes!("../assets/tray-quiet-32.argb");
@@ -720,6 +744,7 @@ mod imp {
     pub(crate) fn render_icons(kind: IconState) -> Vec<Icon> {
         let (small, large) = match kind {
             IconState::Listening => (ICON_LISTENING_32, ICON_LISTENING_64),
+            IconState::Transcribing => (ICON_TRANSCRIBING_32, ICON_TRANSCRIBING_64),
             IconState::Active => (ICON_ACTIVE_32, ICON_ACTIVE_64),
             IconState::Quiet => (ICON_QUIET_32, ICON_QUIET_64),
             IconState::MicMuted => (ICON_MUTED_32, ICON_MUTED_64),
@@ -746,6 +771,7 @@ mod imp {
         fn renders_valid_32x32_and_64x64_argb_icons_for_all_states() {
             for state in [
                 IconState::Listening,
+                IconState::Transcribing,
                 IconState::Active,
                 IconState::Quiet,
                 IconState::MicMuted,
@@ -819,6 +845,7 @@ mod imp {
     const ID_UPDATE: usize = 1007;
     const ID_OPEN_NOTES: usize = 1008;
     const ID_QUIT: usize = 1009;
+    const ID_CUE: usize = 1010;
 
     #[repr(C)]
     struct Point {
@@ -952,7 +979,9 @@ mod imp {
         tx: mpsc::Sender<TrayCommand>,
         mic_muted_flag: Arc<AtomicBool>,
         stop_flag: Arc<AtomicBool>,
-        icon: usize,
+        icon_listening: usize,
+        icon_transcribing: usize,
+        icon_muted: usize,
         taskbar_created_msg: u32,
     }
 
@@ -1006,7 +1035,7 @@ mod imp {
             match state.activity {
                 TrayActivity::Listening => "Listening",
                 TrayActivity::FollowUp => "Follow-up",
-                TrayActivity::Hearing => "Hearing...",
+                TrayActivity::Hearing => "Transcribing...",
                 TrayActivity::Thinking => "Thinking...",
                 TrayActivity::Speaking => "Speaking...",
             }
@@ -1046,12 +1075,21 @@ mod imp {
     }
 
     unsafe fn refresh_icon(hwnd: *mut c_void, shared: &SharedTray, add: bool) {
-        let tip = shared
+        let (tip, h_icon) = shared
             .state
             .lock()
-            .map(|s| tooltip_for(&s))
-            .unwrap_or_else(|_| "Jimmy".into());
-        let mut nid = make_nid(hwnd, shared.icon as *mut c_void, &tip);
+            .map(|s| {
+                let icon = if s.mic_muted {
+                    shared.icon_muted
+                } else if s.activity == TrayActivity::Hearing {
+                    shared.icon_transcribing
+                } else {
+                    shared.icon_listening
+                };
+                (tooltip_for(&s), icon as *mut c_void)
+            })
+            .unwrap_or_else(|_| ("Jimmy".into(), shared.icon_listening as *mut c_void));
+        let mut nid = make_nid(hwnd, h_icon, &tip);
         unsafe {
             Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &mut nid);
         }
@@ -1097,6 +1135,14 @@ mod imp {
                 MF_STRING | if state.tts_muted { MF_CHECKED } else { 0 },
                 ID_TTS_MUTE,
                 tts_w.as_ptr(),
+            );
+
+            let cue_w = wide_null("Transcription Audio Cue");
+            AppendMenuW(
+                menu,
+                MF_STRING | if state.cue_enabled { MF_CHECKED } else { 0 },
+                ID_CUE,
+                cue_w.as_ptr(),
             );
 
             let awake_w = wide_null("Keep Awake");
@@ -1177,6 +1223,13 @@ mod imp {
                         g.tts_muted = next;
                     }
                     let _ = shared.tx.send(TrayCommand::SetTtsMuted(next));
+                }
+                ID_CUE => {
+                    let next = !state.cue_enabled;
+                    if let Ok(mut g) = shared.state.lock() {
+                        g.cue_enabled = next;
+                    }
+                    let _ = shared.tx.send(TrayCommand::SetCueEnabled(next));
                 }
                 ID_KEEP_AWAKE => {
                     let next = !state.keep_awake;
@@ -1313,8 +1366,8 @@ mod imp {
                 return;
             }
 
-            // Load embedded Jimmy mascot icon (resource ID 1 from assets/jimmy.rc).
-            let mut icon = LoadImageW(
+            // Load embedded Jimmy mascot icons (ID 1: listening, ID 2: transcribing, ID 3: muted).
+            let mut icon_listening = LoadImageW(
                 h_instance,
                 ptr::without_provenance(1),
                 IMAGE_ICON,
@@ -1322,8 +1375,31 @@ mod imp {
                 0,
                 LR_DEFAULTSIZE | LR_SHARED,
             );
-            if icon.is_null() {
-                icon = LoadIconW(ptr::null_mut(), ptr::without_provenance(IDI_APPLICATION));
+            if icon_listening.is_null() {
+                icon_listening =
+                    LoadIconW(ptr::null_mut(), ptr::without_provenance(IDI_APPLICATION));
+            }
+            let mut icon_transcribing = LoadImageW(
+                h_instance,
+                ptr::without_provenance(2),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTSIZE | LR_SHARED,
+            );
+            if icon_transcribing.is_null() {
+                icon_transcribing = icon_listening;
+            }
+            let mut icon_muted = LoadImageW(
+                h_instance,
+                ptr::without_provenance(3),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTSIZE | LR_SHARED,
+            );
+            if icon_muted.is_null() {
+                icon_muted = icon_listening;
             }
             let taskbar_msg_w = wide_null("TaskbarCreated");
             let taskbar_created_msg = RegisterWindowMessageW(taskbar_msg_w.as_ptr());
@@ -1333,7 +1409,9 @@ mod imp {
                 tx,
                 mic_muted_flag,
                 stop_flag,
-                icon: icon as usize,
+                icon_listening: icon_listening as usize,
+                icon_transcribing: icon_transcribing as usize,
+                icon_muted: icon_muted as usize,
                 taskbar_created_msg,
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::as_ptr(&shared) as isize);
