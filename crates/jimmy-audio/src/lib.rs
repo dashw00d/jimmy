@@ -1,4 +1,7 @@
 //! Native audio and WAV I/O. CPAL callbacks only convert samples and touch SPSC rings.
+mod aec;
+pub use aec::pipewire_aec_available;
+
 use anyhow::{Context, Result, bail, ensure};
 use cpal::{
     BufferSize, Error as StreamError, ErrorKind, FromSample, Sample, SampleFormat, SizedSample,
@@ -44,11 +47,18 @@ impl Hold {
     }
 }
 
+#[allow(dead_code)]
+enum CaptureBackend {
+    Cpal(Stream),
+    #[cfg(target_os = "linux")]
+    PipeWireAec(aec::PipeWireAecCapture),
+}
+
 pub struct Capture {
-    _stream: Stream,
+    _backend: CaptureBackend,
     ring: Consumer<i16>,
     pub rate: u32,
-    failure: Arc<OnceLock<StreamError>>,
+    failure: Arc<OnceLock<String>>,
     lost: Arc<AtomicUsize>,
     xruns: Arc<AtomicU32>,
 }
@@ -149,6 +159,45 @@ impl Capture {
         Err(failed.expect("at least the default configuration was tried"))
     }
 
+    /// Opens microphone capture, preferring PipeWire WebRTC AEC3 on Linux when
+    /// `prefer_aec` is true and PipeWire's echo-cancel plugin is installed.
+    /// Returns `(capture, aec_active)`.
+    pub fn open_with_aec(prefer_aec: bool) -> Result<(Self, bool)> {
+        #[cfg(target_os = "linux")]
+        if prefer_aec && pipewire_aec_available() {
+            match Self::open_pipewire_aec() {
+                Ok(capture) => return Ok((capture, true)),
+                Err(err) => {
+                    eprintln!(
+                        "jimmy: PipeWire AEC unavailable ({err:#}); falling back to standard mic."
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = prefer_aec;
+        Ok((Self::open()?, false))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_pipewire_aec() -> Result<Self> {
+        const AEC_INPUT_RATE: u32 = 16_000;
+        let rate = AEC_INPUT_RATE;
+        let failure = Arc::new(OnceLock::new());
+        let lost = Arc::new(AtomicUsize::new(0));
+        let xruns = Arc::new(AtomicU32::new(0));
+        let (producer, ring) = RingBuffer::new(rate as usize * CAPTURE_SECONDS);
+        let backend = aec::PipeWireAecCapture::start(rate, producer, lost.clone(), failure.clone())?;
+        Ok(Self {
+            _backend: CaptureBackend::PipeWireAec(backend),
+            ring,
+            rate,
+            failure,
+            lost,
+            xruns,
+        })
+    }
+
     fn start(
         device: &cpal::Device,
         supported: &SupportedStreamConfig,
@@ -174,7 +223,9 @@ impl Capture {
                         if error.kind() == ErrorKind::Xrun {
                             xruns.fetch_add(1, Ordering::Relaxed);
                         }
-                        record_stream_error(&failure, error)
+                        if error.kind() == ErrorKind::DeviceNotAvailable {
+                            let _ = failure.set(error.to_string());
+                        }
                     },
                     None,
                 )?
@@ -192,7 +243,7 @@ impl Capture {
         };
         stream.play()?;
         Ok(Self {
-            _stream: stream,
+            _backend: CaptureBackend::Cpal(stream),
             ring,
             rate,
             failure,

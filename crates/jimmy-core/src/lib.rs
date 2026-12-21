@@ -16,7 +16,7 @@ use text::Chunker;
 
 const FRAME: usize = 320;
 const PRE_ROLL: usize = 4_800;
-const MAX_UTTERANCE: usize = 25 * INPUT_RATE as usize;
+const DEFAULT_MAX_UTTERANCE_SECS: u32 = 25;
 const MAX_QUEUED_TEXT: usize = 64 * 1024;
 /// Silence after a bare wake phrase that Jimmy waits through for the command
 /// when it will not speak a wake reply.
@@ -30,6 +30,14 @@ pub struct Recognition {
 }
 
 pub trait Stt {
+    fn model_name(&self) -> &str {
+        "whistle"
+    }
+
+    fn max_chunk_secs(&self) -> usize {
+        25
+    }
+
     fn transcribe(&mut self, audio: &[i16], options: &Recognition) -> Result<Transcript, String>;
 
     /// Busy shared runtimes may skip a speculative pass. Finals still call transcribe.
@@ -81,6 +89,20 @@ pub struct Settings {
     pub endpoint_ms: u32,
     pub followup_ms: u32,
     pub partial_ms: u32,
+    /// Interval between speculative wake-phrase checks while waiting for a wake word (ms).
+    pub wake_pass_ms: u32,
+    /// Maximum length of a single utterance before rollover/finalization (seconds).
+    pub max_utterance_secs: u32,
+    /// When true, retains the 16 kHz mono PCM of the most recent finalized turn
+    /// so callers (such as local Plaud mode) can retrieve it via `take_last_audio`.
+    pub retain_audio: bool,
+    /// Quiet guard window (ms) after TTS finishes (`SpeakEnd`) during which speaker/Bluetooth
+    /// echo tail is ignored (only when `!echo_cancelled` and not in PTT).
+    pub post_speak_guard_ms: u32,
+    /// Optional trailing end-of-turn stop phrases (e.g. `["over"]`). When detected at the
+    /// end of an utterance after a brief 700 ms pause, the phrase is stripped and the turn
+    /// finalizes immediately without waiting for the full `endpoint_ms`.
+    pub stop_words: Vec<String>,
     pub input_rate: u32,
     pub output_codec: Codec,
     pub opus_supported: bool,
@@ -99,6 +121,11 @@ impl Default for Settings {
             endpoint_ms: 600,
             followup_ms: 8_000,
             partial_ms: 300,
+            wake_pass_ms: 400,
+            max_utterance_secs: DEFAULT_MAX_UTTERANCE_SECS,
+            retain_audio: false,
+            post_speak_guard_ms: 0,
+            stop_words: Vec::new(),
             input_rate: INPUT_RATE,
             output_codec: Codec::Pcm16,
             opus_supported: false,
@@ -129,6 +156,21 @@ struct Utterance {
     /// Peak active RMS of the foreground speaker once a wake phrase matched, used
     /// so a much quieter background talker cannot hold the turn open past the command.
     fg_level: Option<f32>,
+    /// True after a wake match while no post-wake command words have been spoken yet,
+    /// so bare "Hey Jimmy" gets a snappy wake reply even when `endpoint_ms` is long.
+    bare_wake_pending: bool,
+    /// Sample offset where the matched wake phrase ended within `audio`.
+    wake_end_samples: usize,
+    /// Remaining follow-up window saved when a follow-up utterance starts, restored
+    /// if the utterance turns out to be empty noise/reverb so stray clicks never kill
+    /// the user's response window.
+    followup_remaining: usize,
+    /// True when this utterance started inside an open wake-mode follow-up window.
+    followup_turn: bool,
+    /// True once a short follow-up pause has been checked for a bare wake phrase.
+    followup_wake_checked: bool,
+    /// True once we've checked for a trailing stop word during the current silence pause.
+    stop_word_checked: bool,
 }
 
 impl Utterance {
@@ -147,6 +189,12 @@ impl Utterance {
             rms_frames: 0,
             peak_rms: 0.0,
             fg_level: None,
+            bare_wake_pending: false,
+            wake_end_samples: 0,
+            followup_remaining: 0,
+            followup_turn: false,
+            followup_wake_checked: false,
+            stop_word_checked: false,
         }
     }
 
@@ -158,7 +206,7 @@ impl Utterance {
     }
 
     fn is_foreground(&self, rms: f32) -> bool {
-        self.fg_level.is_none_or(|fg| rms >= fg * 0.18)
+        self.fg_level.is_none_or(|fg| rms >= fg * 0.13)
     }
 
     fn command_words(&self, transcript: &Transcript) -> Vec<Word> {
@@ -257,6 +305,7 @@ pub struct Session<S, T, V = EnergyVad> {
     reserved_turn: bool,
     playback_revision: u32,
     followup: usize,
+    echo_guard: usize,
     /// Smoothed peak RMS of the user who woke Jimmy, used to keep a quieter
     /// distant TV or background talker from hijacking the follow-up window.
     speaker_level: Option<f32>,
@@ -268,6 +317,7 @@ pub struct Session<S, T, V = EnergyVad> {
     output: VecDeque<i16>,
     speaking: bool,
     flush: bool,
+    last_audio: Option<(Turn, Vec<i16>)>,
 }
 
 impl<S: Stt, T: Tts> Session<S, T> {
@@ -278,7 +328,7 @@ impl<S: Stt, T: Tts> Session<S, T> {
 
 impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
     pub fn with_vad(stt: S, tts: T, vad: V, settings: Settings) -> Self {
-        let mut models = vec!["whistle".into()];
+        let mut models = vec![stt.model_name().into()];
         if tts.available() {
             models.push("phonon-31m-en".into());
         }
@@ -307,6 +357,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             reserved_turn: false,
             playback_revision: 0,
             followup: 0,
+            echo_guard: 0,
             speaker_level: None,
             next_wake_reply: 0,
             chunker: Chunker::default(),
@@ -316,6 +367,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             output: VecDeque::new(),
             speaking: false,
             flush: false,
+            last_audio: None,
         }
     }
 
@@ -328,6 +380,12 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
 
     pub fn codec(&self) -> Codec {
         self.settings.output_codec
+    }
+
+    /// Takes the retained 16 kHz mono PCM audio for the most recently finalized
+    /// turn (populated only when `Settings::retain_audio` is true).
+    pub fn take_last_audio(&mut self) -> Option<(Turn, Vec<i16>)> {
+        self.last_audio.take()
     }
 
     pub fn push_audio(&mut self, input: &[i16]) {
@@ -505,7 +563,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             .is_some_and(|rate| !rate.is_finite() || !(0.5..=2.0).contains(&rate))
             || c.input_rate
                 .is_some_and(|rate| !(8_000..=192_000).contains(&rate))
-            || c.endpoint_ms.is_some_and(|ms| !(100..=5_000).contains(&ms))
+            || c.endpoint_ms.is_some_and(|ms| !(100..=10_000).contains(&ms))
             || c.followup_ms.is_some_and(|ms| ms > 60_000)
             || c.wake
                 .as_ref()
@@ -573,6 +631,25 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
     }
 
     fn on_frame(&mut self, frame: &[i16]) {
+        if self.echo_guard > 0 {
+            self.echo_guard = self.echo_guard.saturating_sub(FRAME);
+            if !self.ptt && self.utterance.is_none() {
+                self.pre_roll.clear();
+                return;
+            }
+        }
+        if self.speaking
+            && !self.settings.echo_cancelled
+            && !self.ptt
+            && self
+                .utterance
+                .as_ref()
+                .is_some_and(|u| !u.wake_required)
+        {
+            // Never record Jimmy's own TTS speaker output into an already-open
+            // non-wake utterance (prevents self-echo contaminating transcripts).
+            return;
+        }
         let voiced = self.vad.speech(frame);
         let followup = self.followup > 0;
         self.followup = self.followup.saturating_sub(FRAME);
@@ -620,22 +697,26 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             let followup_allowed = !is_followup
                 || self
                     .speaker_level
-                    .is_none_or(|level| frame_rms(frame) >= level * 0.25);
+                    .is_none_or(|level| frame_rms(frame) >= level * 0.14);
             if listening && voiced && followup_allowed {
                 if !wake_required && self.speaking {
                     self.cancel();
                 }
-                if is_followup {
+                let saved_followup = if is_followup {
                     // Consume the follow-up window so one reply grants at most one
-                    // follow-up turn without repeating the wake phrase.
-                    self.followup = 0;
-                }
+                    // follow-up turn without repeating the wake phrase, but remember
+                    // the remaining budget in case this turns out to be empty noise.
+                    std::mem::take(&mut self.followup)
+                } else {
+                    0
+                };
                 self.start_speech(wake_required);
-                if is_followup
-                    && let Some(level) = self.speaker_level
-                    && let Some(utterance) = &mut self.utterance
-                {
-                    utterance.fg_level = Some(level * 0.85);
+                if let Some(utterance) = &mut self.utterance {
+                    utterance.followup_remaining = saved_followup;
+                    utterance.followup_turn = is_followup;
+                    if is_followup && let Some(level) = self.speaker_level {
+                        utterance.fg_level = Some(level * 0.85);
+                    }
                 }
             } else {
                 if listening {
@@ -672,7 +753,13 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         utterance.audio.extend_from_slice(frame);
         utterance.elapsed += FRAME;
         if active_speech {
+            if utterance.bare_wake_pending
+                && utterance.audio.len() > utterance.wake_end_samples + samples(250)
+            {
+                utterance.bare_wake_pending = false;
+            }
             utterance.silence = 0;
+            utterance.stop_word_checked = false;
             utterance.rms_sum += f64::from(rms);
             utterance.rms_frames += 1;
             if rms > utterance.peak_rms {
@@ -685,8 +772,18 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         } else {
             utterance.silence += FRAME;
         }
-        let endpoint = !self.ptt && utterance.silence >= samples(self.settings.endpoint_ms);
-        let rollover = utterance.audio.len() >= MAX_UTTERANCE;
+        let endpoint_ms = if utterance.bare_wake_pending
+            && self.settings.wake_reply
+            && self.tts.available()
+        {
+            self.settings.endpoint_ms.min(800)
+        } else {
+            self.settings.endpoint_ms
+        };
+        let endpoint = !self.ptt && utterance.silence >= samples(endpoint_ms);
+        let max_samples =
+            self.settings.max_utterance_secs.clamp(5, 600) as usize * INPUT_RATE as usize;
+        let rollover = utterance.audio.len() >= max_samples;
         if utterance.wake_required {
             if utterance.elapsed >= utterance.next_pass || endpoint {
                 self.check_wake(endpoint);
@@ -699,7 +796,26 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             if rollover && self.ptt {
                 self.start_speech(false);
             }
-        } else if utterance.elapsed >= utterance.next_pass {
+        } else if utterance.followup_turn
+            && !utterance.followup_wake_checked
+            && !self.ptt
+            && self.settings.wake_reply
+            && self.tts.available()
+            && !self.speaking
+            && self.speak.is_empty()
+            && self.chunker.buffered() == 0
+            && utterance.silence >= samples(self.settings.endpoint_ms.min(800))
+            && utterance.audio.len() <= samples(3_200)
+        {
+            self.check_followup_bare_wake();
+        } else if !self.ptt
+            && !utterance.stop_word_checked
+            && !self.settings.stop_words.is_empty()
+            && utterance.silence >= samples(700)
+            && utterance.audio.len() > samples(700)
+        {
+            self.check_stop_word();
+        } else if self.settings.partial_ms > 0 && utterance.elapsed >= utterance.next_pass {
             self.partial();
         }
     }
@@ -740,9 +856,16 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             // Keep the phrase as recognition context. Decoding its clipped tail
             // in isolation can turn the last syllable into spurious command words.
             utterance.wake_match = Some((self.settings.wake.clone(), matched.end));
+            utterance.wake_end_samples = (matched.end * INPUT_RATE as f32).round() as usize;
+            utterance.bare_wake_pending = utterance.command_words(transcript).is_empty();
             if utterance.peak_rms >= 250.0 {
                 utterance.fg_level = Some(utterance.peak_rms);
                 self.speaker_level = Some(utterance.peak_rms);
+            } else {
+                // Far-field / quiet wake (e.g. across the room): clear any stale
+                // loud close-mic speaker level so the follow-up window stays open.
+                utterance.fg_level = None;
+                self.speaker_level = None;
             }
             utterance.next_pass = utterance.elapsed + samples(self.settings.partial_ms);
             self.utterance = Some(utterance);
@@ -758,13 +881,20 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
                 surge: 0,
             });
         } else {
-            utterance.next_pass = utterance.elapsed + samples(400);
+            utterance.next_pass = utterance.elapsed + samples(self.settings.wake_pass_ms.max(200));
             self.utterance = Some(utterance);
         }
     }
 
     fn partial(&mut self) {
         let utterance = self.utterance.as_mut().expect("active speech");
+        let max_pass = self.stt.max_chunk_secs().max(10) * INPUT_RATE as usize;
+        if utterance.audio.len() > max_pass {
+            // Once an utterance outgrows a single STT pass, wait for finalization
+            // rather than running expensive multi-chunk speculative passes.
+            utterance.next_pass = usize::MAX;
+            return;
+        }
         // Keep short turns responsive at `partial_ms`, but back off as the buffer
         // grows so full-buffer re-transcription stays ahead of real time.
         let duration_ms = (utterance.audio.len() / (INPUT_RATE as usize / 1000)) as u32;
@@ -795,6 +925,67 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         }
     }
 
+    /// Fast path when someone says a bare wake phrase ("Hey Jimmy") during an
+    /// open follow-up window: reply immediately with a canned wake greeting
+    /// instead of waiting for a long `endpoint_ms` and forwarding it to an LLM.
+    fn check_followup_bare_wake(&mut self) {
+        let mut utterance = self.utterance.take().expect("follow-up audio");
+        let trim = utterance.silence.saturating_sub(samples(100));
+        let kept = utterance.audio.len().saturating_sub(trim);
+        if let Ok(transcript) =
+            transcribe_chunked(&mut self.stt, &utterance.audio[..kept], &self.settings.recognition)
+        {
+            let words = word_list(&transcript);
+            if let Some(matched) = find_wake(&self.settings.wake, &words)
+                && words.len() == matched.index + matched.count
+            {
+                self.events.push_back(ServerEvent::Wake {
+                    turn: self.turn,
+                    phrase: self.settings.wake.clone(),
+                    confidence: matched.confidence,
+                });
+                self.events
+                    .push_back(ServerEvent::SpeechEnd { turn: self.turn });
+                if utterance.peak_rms >= 250.0 {
+                    self.speaker_level = Some(utterance.peak_rms);
+                } else {
+                    self.speaker_level = None;
+                }
+                let reply = WAKE_REPLIES[self.next_wake_reply];
+                self.next_wake_reply = (self.next_wake_reply + 1) % WAKE_REPLIES.len();
+                self.enqueue_speech(reply.into());
+                self.flush = true;
+                return;
+            }
+        }
+        utterance.followup_wake_checked = true;
+        self.utterance = Some(utterance);
+    }
+
+    fn check_stop_word(&mut self) {
+        let Some(mut utterance) = self.utterance.take() else {
+            return;
+        };
+        let trim = utterance.silence.saturating_sub(samples(100));
+        let kept = utterance.audio.len().saturating_sub(trim);
+        if kept > 0
+            && let Ok(Some(mut transcript)) = self
+                .stt
+                .try_partial(&utterance.audio[..kept], &self.settings.recognition)
+        {
+            filter_hallucination(&utterance.audio[..kept], &mut transcript);
+            let mut words = utterance.command_words(&transcript);
+            if strip_trailing_stop_word(&mut words, &self.settings.stop_words) {
+                utterance.stop_word_checked = true;
+                self.utterance = Some(utterance);
+                self.finish_speech(true);
+                return;
+            }
+        }
+        utterance.stop_word_checked = true;
+        self.utterance = Some(utterance);
+    }
+
     fn finish_speech(&mut self, endpoint: bool) {
         let Some(mut utterance) = self.utterance.take() else {
             return;
@@ -802,20 +993,30 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         if utterance.wake_required {
             return;
         }
-        let wake = utterance.wake_match.is_some();
+        let mut wake = utterance.wake_match.is_some();
+        let mut followup_wake_confidence = None;
         let trim = if wake {
             utterance.silence.saturating_sub(samples(100))
         } else {
             0
         };
         let kept = utterance.audio.len().saturating_sub(trim);
-        let result = self
-            .stt
-            .transcribe(&utterance.audio[..kept], &self.settings.recognition)
-            .map(|mut transcript| {
-                filter_hallucination(&utterance.audio[..kept], &mut transcript);
-                let words = utterance.command_words(&transcript);
+        let result = transcribe_chunked(&mut self.stt, &utterance.audio[..kept], &self.settings.recognition)
+            .map(|transcript| {
+                let mut words = utterance.command_words(&transcript);
+                if !wake
+                    && utterance.followup_turn
+                    && !self.ptt
+                    && let Some(matched) = find_wake(&self.settings.wake, &words)
+                {
+                    utterance.wake_match = Some((self.settings.wake.clone(), matched.end));
+                    words.drain(..matched.index + matched.count);
+                    wake = true;
+                    followup_wake_confidence = Some(matched.confidence);
+                }
+                let mut transcript = transcript;
                 transcript.words = std::mem::take(&mut utterance.agreement).finish(words);
+                strip_trailing_stop_word(&mut transcript.words, &self.settings.stop_words);
                 transcript
             });
         let bare_wake = wake
@@ -828,6 +1029,13 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             && self.tts.available()
             && !self.is_speaking()
             && self.chunker.buffered() == 0;
+        if let Some(confidence) = followup_wake_confidence {
+            self.events.push_back(ServerEvent::Wake {
+                turn: self.turn,
+                phrase: self.settings.wake.clone(),
+                confidence,
+            });
+        }
         if bare_wake
             && !wake_reply
             && !utterance.waited
@@ -854,11 +1062,24 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             }
             Ok(mut transcript) => {
                 transcript.text = words_text(&transcript.words);
+                if transcript.words.is_empty() && utterance.followup_remaining > 0 {
+                    // Brief speaker reverb or background click inside the follow-up
+                    // window transcribed empty — restore the remaining window so the
+                    // user can still answer without repeating the wake phrase.
+                    self.followup = utterance
+                        .followup_remaining
+                        .saturating_sub(utterance.elapsed);
+                }
                 if !transcript.words.is_empty() && utterance.peak_rms >= 250.0 {
                     self.speaker_level = Some(match self.speaker_level {
                         Some(prev) => prev * 0.5 + utterance.peak_rms * 0.5,
                         None => utterance.peak_rms,
                     });
+                }
+                if self.settings.retain_audio && !transcript.words.is_empty() {
+                    let mut audio = utterance.audio;
+                    audio.truncate(kept);
+                    self.last_audio = Some((self.turn, audio));
                 }
                 self.events.push_back(ServerEvent::Final {
                     turn: self.turn,
@@ -947,6 +1168,17 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         self.speaking = false;
         if reason == EndReason::Done {
             self.followup = samples(self.settings.followup_ms);
+            if !self.settings.echo_cancelled {
+                // Clear any stale speaker-echo wake attempt or suppression from
+                // hearing our own TTS reply, and apply the post-speak echo guard
+                // (e.g. for Bluetooth A2DP tail) so Jimmy never hears himself.
+                self.wait_silence = None;
+                let _ = self
+                    .utterance
+                    .take_if(|utterance| utterance.wake_required);
+                self.pre_roll.clear();
+                self.echo_guard = samples(self.settings.post_speak_guard_ms);
+            }
         }
     }
 
@@ -975,6 +1207,62 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
 
 fn samples(ms: u32) -> usize {
     ms as usize * (INPUT_RATE as usize / 1000)
+}
+
+/// Transcribes `pcm` in one pass when within `stt.max_chunk_secs()`, or splits
+/// along quiet frames near the chunk boundary and merges word timestamps.
+fn transcribe_chunked<S: Stt>(
+    stt: &mut S,
+    pcm: &[i16],
+    options: &Recognition,
+) -> Result<Transcript, String> {
+    let chunk_samples = stt.max_chunk_secs().max(10) * INPUT_RATE as usize;
+    if pcm.len() <= chunk_samples {
+        let mut transcript = stt.transcribe(pcm, options)?;
+        filter_hallucination(pcm, &mut transcript);
+        return Ok(transcript);
+    }
+    let mut merged = Transcript::default();
+    let mut offset = 0;
+    while offset < pcm.len() {
+        let left = &pcm[offset..];
+        let mut end = left.len().min(chunk_samples);
+        if end < left.len() {
+            let earliest = end.saturating_sub(4 * INPUT_RATE as usize);
+            if let Some((index, _)) = left[earliest..end]
+                .as_chunks::<FRAME>()
+                .0
+                .iter()
+                .enumerate()
+                .filter_map(|(i, frame)| {
+                    let peak = frame.iter().map(|x| x.unsigned_abs()).max()?;
+                    (peak < 350).then_some((i, peak))
+                })
+                .next_back()
+            {
+                end = earliest + (index + 1) * FRAME;
+            }
+        }
+        let mut part = stt.transcribe(&left[..end], options)?;
+        filter_hallucination(&left[..end], &mut part);
+        if !part.text.is_empty() {
+            if !merged.text.is_empty() {
+                merged.text.push(' ');
+            }
+            merged.text.push_str(&part.text);
+        }
+        if merged.language.is_empty() {
+            merged.language = part.language;
+        }
+        let seconds = offset as f32 / INPUT_RATE as f32;
+        merged.words.extend(part.words.into_iter().map(|mut word| {
+            word.start += seconds;
+            word.end += seconds;
+            word
+        }));
+        offset += end;
+    }
+    Ok(merged)
 }
 
 fn frame_rms(frame: &[i16]) -> f32 {
@@ -1060,4 +1348,30 @@ fn find_wake(phrase: &str, words: &[Word]) -> Option<WakeMatch> {
                 confidence: probability,
             })
         })
+}
+
+/// Strips a configured trailing stop phrase (e.g. `"over"`, `"send it"`) from `words`
+/// when at least one real command word precedes it. Returns `true` if a stop phrase
+/// was matched and removed.
+fn strip_trailing_stop_word(words: &mut Vec<Word>, stop_words: &[String]) -> bool {
+    for phrase in stop_words {
+        let wanted: Vec<_> = phrase
+            .split_whitespace()
+            .map(normalized)
+            .filter(|w| !w.is_empty())
+            .collect();
+        if wanted.is_empty() || words.len() <= wanted.len() {
+            continue;
+        }
+        let start = words.len() - wanted.len();
+        if words[start..]
+            .iter()
+            .zip(&wanted)
+            .all(|(word, target)| normalized(&word.text) == *target)
+        {
+            words.truncate(start);
+            return true;
+        }
+    }
+    false
 }

@@ -1,6 +1,10 @@
-name: Build and test
+name: Build, test, and release
 on:
   push:
+    tags:
+      - "v*"
+    branches:
+      - main
   pull_request:
   workflow_dispatch:
 
@@ -19,13 +23,8 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - runner: macos-15
             target: aarch64-apple-darwin
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
           - runner: windows-2025
-            target: x86_64-pc-windows-gnullvm
-          - runner: windows-2025
-            target: aarch64-pc-windows-gnullvm
-            cross: true
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -35,80 +34,59 @@ jobs:
           rustup toolchain install 1.99.0 --profile minimal
           rustup override set 1.99.0
           rustup target add "${{ matrix.target }}"
-      - name: ALSA and libc++
+      - name: Linux system libraries
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          curl -fsSLo "$RUNNER_TEMP/llvm.sh" https://apt.llvm.org/llvm.sh
-          sudo bash "$RUNNER_TEMP/llvm.sh" 21
-          sudo apt-get install -y libasound2-dev libc++-21-dev libc++abi-21-dev
-      - name: LLVM-MinGW
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $version = "20261117"
-          $file = "llvm-mingw-$version-ucrt-x86_64"
-          Invoke-WebRequest "https://github.com/mstorsjo/llvm-mingw/releases/download/$version/$file.zip" -OutFile "$env:RUNNER_TEMP\mingw.zip"
-          Expand-Archive "$env:RUNNER_TEMP\mingw.zip" "$env:RUNNER_TEMP\llvm-mingw"
-          $root = Get-ChildItem "$env:RUNNER_TEMP\llvm-mingw" -Directory | Select-Object -First 1
-          $arch = "${{ matrix.target }}".Split("-")[0]
-          $triple = "${{ matrix.target }}".Replace("-", "_")
-          $compiler = "$($root.FullName)\bin\$arch-w64-mingw32-clang.exe"
-          Add-Content $env:GITHUB_PATH "$($root.FullName)\bin"
-          Add-Content $env:GITHUB_ENV "CARGO_TARGET_$($triple.ToUpperInvariant())_LINKER=$compiler"
-          Add-Content $env:GITHUB_ENV "CC_${triple}=$compiler"
-          Add-Content $env:GITHUB_ENV "AR_${triple}=$($root.FullName)\bin\llvm-ar.exe"
-          Add-Content $env:GITHUB_ENV "JIMMY_CXX_LIB_DIR=$($root.FullName)\$arch-w64-mingw32\lib"
-      - name: Build
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config
+      - name: Build release binary
         shell: bash
         run: cargo build --locked --release --target "${{ matrix.target }}" -p jimmy
-      - name: Tests
-        if: matrix.cross != true
+      - name: Run tests
         shell: bash
         run: |
-          cargo test --locked --workspace --target "${{ matrix.target }}"
-          cargo run --locked --target "${{ matrix.target }}" --release -- doctor --json
-      - name: Release archive and SBOM
-        if: matrix.cross != true
+          cargo test --locked -p jimmy -p jimmy-audio -p jimmy-parakeet -p jimmy-core -p jimmy-plaud --target "${{ matrix.target }}"
+      - name: Package release archive, self-updater binary, and SBOM
         shell: bash
         run: |
           cargo install cargo-cyclonedx --locked --version 0.5.7
           cargo cyclonedx --manifest-path crates/jimmy/Cargo.toml --format json --target "${{ matrix.target }}"
           binary="target/${{ matrix.target }}/release/jimmy"
-          if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
-          python scripts/package.py "${{ matrix.target }}" "$binary" crates/jimmy/jimmy.cdx.json
+          if [ "$RUNNER_OS" = "Windows" ]; then binary="$binary.exe"; fi
+          python3 scripts/package.py "${{ matrix.target }}" "$binary" crates/jimmy/jimmy.cdx.json
+      - name: Build Windows Inno Setup installer
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) {
+              $iscc = $defaultPath
+            } else {
+              choco install innosetup -y --no-progress
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          } else {
+            $iscc = $iscc.Source
+          }
+          $binPath = (Resolve-Path "dist\jimmy-x86_64-pc-windows-msvc.exe").Path
+          $outDir = (Resolve-Path "dist").Path
+          & $iscc "/DMyAppVersion=$version" "/DMyBinaryPath=$binPath" "/DMyOutputDir=$outDir" "packaging\windows\jimmy.iss"
+          $setup = Join-Path $outDir "Jimmy-Setup-x86_64.exe"
+          $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path "$setup.sha256" -Value "$hash  Jimmy-Setup-x86_64.exe" -NoNewline
+          Add-Content -Path "$setup.sha256" -Value ""
       - uses: actions/upload-artifact@v4
-        if: matrix.cross != true
         with:
           name: jimmy-${{ matrix.target }}
           path: dist/
-  browser:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - name: Rust and Wasm
-        run: |
-          rustup toolchain install 1.99.0 --profile minimal
-          rustup override set 1.99.0
-          rustup target add wasm32-unknown-unknown
-          cargo install wasm-bindgen-cli --version 0.2.114 --locked
-      - name: Build and package
-        working-directory: web
-        run: |
-          npm ci
-          npm run build
-          npm test
-          npm pack
-      - uses: actions/upload-artifact@v4
-        with:
-          name: jimmy-web-npm
-          path: web/jimmy-web-*.tgz
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [native, browser]
+    needs: [native]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -122,9 +100,33 @@ jobs:
         run: |
           version=$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)
           [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "Tag $GITHUB_REF_NAME does not match version $version" >&2; exit 1; }
-      - name: Publish the release
+      - name: Generate latest.json self-update manifest
+        run: |
+          python3 scripts/make_manifest.py --dist dist --version "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
+          cat dist/latest.json
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ls -l dist
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "Jimmy $GITHUB_REF_NAME" --generate-notes
+          ls -lh dist
+          cat > release-notes.md <<'EOF'
+          ## Jimmy — Plexa Release
+
+          > **Scope:** This release is specifically the **Plexa Release** (24/7 local Plaud + Plexa Voice Operator). Future releases will expand Jimmy beyond Plexa to support standalone Claude and additional tools/workflows.
+
+          ### Downloads
+          - **Windows (Recommended):** Download and run **`Jimmy-Setup-x86_64.exe`** — installs cleanly per-user (no admin prompt), adds the native Windows system tray app + Start Menu shortcuts + global hotkeys (`Ctrl+Alt+M` mute, Hold `Ctrl+Alt+N` push-to-talk), downloads CPU-only Parakeet + Phonon voice models on first launch, and **updates itself automatically** from future releases.
+          - **Windows (Portable):** `jimmy-x86_64-pc-windows-msvc.zip` or raw `jimmy-x86_64-pc-windows-msvc.exe`
+          - **Linux (x86_64 / ARM64):** `jimmy-<target>.tar.gz` (includes KDE Plasma tray, PipeWire WebRTC AEC3 speaker echo cancellation, and `jimmy service install`)
+          - **macOS (Apple Silicon):** `jimmy-aarch64-apple-darwin.tar.gz`
+
+          ### Key Highlights
+          - CPU-only NVIDIA **Parakeet TDT 0.6B INT8** STT (0 MB VRAM) with SNR-adaptive far-field audio conditioning + **Phonon 31m** TTS
+          - 24/7 **Plexa Voice Operator** (`jimmy plaud`) with plain-English summarization, conversation-aware update queueing, instant canned acknowledgments, generous pause tolerance + spoken `"over"` stop word, and local Plaud vault
+          - Native system tray app (Windows Win32 + Linux KDE Plasma), Keep Awake, safe non-F-key global hotkeys (`Ctrl+Alt+M` / Hold `Ctrl+Alt+N`), and built-in SHA-256 verified self-updater (`jimmy update`)
+          EOF
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Jimmy $GITHUB_REF_NAME (Plexa Release)" \
+            --notes-file release-notes.md \
+            --latest

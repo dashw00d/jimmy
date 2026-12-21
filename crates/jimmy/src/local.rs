@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use jimmy_audio::{Capture, Hold, Playback};
 use jimmy_core::{AudioStep, AudioStream, Resampler, Session, Settings, Speech, Stt, Tts};
 use jimmy_phonon::Phonon;
-use jimmy_proto::{ClientEvent, OUTPUT_RATE, ServerEvent};
+use jimmy_proto::{ClientEvent, Configure, INPUT_RATE, OUTPUT_RATE, ServerEvent};
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -20,6 +20,7 @@ use std::{
 
 const POLL: Duration = Duration::from_millis(4);
 const OUTPUT_RETRY: Duration = Duration::from_secs(1);
+const INPUT_RETRY: Duration = Duration::from_secs(2);
 /// Speech between two pauses that the playback reserve has to carry when
 /// synthesis is slower than speaking.
 const PHRASE_SECONDS: f32 = 5.0;
@@ -196,6 +197,36 @@ enum Input {
     Error(String),
 }
 
+pub enum Handler {
+    None,
+    Talk(crate::talk::Agent),
+    Plaud(Box<crate::plaud::PlaudStarter>),
+}
+
+enum ActiveHandler {
+    None,
+    Talk(crate::talk::Link),
+    Plaud(Box<crate::plaud::PlaudLink>),
+}
+
+impl ActiveHandler {
+    fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    fn is_plaud(&self) -> bool {
+        matches!(self, Self::Plaud(_))
+    }
+
+    fn event(&self, event: &ServerEvent, audio: Option<Vec<i16>>) {
+        match self {
+            Self::None => {}
+            Self::Talk(link) => link.event(event),
+            Self::Plaud(link) => link.event(event, audio),
+        }
+    }
+}
+
 pub fn run(
     stt: impl Stt,
     tts: Option<Phonon>,
@@ -203,9 +234,31 @@ pub fn run(
     pipe: bool,
     json: bool,
     cue_dir: Option<&Path>,
-    agent: Option<crate::talk::Agent>,
+    handler: Handler,
 ) -> Result<()> {
-    let mut capture = Capture::open()?;
+    let aec_enabled = match &handler {
+        Handler::Plaud(starter) => starter.aec_enabled.clone(),
+        _ => Arc::new(AtomicBool::new(false)),
+    };
+    let mut retry_input = None;
+    let mut was_aec = false;
+    let mut capture = match Capture::open_with_aec(aec_enabled.load(Ordering::Acquire)) {
+        Ok((capture, active_aec)) => {
+            was_aec = active_aec;
+            aec_enabled.store(active_aec, Ordering::Release);
+            if active_aec && !json {
+                eprintln!(
+                    "jimmy: acoustic echo cancellation active (PipeWire WebRTC AEC3 — cancels speaker/TV audio)"
+                );
+            }
+            Some(capture)
+        }
+        Err(error) if !pipe => {
+            retry_input = Some(retry_capture(&error));
+            None
+        }
+        Err(error) => return Err(error),
+    };
     let mut retry_output = None;
     let hold = Hold::default();
     let mut playback = match tts
@@ -220,7 +273,7 @@ pub fn run(
         }
     };
     let cues = read_cues(cue_dir)?;
-    settings.input_rate = capture.rate;
+    settings.input_rate = capture.as_ref().map_or(INPUT_RATE, |c| c.rate);
     let mode = settings.mode;
     let ptt = mode == jimmy_proto::Mode::Ptt;
     let mut session = Session::new(stt, LocalTts(tts), settings);
@@ -230,20 +283,36 @@ pub fn run(
     let mut staged = Staged::default();
     let mut output_period = None;
     let playback_log = std::env::var_os("JIMMY_PLAYBACK_LOG").is_some();
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = match &handler {
+        Handler::Plaud(starter) => starter.stop.clone(),
+        _ => Arc::new(AtomicBool::new(false)),
+    };
+    let mic_muted = match &handler {
+        Handler::Plaud(starter) => starter.mic_muted.clone(),
+        _ => Arc::new(AtomicBool::new(false)),
+    };
     let signal = stop.clone();
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
     let (tx, rx) = mpsc::sync_channel(32);
-    let link = agent.map(|agent| {
-        let tx = tx.clone();
-        agent.start(
-            mode,
-            move |event| {
+    let active = match handler {
+        Handler::None => ActiveHandler::None,
+        Handler::Talk(agent) => {
+            let tx = tx.clone();
+            ActiveHandler::Talk(agent.start(
+                mode,
+                move |event| {
+                    let _ = tx.send(Input::Event(event));
+                },
+                crate::talk::Terminal,
+            ))
+        }
+        Handler::Plaud(starter) => {
+            let tx = tx.clone();
+            ActiveHandler::Plaud(Box::new(starter.start(mode, move |event| {
                 let _ = tx.send(Input::Event(event));
-            },
-            crate::talk::Terminal,
-        )
-    });
+            })))
+        }
+    };
     if pipe || ptt {
         let hold = hold.clone();
         thread::spawn(move || {
@@ -280,10 +349,13 @@ pub fn run(
         });
     }
     if json {
-        print_json(&session.poll().expect("session ready"))?;
+        let ready = session.poll().expect("session ready");
+        print_json(&ready)?;
+        active.event(&ready, None);
     }
     let mut holding = false;
     let mut eof = false;
+    let mut was_muted = false;
     let mut mic = [0; 1920];
     let mut out = [0; 480];
     let mut playback_tag = 0u32;
@@ -296,8 +368,10 @@ pub fn run(
         for _ in 0..32 {
             match rx.try_recv() {
                 Ok(Input::Event(mut event)) => {
-                    if let ClientEvent::Configure(config) = &mut event {
-                        config.input_rate = Some(capture.rate);
+                    if let ClientEvent::Configure(config) = &mut event
+                        && let Some(cap) = &capture
+                    {
+                        config.input_rate = Some(cap.rate);
                     }
                     stopped |= stops_speech(&event);
                     session.push_event(event);
@@ -322,6 +396,57 @@ pub fn run(
                     break;
                 }
                 Err(_) => break,
+            }
+        }
+        let want_aec = aec_enabled.load(Ordering::Acquire);
+        if want_aec != was_aec && !eof {
+            // Drop old stream first so PipeWire AEC client tears down cleanly
+            // before opening the replacement stream.
+            capture = None;
+            match Capture::open_with_aec(want_aec) {
+                Ok((cap, active_aec)) => {
+                    was_aec = active_aec;
+                    aec_enabled.store(active_aec, Ordering::Release);
+                    session.push_event(ClientEvent::Configure(Configure {
+                        input_rate: Some(cap.rate),
+                        ..Configure::default()
+                    }));
+                    capture = Some(cap);
+                    retry_input = None;
+                    if !json {
+                        eprintln!(
+                            "jimmy: acoustic echo cancellation {}",
+                            if active_aec {
+                                "enabled (PipeWire WebRTC AEC3)"
+                            } else {
+                                "disabled (standard microphone)"
+                            }
+                        );
+                    }
+                }
+                Err(error) => {
+                    was_aec = false;
+                    aec_enabled.store(false, Ordering::Release);
+                    retry_input = Some(retry_capture(&error));
+                }
+            }
+        }
+        if capture.is_none() && !eof && retry_input.is_some_and(|at| Instant::now() >= at) {
+            match Capture::open_with_aec(aec_enabled.load(Ordering::Acquire)) {
+                Ok((cap, active_aec)) => {
+                    was_aec = active_aec;
+                    aec_enabled.store(active_aec, Ordering::Release);
+                    session.push_event(ClientEvent::Configure(Configure {
+                        input_rate: Some(cap.rate),
+                        ..Configure::default()
+                    }));
+                    capture = Some(cap);
+                    retry_input = None;
+                    eprintln!("jimmy: Input device restored.");
+                }
+                Err(_) => {
+                    retry_input = Some(Instant::now() + INPUT_RETRY);
+                }
             }
         }
         if playback.is_none() && !eof && retry_output.is_some_and(|at| Instant::now() >= at) {
@@ -439,7 +564,7 @@ pub fn run(
                         continue;
                     }
                 }
-                ServerEvent::Final { transcript, .. } if !json && link.is_none() => {
+                ServerEvent::Final { transcript, .. } if !json && active.is_none() => {
                     println!("{}", transcript.text)
                 }
                 ServerEvent::Error { message, .. } if !json => eprintln!("{message}"),
@@ -458,8 +583,10 @@ pub fn run(
                             pace.speed,
                             pace.stall * 1_000.0,
                             pace.reserve() * 1_000.0,
-                            capture.lost() * 1_000 / capture.rate as usize,
-                            capture.xruns(),
+                            capture
+                                .as_ref()
+                                .map_or(0, |c| c.lost() * 1_000 / c.rate as usize),
+                            capture.as_ref().map_or(0, Capture::xruns),
                         );
                     }
                 }
@@ -468,9 +595,16 @@ pub fn run(
             if json {
                 print_json(&event)?;
             }
-            if let Some(link) = &link {
-                link.event(&event);
-            }
+            let audio = if active.is_plaud()
+                && let ServerEvent::Final { turn, .. } = &event
+            {
+                session
+                    .take_last_audio()
+                    .and_then(|(t, pcm)| (t == *turn).then_some(pcm))
+            } else {
+                None
+            };
+            active.event(&event, audio);
         }
         if eof
             && !session.is_speaking()
@@ -483,10 +617,27 @@ pub fn run(
         // keeps this thread for a while, and a stop that arrived meanwhile
         // should be the first thing dealt with after it.
         let mut mic_full = false;
-        if !eof {
-            let frames = capture.read(&mut mic)?;
-            mic_full = frames == mic.len();
-            session.push_audio(&mic[..frames]);
+        let muted = mic_muted.load(Ordering::Acquire);
+        if muted && !was_muted {
+            session.push_event(ClientEvent::Cancel { turn: None });
+        }
+        was_muted = muted;
+        if !eof
+            && let Some(cap) = &mut capture
+        {
+            match cap.read(&mut mic) {
+                Ok(frames) => {
+                    mic_full = frames == mic.len();
+                    if !muted {
+                        session.push_audio(&mic[..frames]);
+                    }
+                }
+                Err(error) if !pipe => {
+                    capture = None;
+                    retry_input = Some(retry_capture(&error));
+                }
+                Err(error) => return Err(error),
+            }
         }
         if !mic_full {
             thread::sleep(POLL);
@@ -500,6 +651,14 @@ fn stops_speech(event: &ClientEvent) -> bool {
         event,
         ClientEvent::SpeakStop { .. } | ClientEvent::Cancel { .. }
     )
+}
+
+fn retry_capture(error: &anyhow::Error) -> Instant {
+    eprintln!(
+        "jimmy: {error}
+jimmy: Retrying microphone capture."
+    );
+    Instant::now() + INPUT_RETRY
 }
 
 fn retry_playback(error: &anyhow::Error) -> Instant {

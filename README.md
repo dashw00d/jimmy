@@ -3,7 +3,7 @@
 [![Build and test](https://github.com/dashw00d/jimmy/actions/workflows/check.yml/badge.svg)](https://github.com/dashw00d/jimmy/actions/workflows/check.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-**Jimmy is an offline, on-device voice gateway written in Rust.** It transcribes speech with Whistle, synthesizes English speech with Phonon 31m, and wakes on "Hey Jimmy". Use it as a CLI, a JSONL sidecar, a WebSocket and OpenAI-style HTTP server, an optional SIP telephony gateway (`--features sip`), a Rust library, or a browser package. Both models run on the CPU, and no cloud speech API is involved.
+**Jimmy is an offline, on-device voice gateway and local Plaud thought-capture daemon written in Rust.** It transcribes speech with NVIDIA Parakeet TDT 0.6B INT8 on CPU (0 MB VRAM, with optional legacy Whistle via `--features whistle`), synthesizes English speech with Phonon 31m, wakes on "Hey Jimmy", and routes voice notes directly into your active Plexa agent sessions (`jimmy plaud`). Use it as a CLI, a local Plaud daemon, a JSONL sidecar, a WebSocket and OpenAI-style HTTP server, an optional SIP telephony gateway (`--features sip`), a Rust library, or a browser package. Both speech models run strictly on CPU so your GPU VRAM stays free while gaming.
 
 ![Terminal session: jimmy say writes a WAV file, jimmy transcribe reads it back as text and as JSON](docs/screenshots/cli-say-transcribe.png)
 
@@ -18,7 +18,8 @@ Giving an AI agent or app ears and a voice usually means wiring up a speech-to-t
 
 ## Features
 
-- **Speech-to-text** with Whistle, a 16.9 MB model that hears seven languages. Optional `--language` and `--keyword` hints, and word timestamps with probabilities in `--json` output.
+- **Speech-to-text** with NVIDIA **Parakeet TDT 0.6B INT8 ONNX** on CPU (0 MB VRAM, ~20–25x real-time on modern desktop CPUs) — `--stt parakeet` / `parakeet-v3` (25 languages, default) or `--stt parakeet-v2` (English-only), with native punctuation, capitalization, word timestamps, and `--keyword` hotword boosting. Legacy Cactus Whistle (16.9 MB) remains available behind `--features whistle` (`--stt whistle`).
+- **Local Plaud + 24/7 Plexa Voice Operator (`jimmy plaud`, `jimmy notes`, `jimmy service`)**: always-on `"Hey Jimmy"` voice middleman for Plexa and local thought-capture daemon (multi-minute chunked utterances, 2.2 s pause tolerance, far-field bed/desk follow-ups, automatic mic/speaker hotplug recovery, and local WAV + JSON + Markdown vault under `~/.local/share/jimmy/notes`). Keeps a persistent streaming `agy` operator session (default `gemini-helium-low`, configurable to Neon/Helium, customizable via `~/.config/jimmy/operator.md`) that filters stale idle sessions (`--stale-hours 24`), summarizes Plexa outputs and proactive finish/`needs_you` updates in plain speech (never verbatim; voice mute/unmute + `--auto-updates-scope`), translates casual thoughts into crisp briefs or `/swarm` launches, confirms destructive commands aloud, exposes a Linux/KDE Plasma system tray icon with live mute/model/filter/Keep-Awake controls (`--no-tray`, `--keep-awake` 1px `/dev/uinput` mouse nudge every 60s), and runs 24/7 via `jimmy service install`.
 - **Text-to-speech** with Phonon 31m, English, with custom voices via `--voice-file` and speed from 0.5 to 2.
 - **Wake word** "Hey Jimmy" by default, configurable with `--wake`. A standalone wake phrase gets a short spoken reply, and a same-breath command such as "Hey Jimmy, what's the weather?" is transcribed directly.
 - **Talk to any agent** with `jimmy talk`: Codex CLI, Claude Code CLI, Ollama, any OpenAI-compatible chat completions server, or any program that reads stdin.
@@ -32,28 +33,44 @@ Giving an AI agent or app ears and a voice usually means wiring up a speech-to-t
 
 ## Install
 
+### Windows (Official Installer + Auto-Updates)
+
+Download and run **`Jimmy-Setup-x86_64.exe`** from [GitHub Releases](https://github.com/dashw00d/jimmy/releases/latest) (no admin prompt required — installs per-user with Start Menu / optional Desktop & Sign-in shortcuts, native Windows system tray icon, global hotkeys, and automatic background updates). Voice models download automatically on first run.
+
+Or install the CLI via PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/dashw00d/jimmy/main/scripts/install.ps1 | iex
+```
+
+### Linux / macOS
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dashw00d/jimmy/main/scripts/install.sh | sh
 ```
 
-This downloads the latest release for Linux or macOS, checks its SHA-256 and installs `jimmy` to `~/.local/bin`. On Windows, download `jimmy-x86_64-pc-windows-gnullvm.zip` from [Releases](https://github.com/dashw00d/jimmy/releases). Then run `jimmy pull` to fetch the voice models.
+This downloads the latest release for Linux or macOS, checks its SHA-256, and installs `jimmy` to `~/.local/bin`. Run `jimmy pull` to pre-fetch voice models, `jimmy update` to check/install new releases, or `jimmy service install --keep-awake` on Linux for 24/7 systemd background operation.
+
+> **Release scope:** The `v0.2.x` release line is the **Plexa Release**, focused on the 24/7 Plexa Voice Operator + local Plaud workflow (with standalone Claude and additional multi-tool operator support planned for upcoming releases).
 
 ## Quick start
 
-To build from source instead, use Rust 1.99 or later. On Debian or Ubuntu, install the build dependencies first (LLVM 21 libc++ and the ALSA headers):
+To build from source instead, use Rust 1.99 or later. On Debian or Ubuntu, install the ALSA headers first (LLVM 21 `libc++` is only needed if building with `--features whistle`):
 
 ```sh
-sudo apt-get install -y libasound2-dev libc++-21-dev libc++abi-21-dev
+sudo apt-get install -y libasound2-dev
 ```
 
 Then build and try it:
 
 ```sh
 cargo build --locked --release -p jimmy
-target/release/jimmy pull                      # download and verify the pinned models
+target/release/jimmy pull                      # download and verify Parakeet TDT 0.6B INT8 + Phonon
 target/release/jimmy say "Hello from Jimmy." -o hello.wav
 target/release/jimmy transcribe hello.wav
 target/release/jimmy doctor --json             # full synthesis and transcription self-test
+target/release/jimmy plaud                     # local Plaud mode: say "Hey Jimmy" to route thoughts to Plexa
+target/release/jimmy notes list                # inspect local Plaud vault & inbox notes
 target/release/jimmy talk                      # say "Hey Jimmy", then ask a question
 target/release/jimmy serve --bind 127.0.0.1:7071
 ```

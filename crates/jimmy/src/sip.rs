@@ -1,6 +1,9 @@
 //! Optional SIP telephony CLI subcommands (`jimmy sip serve`, `jimmy sip dial`,
 //! `jimmy sip doctor`), enabled via `--features sip`.
-use crate::{models::Models, print_json, talk};
+use crate::{
+    models::{Models, SttChoice, SttEngine},
+    print_json, talk,
+};
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use jimmy_core::Settings;
@@ -291,9 +294,11 @@ impl CallResponderFactory for TalkResponderFactory {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     command: SipCommand,
     models: &Models,
+    stt_choice: SttChoice,
     voice_file: Option<&Path>,
     settings: Settings,
     default_agent: Option<String>,
@@ -327,7 +332,7 @@ pub fn run(
             api_key,
             command,
         } => {
-            let stt = models.whistle()?;
+            let stt = models.stt(stt_choice)?;
             let tts = models.phonon(voice_file, cores.min(8))?;
             let mut call_settings = settings;
             call_settings.mode = Mode::Open;
@@ -408,7 +413,7 @@ pub fn run(
             api_key,
             command,
         } => {
-            let stt = models.whistle()?;
+            let stt = models.stt(stt_choice)?;
             let tts = models.phonon(voice_file, cores.min(4))?;
             let mut call_settings = settings;
             call_settings.mode = Mode::Open;
@@ -474,7 +479,7 @@ pub fn run(
         }
 
         SipCommand::Doctor => {
-            let stt = models.whistle()?;
+            let stt = models.stt(stt_choice)?;
             let tts = models.phonon(voice_file, cores.min(4))?;
             runtime.block_on(run_sip_doctor(stt, tts, json))
         }
@@ -482,7 +487,7 @@ pub fn run(
 }
 
 async fn run_sip_doctor(
-    stt: jimmy_whistle::Whistle,
+    stt: SttEngine,
     tts: jimmy_phonon::Phonon,
     json: bool,
 ) -> Result<()> {
@@ -502,8 +507,13 @@ async fn run_sip_doctor(
     };
     gw_cfg.settings.endpoint_ms = 500;
 
-    let mut gateway =
-        SipGateway::bind(stt, tts.clone(), gw_cfg, EchoResponder::factory("Heard:")).await?;
+    let mut gateway = SipGateway::bind(
+        stt.clone(),
+        tts.clone(),
+        gw_cfg,
+        EchoResponder::factory("Heard:"),
+    )
+    .await?;
     let target_uri = gateway.local_uri().to_owned();
     let shutdown = gateway.shutdown_handle();
     let mut summaries = gateway.take_summary_receiver();

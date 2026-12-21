@@ -1,8 +1,12 @@
 use anyhow::{Context, Result, ensure};
+use clap::ValueEnum;
 use jimmy_core::{AudioStep, Recognition, Resampler, Speech, Stt, Tts};
+use jimmy_parakeet::{Parakeet, Variant as ParakeetVariant};
 use jimmy_phonon::Phonon;
 use jimmy_proto::{INPUT_RATE, OUTPUT_RATE, Transcript};
+#[cfg(feature = "whistle")]
 use jimmy_whistle::Whistle;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -10,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(feature = "whistle")]
 const WHISTLE_BASE: &str = "https://huggingface.co/Cactus-Compute/whistle/resolve/88cb00eeb8928ddbcd410b491584f938ba030b07";
 const PHONON_BASE: &str =
     "https://huggingface.co/gradium/phonon-31m-en/resolve/92741c5b07d085ff840e26fea8ce43110b87852f";
@@ -31,6 +36,94 @@ const PHONON: &[(&str, &str)] = &[
         "a7d9aad2cd6dc66473f24a08bc6d2939030ef4d751ef82349361fbef3272dbae",
     ),
 ];
+
+/// Max single checkpoint file download size (1 GiB, covers 636 MB INT8 Parakeet encoder).
+const MAX_DOWNLOAD_BYTES: u64 = 1_024 * 1_024 * 1_024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum SttChoice {
+    /// NVIDIA Parakeet TDT 0.6B v3 INT8 ONNX on CPU (default, 25 languages, 0 VRAM).
+    Parakeet,
+    /// NVIDIA Parakeet TDT 0.6B v2 INT8 ONNX on CPU (English-only, 0 VRAM).
+    #[value(name = "parakeet-v2")]
+    ParakeetV2,
+    /// NVIDIA Parakeet TDT 0.6B v3 INT8 ONNX on CPU (25 languages, 0 VRAM).
+    #[value(name = "parakeet-v3")]
+    ParakeetV3,
+    /// Legacy Cactus 4.1.4 Whistle 16.9 MB model on CPU.
+    Whistle,
+}
+
+impl SttChoice {
+    pub const fn default_for_build() -> Self {
+        if cfg!(feature = "bundled") {
+            Self::Whistle
+        } else {
+            Self::Parakeet
+        }
+    }
+
+    pub const fn parakeet_variant(self) -> Option<ParakeetVariant> {
+        match self {
+            Self::Parakeet | Self::ParakeetV3 => Some(ParakeetVariant::V3),
+            Self::ParakeetV2 => Some(ParakeetVariant::V2),
+            Self::Whistle => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum SttEngine {
+    Parakeet(Parakeet),
+    #[cfg(feature = "whistle")]
+    Whistle(Whistle),
+}
+
+impl SttEngine {
+    #[cfg(feature = "whistle")]
+    pub fn is_whistle(&self) -> bool {
+        matches!(self, Self::Whistle(_))
+    }
+}
+
+impl Stt for SttEngine {
+    fn model_name(&self) -> &str {
+        match self {
+            Self::Parakeet(engine) => engine.model_name(),
+            #[cfg(feature = "whistle")]
+            Self::Whistle(engine) => engine.model_name(),
+        }
+    }
+
+    fn max_chunk_secs(&self) -> usize {
+        match self {
+            Self::Parakeet(engine) => engine.max_chunk_secs(),
+            #[cfg(feature = "whistle")]
+            Self::Whistle(engine) => engine.max_chunk_secs(),
+        }
+    }
+
+    fn transcribe(&mut self, audio: &[i16], options: &Recognition) -> Result<Transcript, String> {
+        match self {
+            Self::Parakeet(engine) => engine.transcribe(audio, options),
+            #[cfg(feature = "whistle")]
+            Self::Whistle(engine) => engine.transcribe(audio, options),
+        }
+    }
+
+    fn try_partial(
+        &mut self,
+        audio: &[i16],
+        options: &Recognition,
+    ) -> Result<Option<Transcript>, String> {
+        match self {
+            Self::Parakeet(engine) => engine.try_partial(audio, options),
+            #[cfg(feature = "whistle")]
+            Self::Whistle(engine) => engine.try_partial(audio, options),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Models {
@@ -55,6 +148,29 @@ impl Models {
         &self.root
     }
 
+    pub fn stt(&self, choice: SttChoice) -> Result<SttEngine> {
+        match choice.parakeet_variant() {
+            Some(variant) => Ok(SttEngine::Parakeet(self.parakeet(variant)?)),
+            None => {
+                #[cfg(feature = "whistle")]
+                {
+                    Ok(SttEngine::Whistle(self.whistle()?))
+                }
+                #[cfg(not(feature = "whistle"))]
+                {
+                    anyhow::bail!(
+                        "Whistle (Cactus) support was not compiled into this binary. Rebuild with `--features whistle` or use `--stt parakeet`."
+                    )
+                }
+            }
+        }
+    }
+
+    pub fn parakeet(&self, variant: ParakeetVariant) -> Result<Parakeet> {
+        Parakeet::load(&self.ensure_parakeet(variant)?, variant)
+    }
+
+    #[cfg(feature = "whistle")]
     pub fn whistle(&self) -> Result<Whistle> {
         Whistle::load(&self.ensure_whistle()?)
     }
@@ -63,12 +179,51 @@ impl Models {
         Phonon::load(&self.ensure_phonon()?, voice, concurrency)
     }
 
-    pub fn pull(&self) -> Result<()> {
-        self.ensure_whistle()?;
+    pub fn pull(&self, choice: SttChoice) -> Result<()> {
+        match choice.parakeet_variant() {
+            Some(variant) => {
+                self.ensure_parakeet(variant)?;
+            }
+            None => {
+                #[cfg(feature = "whistle")]
+                {
+                    self.ensure_whistle()?;
+                }
+                #[cfg(not(feature = "whistle"))]
+                {
+                    anyhow::bail!(
+                        "Whistle (Cactus) support was not compiled into this binary. Rebuild with `--features whistle` or use `--stt parakeet`."
+                    )
+                }
+            }
+        }
         self.ensure_phonon()?;
         Ok(())
     }
 
+    fn ensure_parakeet(&self, variant: ParakeetVariant) -> Result<PathBuf> {
+        let dir = self.root.join(variant.cache_subdir());
+        if self.local {
+            // Allow pointing --model-dir either at the cache root containing the
+            // model subdir OR directly at the Parakeet directory itself.
+            if self.root.join("vocab.txt").is_file() {
+                return Ok(self.root.clone());
+            }
+            ensure!(
+                dir.is_dir(),
+                "Missing local {} checkpoint {}",
+                variant.model_name(),
+                dir.display()
+            );
+            return Ok(dir);
+        }
+        for (name, hash) in variant.files() {
+            self.ensure(&dir.join(name), variant.hf_base(), hash)?;
+        }
+        Ok(dir)
+    }
+
+    #[cfg(feature = "whistle")]
     fn ensure_whistle(&self) -> Result<PathBuf> {
         let path = self.root.join(jimmy_whistle::MODEL);
         self.ensure(&path, WHISTLE_BASE, jimmy_whistle::SHA256)?;
@@ -114,22 +269,15 @@ impl Models {
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         #[cfg(feature = "bundled")]
         {
-            let _ = base;
-            tmp.write_all(bundled(name).context("Missing bundled model file")?)?;
+            if let Some(bytes) = bundled(name) {
+                tmp.write_all(bytes)?;
+            } else {
+                download_file(base, name, &mut tmp)?;
+            }
         }
         #[cfg(not(feature = "bundled"))]
         {
-            eprintln!("Fetching {name}");
-            let agent: ureq::Agent = ureq::Agent::config_builder()
-                .timeout_global(Some(std::time::Duration::from_secs(180)))
-                .build()
-                .into();
-            let response = agent
-                .get(format!("{base}/{name}?download=true"))
-                .call()
-                .with_context(|| format!("fetch {name}"))?;
-            let mut reader = response.into_body().into_reader().take(150_000_001);
-            std::io::copy(&mut reader, &mut tmp)?;
+            download_file(base, name, &mut tmp)?;
         }
         tmp.flush()?;
         ensure!(
@@ -139,6 +287,55 @@ impl Models {
         tmp.persist(path)?;
         Ok(())
     }
+}
+
+fn download_file(base: &str, name: &str, out: &mut impl Write) -> Result<()> {
+    eprintln!("Fetching {name}...");
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(std::time::Duration::from_secs(30)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(60)))
+        .timeout_recv_body(Some(std::time::Duration::from_secs(1800)))
+        .build()
+        .into();
+    let response = agent
+        .get(format!("{base}/{name}?download=true"))
+        .call()
+        .with_context(|| format!("fetch {name}"))?;
+    let total = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    let mut reader = response.into_body().into_reader().take(MAX_DOWNLOAD_BYTES + 1);
+    let mut buf = [0u8; 64 * 1024];
+    let mut downloaded = 0u64;
+    let mut last_report = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        downloaded += n as u64;
+        ensure!(
+            downloaded <= MAX_DOWNLOAD_BYTES,
+            "Download for {name} exceeds {MAX_DOWNLOAD_BYTES} bytes"
+        );
+        out.write_all(&buf[..n])?;
+        if downloaded.saturating_sub(last_report) >= 32 * 1024 * 1024 {
+            last_report = downloaded;
+            if let Some(total) = total {
+                let pct = (downloaded as f64 / total as f64 * 100.0).min(100.0);
+                eprintln!(
+                    "  {name}: {:.1} / {:.1} MB ({pct:.0}%)",
+                    downloaded as f64 / 1_048_576.0,
+                    total as f64 / 1_048_576.0
+                );
+            } else {
+                eprintln!("  {name}: {:.1} MB", downloaded as f64 / 1_048_576.0);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "bundled")]
@@ -168,14 +365,15 @@ fn hash_reader(mut reader: impl Read) -> Result<String> {
 }
 
 pub fn transcribe(stt: &mut impl Stt, pcm: &[i16], options: &Recognition) -> Result<Transcript> {
+    let chunk_samples = stt.max_chunk_secs().max(10) * INPUT_RATE as usize;
     let mut result = Transcript::default();
     let mut offset = 0;
     while offset < pcm.len() {
         let left = &pcm[offset..];
-        let mut end = left.len().min(25 * INPUT_RATE as usize);
+        let mut end = left.len().min(chunk_samples);
         if end < left.len() {
             let frame = INPUT_RATE as usize / 50;
-            let earliest = end - 4 * INPUT_RATE as usize;
+            let earliest = end.saturating_sub(4 * INPUT_RATE as usize);
             // Prefer a quiet frame near the maximum pass size.
             if let Some((index, _)) = left[earliest..end]
                 .chunks_exact(frame)

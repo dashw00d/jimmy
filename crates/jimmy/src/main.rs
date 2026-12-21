@@ -1,15 +1,21 @@
+mod hotkey;
+mod keep_awake;
 mod local;
 mod models;
+mod plaud;
 mod server;
+mod service;
 #[cfg(feature = "sip")]
 mod sip;
 mod talk;
+mod tray;
+mod updater;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
-use jimmy_core::{Recognition, Settings, Speech, Tts};
+use jimmy_core::{Recognition, Settings, Speech, Stt, Tts};
 use jimmy_proto::{INPUT_RATE, Mode, OUTPUT_RATE};
-use models::Models;
+use models::{Models, SttChoice};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -40,6 +46,9 @@ impl From<ListenMode> for Mode {
 #[derive(Clone, Default, Deserialize, clap::Args)]
 #[serde(default, deny_unknown_fields)]
 struct Options {
+    /// Speech-to-text engine (`parakeet`, `parakeet-v2`, `parakeet-v3`, or `whistle`).
+    #[arg(long, global = true, env = "JIMMY_STT")]
+    stt: Option<SttChoice>,
     #[arg(long, global = true, env = "JIMMY_MODEL_DIR")]
     model_dir: Option<PathBuf>,
     #[arg(long, global = true, env = "JIMMY_MODE")]
@@ -86,6 +95,12 @@ struct Options {
     /// `jimmy talk --model`, set in jimmy.toml.
     #[arg(skip)]
     agent_model: Option<String>,
+    /// `jimmy plaud --router-model`, set in jimmy.toml.
+    #[arg(skip)]
+    router_model: Option<String>,
+    /// `jimmy plaud --notes-dir`, set in jimmy.toml.
+    #[arg(skip)]
+    notes_dir: Option<PathBuf>,
 }
 
 impl Options {
@@ -96,6 +111,7 @@ impl Options {
             }
         }
         inherit!(
+            stt,
             model_dir,
             mode,
             wake,
@@ -114,7 +130,9 @@ impl Options {
             allow_origin,
             json,
             agent,
-            agent_model
+            agent_model,
+            router_model,
+            notes_dir
         )
     }
 
@@ -142,16 +160,16 @@ impl Options {
             "--rate must be between 0.5 and 2"
         );
         ensure!(
-            (100..=5_000).contains(&settings.endpoint_ms),
-            "--endpoint-ms must be between 100 and 5000"
+            (100..=10_000).contains(&settings.endpoint_ms),
+            "--endpoint-ms must be between 100 and 10000"
         );
         ensure!(
             settings.followup_ms <= 60_000,
             "--followup-ms must be at most 60000"
         );
         ensure!(
-            (100..=2_000).contains(&settings.partial_ms),
-            "--partial-ms must be between 100 and 2000"
+            settings.partial_ms == 0 || (100..=2_000).contains(&settings.partial_ms),
+            "--partial-ms must be 0 or between 100 and 2000"
         );
         ensure!(
             settings.wake.len() <= 128 && settings.wake.chars().any(char::is_alphanumeric),
@@ -176,6 +194,41 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Local Plaud + 24/7 Plexa voice operator: wake on "Hey Jimmy", talk to any session, spawn swarms, get auto-updates, or save notes.
+    #[command(after_help = "\
+Examples:
+  jimmy plaud                                    Always-on Plexa voice operator + auto-updates (Helium Low)
+  jimmy plaud --router-model gemini-4-neon-low   Run the operator on Gemini Neon Low
+  jimmy plaud --auto-updates-scope touched       Only announce sessions you interacted with via Jimmy
+  jimmy plaud --no-auto-updates                  Disable proactive finish/needs-you updates
+  jimmy plaud --stale-hours 48                   Hide idle sessions older than 48h (0 shows all)
+  jimmy plaud --dry-run                          Read-only Plexa inspection + local vault logging")]
+    Plaud(plaud::PlaudArgs),
+    /// Inspect, search, ask, and route saved local Plaud notes.
+    Notes {
+        #[command(subcommand)]
+        command: plaud::NotesCommand,
+    },
+    /// Install and manage the 24/7 `jimmy-plaud` systemd user service.
+    Service {
+        #[command(subcommand)]
+        command: service::ServiceCommand,
+    },
+    /// Toggle microphone mute on the running `jimmy plaud` instance.
+    ToggleMute,
+    /// Mute the microphone on the running `jimmy plaud` instance.
+    Mute,
+    /// Unmute the microphone on the running `jimmy plaud` instance.
+    Unmute,
+    /// Check for and install official Jimmy updates from GitHub Releases.
+    Update {
+        /// Only check whether a newer release is available without installing.
+        #[arg(long)]
+        check: bool,
+        /// Reinstall the latest release even if already on the same version.
+        #[arg(long)]
+        force: bool,
+    },
     /// Talk to an agent: Jimmy hears you, sends your words to it, and speaks its reply.
     #[command(after_help = "\
 Examples:
@@ -243,6 +296,7 @@ fn main() {
 }
 
 fn run() -> Result<()> {
+    updater::cleanup_old_binary();
     let cli = Cli::parse();
     let file = match std::fs::read_to_string("jimmy.toml") {
         Ok(contents) => toml::from_str(&contents).context("Parse jimmy.toml")?,
@@ -251,6 +305,7 @@ fn run() -> Result<()> {
     };
     let options = cli.options.layer(file);
     let settings = options.settings()?;
+    let stt_choice = options.stt.unwrap_or_else(SttChoice::default_for_build);
     let models = Models::new(options.model_dir.clone())?;
     let json = options.json.unwrap_or(false);
     let voice_file = options.voice_file.as_deref();
@@ -265,6 +320,145 @@ fn run() -> Result<()> {
         command: Vec::new(),
     });
     match command {
+        Command::Plaud(args) => {
+            ensure!(
+                (0.0..=1.0).contains(&args.confidence),
+                "--confidence must be between 0.0 and 1.0"
+            );
+            ensure!(
+                (10..=600).contains(&args.max_utterance_secs),
+                "--max-utterance-secs must be between 10 and 600"
+            );
+            let mut plaud_settings = settings;
+            plaud_settings.endpoint_ms = options.endpoint_ms.unwrap_or(4_000);
+            plaud_settings.followup_ms = options.followup_ms.unwrap_or(12_000);
+            plaud_settings.partial_ms = options.partial_ms.unwrap_or(0);
+            plaud_settings.wake_pass_ms = 800;
+            plaud_settings.max_utterance_secs = args.max_utterance_secs;
+            plaud_settings.retain_audio = true;
+            plaud_settings.post_speak_guard_ms = 450;
+            plaud_settings.stop_words = parse_stop_words(&args.stop_word);
+            if args.no_tts {
+                plaud_settings.wake_reply = false;
+            }
+            let vault = plaud::resolve_vault(args.notes_dir, options.notes_dir)?;
+            let router_model =
+                plaud::resolve_router_model(args.router_model, options.router_model);
+            let brain = if args.strict_router {
+                plaud::PlaudBrain::StrictRouter(Box::new(jimmy_plaud::PlaudEngine::new(
+                    vault,
+                    jimmy_plaud::CliPlexaClient::default(),
+                    jimmy_plaud::AgyRouter::new(router_model),
+                    jimmy_plaud::PlaudConfig {
+                        confidence_threshold: args.confidence,
+                        dry_run: args.dry_run,
+                        wake_phrase: plaud_settings.wake.clone(),
+                        extra_keywords: plaud_settings.recognition.keywords.clone(),
+                    },
+                )))
+            } else {
+                let op_cfg = jimmy_plaud::OperatorConfig {
+                    model: router_model.clone(),
+                    dry_run: args.dry_run,
+                    max_turns_per_process: args.max_operator_turns.max(1),
+                    stale_hours: args.stale_hours,
+                    wake_phrase: plaud_settings.wake.clone(),
+                    extra_keywords: plaud_settings.recognition.keywords.clone(),
+                    custom_instructions_file: args.instructions_file.clone(),
+                    ..jimmy_plaud::OperatorConfig::default()
+                };
+                let backend = jimmy_plaud::AgyOperatorBackend::new(
+                    op_cfg.agy_bin.clone(),
+                    router_model,
+                    vault.root().to_path_buf(),
+                    op_cfg.max_turns_per_process,
+                    op_cfg.turn_timeout,
+                )
+                .with_custom_instructions(args.instructions_file.clone());
+                plaud::PlaudBrain::Operator(Box::new(jimmy_plaud::PlexaOperator::new(
+                    vault,
+                    jimmy_plaud::CliPlexaClient::default(),
+                    backend,
+                    op_cfg,
+                )))
+            };
+            let stt = models.stt(stt_choice)?;
+            let tts = (!args.no_tts)
+                .then(|| models.phonon(voice_file, 1))
+                .transpose()?;
+            let starter = plaud::PlaudStarter {
+                brain,
+                wake_phrase: plaud_settings.wake.clone(),
+                wake_reply: plaud_settings.wake_reply,
+                endpoint_ms: plaud_settings.endpoint_ms,
+                followup_ms: plaud_settings.followup_ms,
+                no_tts: args.no_tts,
+                tray_enabled: !args.no_tray,
+                keep_awake: args.keep_awake,
+                aec_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                    !args.no_aec && jimmy_audio::pipewire_aec_available(),
+                )),
+                mute_hotkey: args.mute_hotkey,
+                ptt_hotkey: args.ptt_hotkey,
+                json,
+                dry_run: args.dry_run,
+                auto_updates: !args.no_auto_updates,
+                update_scope: args.auto_updates_scope,
+                include_subagents: args.include_subagents,
+                stale_hours: args.stale_hours,
+                instructions_path: args.instructions_file,
+                hotword_refresh_secs: args.hotword_refresh_secs,
+                no_self_update: args.no_self_update,
+                auto_install_updates: args.auto_update.unwrap_or(cfg!(target_os = "windows")),
+                mic_muted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            };
+            local::run(
+                stt,
+                tts,
+                plaud_settings,
+                false,
+                json,
+                options.cue_dir.as_deref(),
+                local::Handler::Plaud(Box::new(starter)),
+            )?;
+        }
+        Command::Notes { command } => {
+            plaud::run_notes(
+                command,
+                options.notes_dir,
+                options.router_model,
+                settings.wake,
+                settings.recognition.keywords,
+                json,
+            )?;
+        }
+        Command::Service { command } => service::run(command)?,
+        Command::ToggleMute => {
+            let state = hotkey::send_control("toggle-mute")?;
+            if json {
+                print_json(&serde_json::json!({ "muted": state == "muted", "state": state }))?;
+            } else {
+                println!("{state}");
+            }
+        }
+        Command::Mute => {
+            let state = hotkey::send_control("mute")?;
+            if json {
+                print_json(&serde_json::json!({ "muted": state == "muted", "state": state }))?;
+            } else {
+                println!("{state}");
+            }
+        }
+        Command::Unmute => {
+            let state = hotkey::send_control("unmute")?;
+            if json {
+                print_json(&serde_json::json!({ "muted": state == "muted", "state": state }))?;
+            } else {
+                println!("{state}");
+            }
+        }
+        Command::Update { check, force } => updater::run_cli(check, force, json)?,
         Command::Talk {
             agent,
             model,
@@ -278,19 +472,22 @@ fn run() -> Result<()> {
                 api_key,
             )?;
             local::run(
-                models.whistle()?,
+                models.stt(stt_choice)?,
                 Some(models.phonon(voice_file, 1)?),
                 settings,
                 false,
                 false,
                 options.cue_dir.as_deref(),
-                Some(agent),
+                local::Handler::Talk(agent),
             )?;
         }
         Command::Pull => {
-            models.pull()?;
+            models.pull(stt_choice)?;
             if json {
-                print_json(&serde_json::json!({"model_dir": models.root()}))?;
+                print_json(&serde_json::json!({
+                    "model_dir": models.root(),
+                    "stt": format!("{stt_choice:?}").to_ascii_lowercase(),
+                }))?;
             } else {
                 println!("{}", models.root().display());
             }
@@ -346,14 +543,15 @@ fn run() -> Result<()> {
                     INPUT_RATE,
                 )?
             };
-            let result = models::transcribe(&mut models.whistle()?, &pcm, &settings.recognition)?;
+            let result =
+                models::transcribe(&mut models.stt(stt_choice)?, &pcm, &settings.recognition)?;
             if json {
                 print_json(&result)?;
             } else {
                 println!("{}", result.text);
             }
         }
-        Command::Doctor => doctor(&models, voice_file, json)?,
+        Command::Doctor => doctor(&models, stt_choice, voice_file, json)?,
         Command::Listen => {
             let tts = (settings.mode == Mode::Wake && settings.wake_reply)
                 .then(|| models.phonon(voice_file, 1))
@@ -361,16 +559,24 @@ fn run() -> Result<()> {
             if !json {
                 eprintln!("jimmy: Transcribing only. To hear answers, run `jimmy talk` instead.");
             }
-            local::run(models.whistle()?, tts, settings, false, json, None, None)?;
+            local::run(
+                models.stt(stt_choice)?,
+                tts,
+                settings,
+                false,
+                json,
+                None,
+                local::Handler::None,
+            )?;
         }
         Command::Pipe => local::run(
-            models.whistle()?,
+            models.stt(stt_choice)?,
             Some(models.phonon(voice_file, 1)?),
             settings,
             true,
             true,
             options.cue_dir.as_deref(),
-            None,
+            local::Handler::None,
         )?,
         Command::Serve => {
             let mut settings = settings;
@@ -386,7 +592,7 @@ fn run() -> Result<()> {
             )?;
             let cores = num_cpus::get_physical().max(1);
             let engines = server::Engines {
-                stt: models.whistle()?,
+                stt: models.stt(stt_choice)?,
                 tts: models.phonon(voice_file, cores.min(16))?,
             };
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -399,6 +605,7 @@ fn run() -> Result<()> {
         Command::Sip { command } => sip::run(
             *command,
             &models,
+            stt_choice,
             voice_file,
             settings,
             options.agent,
@@ -425,9 +632,9 @@ fn print_json(value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn doctor(models: &Models, voice_file: Option<&Path>, json: bool) -> Result<()> {
+fn doctor(models: &Models, stt_choice: SttChoice, voice_file: Option<&Path>, json: bool) -> Result<()> {
     let start = Instant::now();
-    let mut stt = models.whistle()?;
+    let mut stt = models.stt(stt_choice)?;
     let mut tts = models.phonon(voice_file, 1)?;
     let warm_ms = start.elapsed().as_secs_f64() * 1_000.0;
     let text = "Hello from Jimmy. The speech engines are ready.";
@@ -452,17 +659,53 @@ fn doctor(models: &Models, voice_file: Option<&Path>, json: bool) -> Result<()> 
         output.len() > 2_400 && !heard.words.is_empty(),
         "The speech round trip returned no timed words"
     );
+    let lower = heard.text.to_ascii_lowercase();
+    ensure!(
+        lower.contains("jimmy") && lower.contains("ready"),
+        "The speech round trip did not match expected phrase; heard: {:?}",
+        heard.text
+    );
+    let seconds = output.len() as f64 / f64::from(OUTPUT_RATE);
+    let rtf = (stt_ms / 1_000.0) / seconds;
     if json {
-        print_json(&serde_json::json!({
-            "whistle_runtime": jimmy_whistle::VERSION, "warm_ms": warm_ms,
-            "tts_ms": tts_ms, "stt_ms": stt_ms, "seconds": output.len() as f64 / f64::from(OUTPUT_RATE),
+        #[cfg_attr(not(feature = "whistle"), allow(unused_mut))]
+        let mut payload = serde_json::json!({
+            "stt_model": stt.model_name(),
+            "warm_ms": warm_ms,
+            "tts_ms": tts_ms,
+            "stt_ms": stt_ms,
+            "rtf": rtf,
+            "seconds": seconds,
             "transcript": heard,
-        }))?;
+        });
+        #[cfg(feature = "whistle")]
+        if stt.is_whistle() {
+            payload["whistle_runtime"] = serde_json::json!(jimmy_whistle::VERSION);
+        }
+        print_json(&payload)?;
     } else {
         println!(
-            "Models ready in {warm_ms:.1} ms\nSynthesis {tts_ms:.1} ms, transcription {stt_ms:.1} ms\n{}",
+            "Models ready in {warm_ms:.1} ms ({})\nSynthesis {tts_ms:.1} ms, transcription {stt_ms:.1} ms (RTF {rtf:.3}, {:.1}x real-time)\n{}",
+            stt.model_name(),
+            1.0 / rtf.max(1e-6),
             heard.text
         );
     }
     Ok(())
+}
+
+fn parse_stop_words(spec: &str) -> Vec<String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return Vec::new();
+    }
+    trimmed
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
