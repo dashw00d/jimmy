@@ -18,7 +18,7 @@ use crate::{
     tray::TrayCommand,
 };
 use jimmy_plaud::{
-    ActionTask, ActionTaskResult, CliPlexaClient, PlexaEventKind, PlexaEventUpdate, TurnTrust,
+    ActionTask, ActionTaskResult, CliPlexaClient, HOW_TO_CONFIRM, PlexaEventKind, PlexaEventUpdate, TurnTrust,
     UnresolvedTracker,
 };
 use std::{
@@ -367,7 +367,11 @@ pub(super) fn note_task_result(result: &ActionTaskResult) {
             result.status.label().to_lowercase()
         )
     } else {
-        result.summary.clone()
+        // The window has buttons for this.
+        result.summary.replace(
+            HOW_TO_CONFIRM,
+            "Nothing was done yet: it's under “Needs you”, or say “Jimmy, confirm”.",
+        )
     };
     let kind = if result.failed {
         Kind::Error

@@ -28,6 +28,9 @@ use std::{
 };
 
 const SAFETY_REFRESH: Duration = Duration::from_secs(60);
+/// Actions are held by several processes, also by a command an agent tried to
+/// run, so an open window looks at the file.
+const APPROVALS_LOOK: Duration = Duration::from_secs(1);
 /// Plexa can say an agent needs its person a moment before the question is
 /// readable, so an empty first look isn't the answer yet.
 const PROMPT_TRIES: u32 = 4;
@@ -485,6 +488,9 @@ impl Board {
         loop {
             let now = Instant::now();
             let mut wake = SAFETY_REFRESH.saturating_sub(now - refreshed);
+            if self.0.hub.windows() > 0 {
+                wake = wake.min(APPROVALS_LOOK);
+            }
             for (at, ..) in &retries {
                 wake = wake.min(at.saturating_duration_since(now));
             }
@@ -829,19 +835,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_open_window_soon_sees_what_was_just_held() {
+        use jimmy_plaud::{ApprovalOrigin, HeldAction as Action};
+        let vault = tempfile::tempdir().unwrap();
+        let hub = Hub::in_memory();
+        let decisions = Decisions::new(vault.path(), FakePlexa::default(), false);
+        let board = Board::start(hub.clone(), Vec::new(), Arc::new(decisions));
+        hub.window_opened();
+        board.check_inbox();
+        thread::sleep(Duration::from_millis(100));
+        // As the hook of an agent's own process would.
+        let action = Action::Shell {
+            command: "git push".into(),
+            cwd: "/work/widgets".into(),
+        };
+        let risks = action.assess().kinds();
+        ApprovalStore::for_vault(vault.path())
+            .hold(action, risks, ApprovalOrigin::ActionJimmy, None)
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while board.snapshot()["inbox"][0]["action"]["detail"] != "git push" {
+            assert!(Instant::now() < until, "{}", board.snapshot());
+            thread::sleep(Duration::from_millis(20));
+        }
+        board.stop();
+    }
+
     #[cfg(unix)]
     #[test]
     fn stopping_leaves_no_process_behind() {
         use crate::agents::PlexaSource;
-        use std::{fs, os::unix::fs::PermissionsExt};
+        use std::fs;
         let dir = tempfile::tempdir().unwrap();
         let (program, pid) = (dir.path().join("plexa"), dir.path().join("pid"));
         let script = format!(
             "#!/bin/sh\n[ \"$1\" = events ] || {{ echo '[]'; exit; }}\necho $$ > {}\nexec sleep 60\n",
             pid.display()
         );
-        fs::write(&program, script).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testing::write_program(&program, &script);
         let (held, _, _vault) = store("widgets", false);
         let source = Arc::new(PlexaSource::new(program.to_str().unwrap()));
         let board = Board::start(Hub::in_memory(), vec![source], Arc::new(held));

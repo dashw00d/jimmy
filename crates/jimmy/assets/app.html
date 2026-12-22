@@ -997,7 +997,7 @@ function entryNode(entry) {
     case 'notice':
       return el('div', { class: 'item notice' }, entry.session ? [sessionLink(entry.session), ' '] : null, entry.text, ' ', time);
     default: {
-      const word = entry.kind === 'update' ? EVENT[entry.event] || '' : entry.kind === 'task' ? 'task done' : 'problem';
+      const word = entry.kind === 'update' ? EVENT[entry.event] || '' : entry.kind === 'task' ? (entry.needs_you ? 'needs you' : 'task done') : 'problem';
       const mood = entry.kind === 'error' || entry.event === 'ended' ? ' bad' : entry.needs_you || entry.event === 'needs_you' ? ' needs' : '';
       return el('div', { class: 'item news' + mood },
         el('div', { class: 'meta' }, entry.session ? sessionLink(entry.session) : 'Jimmy',

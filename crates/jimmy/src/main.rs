@@ -14,6 +14,8 @@ mod service;
 #[cfg(feature = "sip")]
 mod sip;
 mod talk;
+#[cfg(all(test, unix))]
+mod testing;
 mod tray;
 mod updater;
 mod voice;

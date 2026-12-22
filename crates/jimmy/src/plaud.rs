@@ -4449,7 +4449,12 @@ fn run_worker(
                                     s.flags.follow_up = false;
                                 });
                             }
-                            let skip_ack = is_casual_backchannel_utterance(text);
+                            // A decision about a held action is answered at once.
+                            let skip_ack = is_casual_backchannel_utterance(text)
+                                || !matches!(
+                                    held_actions.resolve_voice(text, trust),
+                                    Ok(VoiceApproval::NotAnApproval) | Err(_)
+                                );
                             let played_ack = if !no_tts && !skip_ack {
                                 let ack = pick_canned_ack(text, ack_idx);
                                 ack_idx = ack_idx.wrapping_add(1);

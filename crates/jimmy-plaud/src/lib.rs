@@ -22,7 +22,8 @@ pub mod watchdog;
 
 pub use action_log::{ActionKind, ActionLog, ActionLogEntry, ActionStatus};
 pub use approvals::{
-    ApprovalOrigin, ApprovalOutcome, ApprovalState, ApprovalStore, HeldAction, PendingApproval,
+    ApprovalOrigin, ApprovalOutcome, ApprovalState, ApprovalStore, HOW_TO_CONFIRM, HeldAction,
+    PendingApproval,
     VoiceApproval,
 };
 pub use autopilot::{AutoPilot, AutoPilotOutcome, AutoPilotStep, AutoPilotSwitch};

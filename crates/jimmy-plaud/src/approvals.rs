@@ -41,6 +41,9 @@ const APPROVAL_TTL_MINS: i64 = 10;
 /// A bare "yes" or "no" only refers to a question asked this recently.
 const JUST_ASKED_SECS: i64 = 120;
 const KEEP_DECIDED: usize = 50;
+/// How a question about a held action ends when it is spoken. It must not
+/// contain words that would approve one.
+pub const HOW_TO_CONFIRM: &str = "I need your confirmation for that. Say my name with it.";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Exactly what will run once approved.
@@ -268,7 +271,7 @@ impl PendingApproval {
             ApprovalOrigin::AutoPilot => " Auto-pilot leaves that to you.",
             _ => "",
         };
-        format!("{}{who} I need your confirmation for that. Say my name with it.", self.description)
+        format!("{}{who} {HOW_TO_CONFIRM}", self.description)
     }
 
     fn is_open(&self, now: DateTime<Utc>) -> bool {
@@ -454,7 +457,7 @@ impl ApprovalStore {
                 ("Okay, I won't do that.".into(), true)
             }
             VoiceApproval::NeedsConfirmWord => (
-                "A yes isn't enough for this one. I need your confirmation. Say my name with it.".into(),
+                format!("A yes isn't enough here. {HOW_TO_CONFIRM}"),
                 false,
             ),
             VoiceApproval::NeedsName => ("If that was for me, say it again with my name.".into(), false),

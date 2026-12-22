@@ -411,6 +411,8 @@ fn a_short_answer_may_repeat_what_jimmy_said() {
     let ask = "That would push code and deploy. I need your confirmation for that. Say my name with it.";
     assert_eq!(answer(ask, "confirm"), "confirm");
     assert_eq!(answer(ask, "push it"), "push it");
+    let again = "A yes isn't enough here. I need your confirmation for that. Say my name with it.";
+    assert_eq!(answer(again, "confirm"), "confirm");
     // The end of the reply, still coming out of a slow speaker.
     assert_eq!(answer(ask, "with it"), "");
     assert_eq!(answer(ask, "say my name with it"), "");
