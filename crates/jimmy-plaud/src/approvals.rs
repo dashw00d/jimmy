@@ -41,6 +41,7 @@ const APPROVAL_TTL_MINS: i64 = 10;
 /// A bare "yes" or "no" only refers to a question asked this recently.
 const JUST_ASKED_SECS: i64 = 120;
 const KEEP_DECIDED: usize = 50;
+const REPLACED: &str = "A newer request took its place.";
 /// How a question about a held action ends when it is spoken. It must not
 /// contain words that would approve one.
 pub const HOW_TO_CONFIRM: &str = "I need your confirmation for that. Say my name with it.";
@@ -339,6 +340,8 @@ impl ApprovalStore {
     }
 
     /// Puts an action on hold. The same action asked for again stays one entry.
+    /// The same kind of thing for the same session replaces what waited, since
+    /// "confirm" could mean either and must never do both.
     pub fn hold(
         &self,
         action: HeldAction,
@@ -348,10 +351,24 @@ impl ApprovalStore {
     ) -> Result<PendingApproval> {
         let now = Utc::now();
         let expires_at = now + ChronoDuration::minutes(APPROVAL_TTL_MINS);
-        self.update(|all| {
+        let (approval, replaced) = self.update(|all| {
             if let Some(same) = all.iter_mut().find(|a| a.is_open(now) && a.action == action) {
                 same.expires_at = expires_at;
-                return Ok((true, same.clone()));
+                return Ok((true, (same.clone(), Vec::new())));
+            }
+            let mut replaced = Vec::new();
+            for old in all.iter_mut().filter(|a| {
+                a.is_open(now)
+                    && a.origin == origin
+                    && a.risks == risks
+                    && action.session().is_some()
+                    && a.action.session() == action.session()
+                    && std::mem::discriminant(&a.action) == std::mem::discriminant(&action)
+            }) {
+                old.state = ApprovalState::Denied;
+                old.decided_at = Some(now);
+                old.result = Some(REPLACED.into());
+                replaced.push(old.clone());
             }
             let approval = PendingApproval {
                 id: ActionLogEntry::new_id("ok"),
@@ -375,8 +392,12 @@ impl ApprovalStore {
                 drop -= usize::from(old);
                 !old
             });
-            Ok((true, approval))
-        })
+            Ok((true, (approval, replaced)))
+        })?;
+        for old in &replaced {
+            self.update_log(old, ActionStatus::Cancelled, REPLACED);
+        }
+        Ok(approval)
     }
 
     /// Everything waiting for a decision, oldest first.
@@ -784,6 +805,7 @@ fn run_command(cmd: Command, stdin: Option<&str>, label: &str) -> Result<Ran> {
 // ---------------------------------------------------------------------------
 
 const YES_WORDS: &[&str] = &["yes", "yeah", "yep", "yup", "sure", "ok", "okay", "absolutely", "definitely"];
+const NEARLY_CONFIRM: &[&str] = &["confirmation", "confirming", "confirms", "conform", "conformed"];
 const NO_WORDS: &[&str] = &["no", "nope", "deny", "denied", "cancel", "reject", "rejected", "nevermind"];
 const FILLER: &[&str] = &[
     "jimmy", "hey", "please", "it", "that", "this", "the", "and", "go", "ahead", "do", "i", "for",
@@ -884,8 +906,11 @@ fn resolve_words(
         };
     }
 
-    let agrees = has(YES_WORDS) || lower.contains("go ahead") || lower.contains("do it");
-    if recent && agrees && tokens.iter().all(|t| known(t)) {
+    // What "confirm" is misheard as. Jimmy says the first of these itself, so
+    // they can't approve anything, but they do deserve an answer.
+    let nearly = has(NEARLY_CONFIRM);
+    let agrees = nearly || has(YES_WORDS) || lower.contains("go ahead") || lower.contains("do it");
+    if recent && agrees && tokens.iter().all(|t| known(t) || NEARLY_CONFIRM.contains(t)) {
         return VoiceApproval::NeedsConfirmWord;
     }
     VoiceApproval::NotAnApproval
@@ -1102,6 +1127,29 @@ mod tests {
         assert_eq!(read("confirm the deploy"), VoiceApproval::Approve(b.id.clone()));
         assert_eq!(read("confirm session 30"), VoiceApproval::Approve(a.id.clone()));
         assert_eq!(read("no"), VoiceApproval::Deny(vec![a.id, b.id]));
+    }
+
+    #[test]
+    fn asking_twice_leaves_one_thing_to_confirm() {
+        let (_dir, store, plexa) = setup();
+        let first = held(&store, &plexa, 30, "Push to main.\n\n> Raw voice note: push it");
+        let second = held(&store, &plexa, 30, "Push to main.\n\n> Raw voice note: confirmation");
+        assert_ne!(first.id, second.id);
+        let waiting: Vec<_> = store.pending().unwrap().into_iter().map(|a| a.id).collect();
+        assert_eq!(waiting, std::slice::from_ref(&second.id));
+        assert!(store.approve(&first.id, &plexa).is_err(), "it can't be sent as well");
+        // Something else for the same session is a decision of its own.
+        let other = held(&store, &plexa, 30, "Delete the backups folder.");
+        assert_eq!(store.pending().unwrap().len(), 2);
+        store.deny(&other.id).unwrap();
+        assert_eq!(
+            store.resolve_voice("confirm", Deliberate).unwrap(),
+            VoiceApproval::Approve(second.id)
+        );
+        assert_eq!(
+            store.resolve_voice("Confirmation.", Deliberate).unwrap(),
+            VoiceApproval::NeedsConfirmWord
+        );
     }
 
     #[test]
