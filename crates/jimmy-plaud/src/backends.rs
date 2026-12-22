@@ -1385,6 +1385,9 @@ impl OperatorBackend for OpenCodeOperatorBackend {
         cmd.current_dir(&self.cwd)
             .env("JIMMY_NOTES_DIR", &self.notes_dir)
             .args(["run", "--format", "json"]);
+        if self.guard.role == BackendRole::Voice {
+            cmd.env("OPENCODE_PERMISSION", r#"{"*":"deny"}"#);
+        }
         if let Some(guard) = self.guard.get()? {
             guard.apply(&mut cmd);
         }
@@ -1463,6 +1466,10 @@ impl OperatorBackend for OpenCodeOperatorBackend {
             let detail = last_nonempty_line(&err_text);
             bail!("OpenCode exited with {status} ({detail})");
         }
+        if self.guard.role == BackendRole::Voice && parser.ran_tool {
+            self.reset();
+            bail!("a role without tools ran one ({})", parser.actions.join(", "));
+        }
         if let Some(sid) = parser.session_id {
             self.session_id = Some(sid);
         }
@@ -1477,6 +1484,8 @@ impl OperatorBackend for OpenCodeOperatorBackend {
 
 #[derive(Default)]
 struct OpenCodeStreamParser {
+    /// A tool ran to its end, as opposed to being refused.
+    ran_tool: bool,
     response: String,
     session_id: Option<String>,
     actions: Vec<String>,
@@ -1518,6 +1527,7 @@ impl OpenCodeStreamParser {
                     .unwrap_or("tool");
                 on_tool(name);
                 self.actions.push(name.to_owned());
+                self.ran_tool |= value["part"]["state"]["status"] == "completed";
             }
             Some("error") => {
                 self.error = value["error"]["message"]

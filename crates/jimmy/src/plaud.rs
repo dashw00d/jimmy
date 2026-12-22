@@ -13,7 +13,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use jimmy_plaud::{
     ACTION_AGENT_INSTRUCTIONS, ActionKind, ActionLog, ActionLogEntry, ActionStatus,
     ActionTaskResult, ActionWorkerHandle, AgyRouter, BackendKind, BackendRole, BackendSpec,
-    ApprovalStore, CliPlexaClient, DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_INTERRUPT_POLL, DEFAULT_INTERRUPT_WAIT,
+    ApprovalStore, AutoPilotOutcome, AutoPilotSwitch, CliPlexaClient, DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_INTERRUPT_POLL, DEFAULT_INTERRUPT_WAIT,
     DEFAULT_OPERATOR_MODEL, DEFAULT_STALE_HOURS, DEFAULT_UNRESOLVED_STALE_SECS,
     DEFAULT_WATCHDOG_WINDOW_HOURS, DetectedBackend, DetectedEnvironment, DualAgentOperator,
     MEETING_SUMMARIZER_INSTRUCTIONS, MeetingRecord, MeetingRecorder, MeetingVault, MicTap,
@@ -1026,6 +1026,14 @@ impl PlaudStarter {
     pub fn start(mut self, mode: Mode, send: impl Fn(ClientEvent) + Send + 'static) -> PlaudLink {
         let (tx, rx) = mpsc::channel();
         self.brain = self.brain.activate(tx.clone());
+        // The saved switch decides. `--no-auto-pilot` turns it off for good, so
+        // that no other program sharing it carries on.
+        let switch = AutoPilotSwitch::for_vault(self.brain.vault().root());
+        if !self.auto_pilot && switch.is_on() {
+            let _ = switch.set(false, "--no-auto-pilot");
+        }
+        self.auto_pilot = switch.is_on();
+        self.brain.set_auto_pilot(self.auto_pilot);
         let active_cancel: ActiveCancelSlot = Arc::new(Mutex::new(None));
         let stop_watcher = Arc::new(AtomicBool::new(false));
         // Only spawn the Plexa watcher when Plexa is actually installed on this machine.
@@ -2139,57 +2147,6 @@ impl UpdateDeliveryState {
     }
 }
 
-/// Loop-prevention guard for Auto-Pilot ("keep the models working"):
-/// caps auto-approvals to at most 5 per session in any 10-minute window and
-/// blocks approving the exact same prompt text twice within 120 seconds so a
-/// stuck or looping agent escalates to Ryan instead of spinning silently.
-#[derive(Debug, Default)]
-struct AutoPilotGuard {
-    recent_by_session: HashMap<u32, VecDeque<Instant>>,
-    recent_prompts: HashMap<(u32, String), Instant>,
-}
-
-impl AutoPilotGuard {
-    const MAX_PER_10_MIN: usize = 5;
-    const WINDOW: Duration = Duration::from_secs(10 * 60);
-    const SAME_PROMPT_COOLDOWN: Duration = Duration::from_secs(120);
-
-    fn allow_and_record(&mut self, session: u32, prompt_text: &str, now: Instant) -> bool {
-        let norm_key: String = prompt_text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(240)
-            .collect();
-        self.recent_prompts
-            .retain(|_, at| now.saturating_duration_since(*at) < Self::SAME_PROMPT_COOLDOWN);
-        if !norm_key.is_empty()
-            && self
-                .recent_prompts
-                .get(&(session, norm_key.clone()))
-                .is_some_and(|at| now.saturating_duration_since(*at) < Self::SAME_PROMPT_COOLDOWN)
-        {
-            return false;
-        }
-        let history = self.recent_by_session.entry(session).or_default();
-        while history
-            .front()
-            .is_some_and(|at| now.saturating_duration_since(*at) >= Self::WINDOW)
-        {
-            history.pop_front();
-        }
-        if history.len() >= Self::MAX_PER_10_MIN {
-            return false;
-        }
-        history.push_back(now);
-        if !norm_key.is_empty() {
-            self.recent_prompts.insert((session, norm_key), now);
-        }
-        true
-    }
-}
-
 #[derive(Debug, Clone)]
 struct PendingTaskResult {
     progress: SpokenProgress,
@@ -2332,7 +2289,7 @@ fn run_worker(
     let mut updates = UpdateDeliveryState::with_persistence(
         brain.vault().root().join("announced-updates.json"),
     );
-    let mut auto_pilot_guard = AutoPilotGuard::default();
+    let auto_pilot_switch = AutoPilotSwitch::for_vault(brain.vault().root());
     let mut task_results = TaskResultDeliveryState::default();
     let mut active_reply: Option<SpokenProgress> = None;
     let mut paused_reply: Option<SpokenProgress> = None;
@@ -2579,6 +2536,7 @@ fn run_worker(
                             send(ClientEvent::ListenStop);
                         }
                         ControlAction::RunWatchdog => {
+                            sync_auto_pilot(&auto_pilot_switch, &mut auto_pilot, &mut brain, &tray);
                             if !auto_pilot {
                                 if !json {
                                     eprintln!("jimmy: watchdog trigger ignored (Auto-Pilot is OFF)");
@@ -2650,8 +2608,10 @@ fn run_worker(
                             }
                         }
                         TrayCommand::SetAutoPilot(enabled) => {
-                            auto_pilot = enabled;
-                            brain.set_auto_pilot(enabled);
+                            if let Err(err) = auto_pilot_switch.set(enabled, "tray") {
+                                eprintln!("jimmy: couldn't save the auto-pilot setting: {err:#}");
+                            }
+                            sync_auto_pilot(&auto_pilot_switch, &mut auto_pilot, &mut brain, &tray);
                             if !json {
                                 eprintln!(
                                     "jimmy: auto-pilot (keep models working) {}",
@@ -3876,18 +3836,22 @@ fn run_worker(
                                         continue;
                                     }
                                     LocalVoiceCmd::SetAutoPilot(enabled) => {
-                                        auto_pilot = enabled;
-                                        brain.set_auto_pilot(enabled);
+                                        let saved = auto_pilot_switch.set(enabled, "voice");
+                                        sync_auto_pilot(
+                                            &auto_pilot_switch,
+                                            &mut auto_pilot,
+                                            &mut brain,
+                                            &tray,
+                                        );
                                         if let Some(t) = &tray {
-                                            t.update(move |s| {
-                                                s.auto_pilot = enabled;
-                                                s.activity = TrayActivity::Listening;
-                                            });
+                                            t.update(|s| s.activity = TrayActivity::Listening);
                                         }
-                                        let reply = if enabled {
-                                            "Auto-pilot is on — I'll approve routine permissions and keep the models working unless something genuinely needs you."
+                                        let reply = if saved.is_err() {
+                                            "I couldn't save that, so auto-pilot stays as it was."
+                                        } else if enabled {
+                                            "Auto-pilot is on. I'll answer routine prompts and nudge agents that stop early. Anything like a push, a deploy or a deletion still waits for you."
                                         } else {
-                                            "Auto-pilot is off — I'll ask you before approving agent prompts."
+                                            "Auto-pilot is off. I'll leave agent prompts to you."
                                         };
                                         if json {
                                             let _ = print_json(&serde_json::json!({
@@ -4687,11 +4651,12 @@ fn run_worker(
                     Some((CancelKind::ProactiveUpdate, cancel.clone()));
                 let ryan_likely_awake =
                     last_user_voice_at.elapsed() < Duration::from_secs(45 * 60);
+                sync_auto_pilot(&auto_pilot_switch, &mut auto_pilot, &mut brain, &tray);
+                let mut quiet = None;
                 let (summary, needs_go_ahead) = handle_proactive_update(
                     &mut brain,
                     &item.update,
-                    &mut auto_pilot_guard,
-                    auto_pilot,
+                    &mut quiet,
                     ryan_likely_awake && !mic_muted.load(Ordering::Acquire),
                     &cancel,
                     no_tts,
@@ -4897,7 +4862,7 @@ fn run_worker(
         //     stalled agents silently, and queues genuine escalations into
         //     `unresolved.json` without waking Ryan overnight.
         if watchdog_requested
-            && auto_pilot
+            && auto_pilot_switch.is_on()
             && brain.is_plexa_enabled()
             && !exchange.blocks_updates(now)
             && !meeting_quiet
@@ -4961,21 +4926,14 @@ fn run_worker(
                         && !updates_muted
                         && !mic_muted.load(Ordering::Acquire)
                     {
-                        let spoken_opt = if let Some(esc) = report
+                        // Held, given up on, or out of nudges: all of it is for the user.
+                        let for_user: Vec<&str> = report
                             .outcomes
                             .iter()
-                            .find(|o| o.decision == WatchdogDecisionKind::Escalated)
-                        {
-                            Some((
-                                "watchdog escalation",
-                                format!(
-                                    "Heads up from watchdog: {}, {} (session {}) needs your decision — {}.",
-                                    esc.project.replace(['_', '-'], " "),
-                                    esc.title,
-                                    esc.session_number,
-                                    esc.reason.trim_end_matches('.'),
-                                ),
-                            ))
+                            .filter_map(|o| o.spoken.as_deref())
+                            .collect();
+                        let spoken_opt = if !for_user.is_empty() {
+                            Some(("watchdog escalation", for_user.join(" ")))
                         } else {
                             let poked: Vec<_> = report
                                 .outcomes
@@ -6129,12 +6087,38 @@ fn parse_local_voice_command(
     }
 }
 
+/// Follows the saved auto-pilot switch, which the app and the command line can
+/// change too.
+fn sync_auto_pilot(
+    switch: &AutoPilotSwitch,
+    auto_pilot: &mut bool,
+    brain: &mut PlaudBrain,
+    tray: &Option<TrayHandle>,
+) {
+    let on = switch.is_on();
+    if on != *auto_pilot {
+        *auto_pilot = on;
+        brain.set_auto_pilot(on);
+    }
+    if let Some(t) = tray {
+        t.update(move |s| s.auto_pilot = on);
+    }
+}
+
+/// Why an update produced nothing to say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Quiet {
+    /// It was looked at, and there was nothing worth saying.
+    ByChoice(String),
+    /// It couldn't be looked at. The user still has to hear about it.
+    Failed(String),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_proactive_update(
     brain: &mut PlaudBrain,
     update: &PlexaEventUpdate,
-    auto_pilot_guard: &mut AutoPilotGuard,
-    auto_pilot: bool,
+    quiet: &mut Option<Quiet>,
     speak_auto_pokes: bool,
     cancel: &AtomicBool,
     no_tts: bool,
@@ -6148,22 +6132,11 @@ fn handle_proactive_update(
                     if cancel.load(Ordering::Acquire) {
                         return (None, false);
                     }
-                    if let Some(act) = outcome.auto_action
-                        && auto_pilot
-                    {
-                        let now = Instant::now();
-                        let guard_key = if !update.detail.trim().is_empty() {
-                            update.detail.as_str()
-                        } else {
-                            act.reason.as_str()
-                        };
-                        if auto_pilot_guard.allow_and_record(
-                            update.session_number,
-                            guard_key,
-                            now,
-                        ) {
-                            match dual.op.execute_auto_pilot_action(update, &act) {
-                                Ok(reason) => {
+                    if let Some(act) = outcome.auto_action.clone() {
+                        let result = dual.op.run_auto_pilot(&outcome);
+                        if !matches!(result, AutoPilotOutcome::Escalated { .. }) {
+                            match result {
+                                AutoPilotOutcome::Acted { summary: reason, delivered } => {
                                     if json {
                                         let _ = print_json(&serde_json::json!({
                                             "type": "plaud.auto_pilot_action",
@@ -6187,10 +6160,15 @@ fn handle_proactive_update(
                                     // 1-sentence update so he always knows what moved!
                                     if act.action == "send" && speak_auto_pokes && !no_tts {
                                         let notice = format!(
-                                            "Quick update: {}, {} (session {}) paused with open work, so I prodded it to keep going — {}.",
+                                            "Quick update: {}, {} (session {}) paused with open work, so I {} — {}.",
                                             update.project_name.replace(['_', '-'], " "),
                                             update.title,
                                             update.session_number,
+                                            if delivered {
+                                                "prodded it to keep going"
+                                            } else {
+                                                "left it a message, which it hasn't picked up yet"
+                                            },
                                             reason.trim_end_matches('.'),
                                         );
                                         if !json {
@@ -6206,15 +6184,17 @@ fn handle_proactive_update(
                                         send(ClientEvent::SpeakFlush { turn: None });
                                         return (Some(notice), false);
                                     }
+                                    *quiet = Some(Quiet::ByChoice(format!("auto-pilot: {reason}")));
                                     return (None, false);
                                 }
-                                Err(err) => {
-                                    let escalation = format!(
-                                        "Heads up, {}, {} (session {}) paused and my auto-approval failed ({err:#}) — needs your look.",
-                                        update.project_name, update.title, update.session_number
-                                    );
+                                AutoPilotOutcome::Skipped { reason } => {
+                                    *quiet = Some(Quiet::ByChoice(format!("auto-pilot: {reason}")));
+                                    return (None, false);
+                                }
+                                AutoPilotOutcome::Held { spoken: escalation, .. }
+                                | AutoPilotOutcome::Escalated { spoken: escalation, .. } => {
                                     if !json {
-                                        eprintln!("Jimmy [AUTO-PILOT FAILED]: {escalation}");
+                                        eprintln!("Jimmy [AUTO-PILOT, held for you]: {escalation}");
                                     }
                                     if !no_tts {
                                         send(ClientEvent::SpeakAppend {
@@ -6223,14 +6203,13 @@ fn handle_proactive_update(
                                         });
                                         send(ClientEvent::SpeakFlush { turn: None });
                                     }
-                                    return (Some(escalation), true);
+                                    return (Some(escalation), false);
                                 }
                             }
-                        } else {
-                            let escalation = format!(
-                                "Heads up, {}, {} (session {}) keeps pausing on the same prompt and needs your look.",
-                                update.project_name, update.title, update.session_number
-                            );
+                        } else if let AutoPilotOutcome::Escalated {
+                            spoken: escalation, ..
+                        } = result
+                        {
                             if json {
                                 let _ = print_json(&serde_json::json!({
                                     "type": "plaud.auto_pilot_escalated",
@@ -6239,7 +6218,7 @@ fn handle_proactive_update(
                                     "summary": escalation,
                                 }));
                             } else {
-                                eprintln!("Jimmy [AUTO-PILOT LOOP GUARD]: {escalation}");
+                                eprintln!("Jimmy [AUTO-PILOT, needs you]: {escalation}");
                             }
                             if !no_tts {
                                 send(ClientEvent::SpeakAppend {
@@ -6248,7 +6227,7 @@ fn handle_proactive_update(
                                 });
                                 send(ClientEvent::SpeakFlush { turn: None });
                             }
-                            return (Some(escalation), true);
+                            return (Some(escalation), false);
                         }
                     }
                     if let Some(reply) = outcome.spoken_reply {
@@ -6279,11 +6258,12 @@ fn handle_proactive_update(
                         }
                         (Some(reply), needs_go_ahead)
                     } else {
+                        *quiet = outcome.skipped.map(Quiet::ByChoice);
                         (None, false)
                     }
                 }
-                Err(err) if !cancel.load(Ordering::Acquire) && !json => {
-                    eprintln!("jimmy: auto-update summary skipped ({err:#})");
+                Err(err) if !cancel.load(Ordering::Acquire) => {
+                    *quiet = Some(Quiet::Failed(format!("{err:#}")));
                     (None, false)
                 }
                 Err(_) => (None, false),
@@ -6354,8 +6334,8 @@ fn handle_proactive_update(
                     (Some(reply), needs_go_ahead)
                 }
                 Ok(None) => (None, false),
-                Err(err) if !cancel.load(Ordering::Acquire) && !json => {
-                    eprintln!("jimmy: auto-update summary skipped ({err:#})");
+                Err(err) if !cancel.load(Ordering::Acquire) => {
+                    *quiet = Some(Quiet::Failed(format!("{err:#}")));
                     (None, false)
                 }
                 Err(_) => (None, false),
@@ -7848,30 +7828,6 @@ mod tests {
             parse_local_voice_command("Turn off auto approval", "hey jimmy", false),
             Some(LocalVoiceCmd::SetAutoPilot(false))
         );
-    }
-
-    #[test]
-    fn auto_pilot_guard_prevents_identical_prompt_loops_and_caps_rate() {
-        let t0 = Instant::now();
-        let mut g = AutoPilotGuard::default();
-        assert!(g.allow_and_record(54, "Allow bash cargo test?", t0));
-        // Exact same prompt 10s later -> blocked to prevent stuck retry loop!
-        assert!(!g.allow_and_record(
-            54,
-            "Allow bash cargo test?",
-            t0 + Duration::from_secs(10)
-        ));
-        // Different routine prompts up to cap (5 in 10m) succeed, 6th escalates!
-        assert!(g.allow_and_record(54, "Prompt 2", t0 + Duration::from_secs(15)));
-        assert!(g.allow_and_record(54, "Prompt 3", t0 + Duration::from_secs(20)));
-        assert!(g.allow_and_record(54, "Prompt 4", t0 + Duration::from_secs(25)));
-        assert!(g.allow_and_record(54, "Prompt 5", t0 + Duration::from_secs(30)));
-        assert!(
-            !g.allow_and_record(54, "Prompt 6", t0 + Duration::from_secs(35)),
-            "6th auto-approval in 10 min must escalate to Ryan"
-        );
-        // Different session has its own independent budget.
-        assert!(g.allow_and_record(50, "Allow render?", t0 + Duration::from_secs(36)));
     }
 
     #[test]

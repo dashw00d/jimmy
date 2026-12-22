@@ -513,6 +513,12 @@ impl ApprovalStore {
             Ok((true, found.clone()))
         })?;
         self.update_log(&denied, ActionStatus::Cancelled, "You said no.");
+        // Auto-pilot listed the session as waiting for this decision.
+        if denied.origin == ApprovalOrigin::AutoPilot
+            && let (Some(session), Some(root)) = (denied.action.session(), self.path.parent())
+        {
+            let _ = UnresolvedTracker::for_vault(root).mark_acted_on(session, "You said no.");
+        }
         Ok(denied)
     }
 

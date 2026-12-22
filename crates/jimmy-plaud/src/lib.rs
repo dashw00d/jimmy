@@ -1,6 +1,7 @@
 //! Local Plaud voice-note vault, multi-backend voice operator, and smart router for Jimmy.
 pub mod action_log;
 pub mod approvals;
+pub mod autopilot;
 pub mod backends;
 pub mod delivery;
 pub mod dual_agent;
@@ -23,6 +24,7 @@ pub use approvals::{
     ApprovalOrigin, ApprovalOutcome, ApprovalState, ApprovalStore, HeldAction, PendingApproval,
     VoiceApproval,
 };
+pub use autopilot::{AutoPilot, AutoPilotOutcome, AutoPilotStep, AutoPilotSwitch};
 pub use backends::{
     BackendKind, BackendRole, BackendSpec, ClaudeOperatorBackend, CodexOperatorBackend,
     DetectedBackend, DetectedEnvironment, MissingCliBackend, OpenCodeOperatorBackend,
@@ -72,7 +74,7 @@ pub use watchdog::{
     DEFAULT_WATCHDOG_WINDOW_HOURS, MAX_DEFAULT_WATCHDOG_WINDOW_HOURS, ParsedWatchdogDecision,
     SessionWatchdogRecord, WATCHDOG_SYSTEM_INSTRUCTIONS, WatchdogConfig, WatchdogDecisionKind,
     WatchdogSessionOutcome, WatchdogState, WatchdogStore, WatchdogSweepReport,
-    detect_open_issues_or_unfinished_work, is_destructive_or_sensitive, looks_busy_on_screen,
+    detect_open_issues_or_unfinished_work, looks_busy_on_screen,
     looks_finished_at_idle_prompt, parse_watchdog_decision, run_watchdog_sweep,
     select_watchdog_candidates,
 };

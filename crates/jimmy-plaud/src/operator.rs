@@ -184,9 +184,9 @@ pub struct OperatorConfig {
     pub turn_timeout: Duration,
     /// Hide idle sessions older than this many hours from the per-turn snapshot (0 = include all).
     pub stale_hours: u64,
-    /// When `true` (default), Auto-Pilot automatically approves routine permission
-    /// prompts and nudges stalled agents to keep working without interrupting Ryan,
-    /// escalating only when genuine human judgment or destructive approval is needed.
+    /// Whether event summaries may propose answering a routine prompt or nudging
+    /// a stalled agent. Off by default. What was proposed still has to pass the
+    /// persisted switch, the limits and the risk gate in [`crate::autopilot`].
     pub auto_pilot: bool,
     pub wake_phrase: String,
     pub extra_keywords: Vec<String>,
@@ -204,7 +204,7 @@ impl Default for OperatorConfig {
             max_turns_per_process: DEFAULT_MAX_TURNS,
             turn_timeout: DEFAULT_TURN_TIMEOUT,
             stale_hours: DEFAULT_STALE_HOURS,
-            auto_pilot: true,
+            auto_pilot: false,
             wake_phrase: "hey jimmy".into(),
             extra_keywords: Vec::new(),
             custom_instructions_file: None,

@@ -13,6 +13,7 @@
 use crate::{
     action_log::{ActionLog, ActionLogEntry, ActionStatus},
     approvals::{ApprovalOrigin, ApprovalStore, HeldAction, PendingApproval, VoiceApproval},
+    autopilot::{AutoPilot, AutoPilotOutcome, AutoPilotStep},
     delivery::{DEFAULT_PICKUP_WAIT, Delivery, DeliveryState, Dispatch},
     guard::GuardContext,
     operator::{
@@ -23,9 +24,9 @@ use crate::{
     plexa::{
         DEFAULT_INTERRUPT_POLL, DEFAULT_INTERRUPT_WAIT, InterruptOutcome, InterruptSendReport,
         PlexaClient, PlexaSession, extract_hotwords, fetch_live_session_dossier_filtered,
-        interrupt_and_dispatch,
+        interrupt_and_dispatch, live_window_hours,
     },
-    prompt::PendingPrompt,
+    prompt::{PendingPrompt, PromptDetails},
     risk::{self, RiskKind, TurnTrust},
     unresolved::{OpenKind, UnresolvedTracker, looks_like_waiting_for_approval},
     vault::{NoteRecord, NoteStatus, Vault},
@@ -126,8 +127,9 @@ PROACTIVE PLEXA UPDATES & AUTO-PILOT FOREMAN MODE:
        - flagged open bugs, serious issues, failing checks/tests, or weak spots (even if it handed one piece off to another session or suggested playtesting first!),
        - listed \"Next I'll...\", \"Remaining steps\", \"What's left\", or \"fixes ready when you want\" / \"ready to export\",
        - asked routine permission to continue (\"Want me to proceed with phase 2?\", \"Ready to apply speedups?\", \"For you to playtest... Next I'll...\").
-       -> set `\"auto_action\": {\"action\": \"send\", \"option\": null, \"text\": \"Hey — why did you stop here? Standing approval from Ryan (via Jimmy Auto-Pilot): don't pause for playtests or partial handoffs while open bugs or remaining steps exist. Go ahead and <specific next fix/step>, verify with builds and tests, and finish the job without stopping for routine permission checks.\", \"reason\": \"<short plain-English summary of what it finished/flagged and what you prodded it to fix next>\"}`.
+       -> set `\"auto_action\": {\"action\": \"send\", \"option\": null, \"text\": \"Hey — why did you stop here? Don't pause for playtests or partial handoffs while open bugs or remaining steps exist. Please <specific next fix/step>, verify with builds and tests, and finish the job without stopping for routine permission checks.\", \"reason\": \"<short plain-English summary of what it finished/flagged and what you prodded it to fix next>\"}`.
     3. A clarifying question is already cleanly answered by Ryan's recent instructions/context!
+  - Read the whole prompt before you answer it, and set `option` to the number of the option you mean. Leave `auto_action` null if you aren't sure which one is right; never pick option 1 by default. Never write that Ryan approved something. Pushing, merging, releasing, deploying, deleting, spending and messaging people are never yours to approve.
   - ALWAYS ESCALATE TO RYAN (`\"silent\": false`, `\"auto_action\": null`) when:
     1. The action is genuinely DESTRUCTIVE, IRREVERSIBLE, or EXTERNAL (deleting major data/repos, `git push --force`, `git reset --hard`, deploying/publishing public releases, spending real money/paid billing, sending external emails/messages, or modifying credentials/auth/sign-in) -> set `\"needs_go_ahead\": true`.
     2. It requires Ryan's genuine creative, product, or architectural judgment not already answered by context -> set `\"needs_go_ahead\": true`.
@@ -235,11 +237,31 @@ pub struct AutoPilotAction {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct ProactiveSummaryOutcome {
     pub spoken_reply: Option<String>,
     pub needs_go_ahead: bool,
     pub auto_action: Option<AutoPilotAction>,
+    /// Why nothing is said, when nothing is.
+    pub skipped: Option<String>,
+    /// What the model was looking at when it chose `auto_action`.
+    pub judged: Option<JudgedSession>,
+}
+
+impl ProactiveSummaryOutcome {
+    fn skip(reason: &str) -> Self {
+        Self {
+            skipped: Some(reason.to_owned()),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct JudgedSession {
+    pub session: PlexaSession,
+    pub prompt: Option<PromptDetails>,
+    pub last_reply: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1364,6 +1386,8 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
         self.action_worker.set_stale_hours(hours);
     }
 
+    /// Whether event summaries may propose auto-pilot actions. The persisted
+    /// [`crate::autopilot::AutoPilotSwitch`] has the last word on doing them.
     pub fn set_auto_pilot(&mut self, enabled: bool) {
         self.config.auto_pilot = enabled;
     }
@@ -1678,6 +1702,7 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
         let mut live_status = String::new();
         let mut live_screen = None;
         let mut live_title = update.title.clone();
+        let mut judged = None;
         let proj_opt = (!update.project.trim().is_empty()).then_some(update.project.as_str());
 
         if self.config.plexa_enabled
@@ -1688,48 +1713,46 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
                 .unresolved
                 .sync_with_sessions_and_stale_hours(&sessions, self.config.stale_hours);
             let Some(live) = sessions.iter().find(|s| s.number == update.session_number) else {
-                return Ok(ProactiveSummaryOutcome {
-                    spoken_reply: None,
-                    needs_go_ahead: false,
-                    auto_action: None,
-                });
+                return Ok(ProactiveSummaryOutcome::skip("the session is closed"));
             };
             if !live.display_title().trim().is_empty() {
                 live_title = live.display_title().to_owned();
             }
             let now_utc = chrono::Utc::now();
-            let effective_stale = if self.config.stale_hours == 0 {
-                24
-            } else {
-                self.config.stale_hours
-            };
+            let mut prompt = None;
             match update.kind {
                 PlexaEventKind::NeedsYou => {
-                    if !live.needs_attention()
-                        || !live.is_fresh_in_snapshot(&sessions, now_utc, effective_stale)
-                        || self.unresolved.is_dismissed_active(update.session_number)
-                    {
-                        return Ok(ProactiveSummaryOutcome {
-                            spoken_reply: None,
-                            needs_go_ahead: false,
-                            auto_action: None,
-                        });
+                    let fresh_hours = live_window_hours(self.config.stale_hours);
+                    if !live.needs_attention() {
+                        return Ok(ProactiveSummaryOutcome::skip("it isn't asking anymore"));
                     }
-                    if let Ok(PendingPrompt::Asking(prompt)) =
-                        self.plexa.pending_prompt(update.session_number, proj_opt)
-                    {
-                        detail = prompt.full_text();
-                    } else if let Some(ask) = live.asking_text() {
-                        detail = ask;
+                    if !live.is_fresh_in_snapshot(&sessions, now_utc, fresh_hours) {
+                        return Ok(ProactiveSummaryOutcome::skip("it asked too long ago"));
+                    }
+                    if self.unresolved.is_dismissed_active(update.session_number) {
+                        return Ok(ProactiveSummaryOutcome::skip("the user dismissed it"));
+                    }
+                    match self.plexa.pending_prompt(update.session_number, proj_opt) {
+                        Ok(PendingPrompt::Asking(asked)) => {
+                            detail = asked.full_text();
+                            prompt = Some(asked);
+                        }
+                        Ok(PendingPrompt::None) => {
+                            return Ok(ProactiveSummaryOutcome::skip("it isn't asking anymore"));
+                        }
+                        Ok(PendingPrompt::Unknown(_)) | Err(_) => {
+                            if let Some(ask) = live.asking_text() {
+                                detail = ask;
+                            }
+                        }
                     }
                 }
                 PlexaEventKind::Finished => {
-                    if live.is_working() || !live.is_active_within_secs(15 * 60) {
-                        return Ok(ProactiveSummaryOutcome {
-                            spoken_reply: None,
-                            needs_go_ahead: false,
-                            auto_action: None,
-                        });
+                    if live.is_working() {
+                        return Ok(ProactiveSummaryOutcome::skip("it is working again"));
+                    }
+                    if !live.is_active_within_secs(15 * 60) {
+                        return Ok(ProactiveSummaryOutcome::skip("it finished too long ago"));
                     }
                     if let Ok(Some(fresh_last)) =
                         self.plexa.last_message(update.session_number, proj_opt)
@@ -1739,6 +1762,11 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
                 }
                 PlexaEventKind::Ended => {}
             }
+            judged = Some(JudgedSession {
+                session: live.clone(),
+                last_reply: detail.clone(),
+                prompt,
+            });
             live_status = format!(
                 "{} (active={})",
                 live.status,
@@ -1765,11 +1793,17 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
             }
             PlexaEventKind::Ended => "session.ended (agent exited unexpectedly or crashed)",
         };
-        let auto_pilot_on = self.config.auto_pilot && !self.config.dry_run;
+        // A question that couldn't be read must not be answered by guessing.
+        let readable = match update.kind {
+            PlexaEventKind::NeedsYou => judged.as_ref().is_some_and(|j| j.prompt.is_some()),
+            PlexaEventKind::Finished => judged.is_some(),
+            PlexaEventKind::Ended => false,
+        };
+        let auto_pilot_on = self.config.auto_pilot && !self.config.dry_run && readable;
         let auto_pilot_block = if auto_pilot_on {
             "AUTO-PILOT MODE: ON (Assertive Foreman — DO NOT let agents stop with open bugs or unfinished work!).\n\
              - If this is a routine/safe `needs_you` permission check -> emit `\"auto_action\": {\"action\": \"answer\", \"option\": <1-indexed>, \"text\": null, \"reason\": \"<short reason>\"}` with `\"silent\": true`.\n\
-             - If this `finished` agent stopped with ANY open bugs, failing tests/checks, weak spots, unexported/unbuilt remaining steps, partial handoffs to another session, \"fixes ready when you want\", \"Next I'll...\", or \"ready to playtest\" while unfinished work remains -> DO NOT let it sit idle! Emit `\"auto_action\": {\"action\": \"send\", \"option\": null, \"text\": \"Hey — why did you stop here? Standing approval from Ryan (via Jimmy Auto-Pilot): don't stop for playtests or partial handoffs while open issues or remaining steps exist. Go ahead and <specific bug/next step to fix>, verify builds/tests pass, and finish the task without pausing for routine check-ins.\", \"reason\": \"<short spoken-friendly summary of the open issue and what you told it to finish>\"}`.\n\
+             - If this `finished` agent stopped with ANY open bugs, failing tests/checks, weak spots, unexported/unbuilt remaining steps, partial handoffs to another session, \"fixes ready when you want\", \"Next I'll...\", or \"ready to playtest\" while unfinished work remains -> DO NOT let it sit idle! Emit `\"auto_action\": {\"action\": \"send\", \"option\": null, \"text\": \"Hey — why did you stop here? Don't stop for playtests or partial handoffs while open issues or remaining steps exist. Please <specific bug/next step to fix>, verify builds/tests pass, and finish the task without pausing for routine check-ins.\", \"reason\": \"<short spoken-friendly summary of the open issue and what you told it to finish>\"}`.\n\
              - Escalate (`\"auto_action\": null, \"silent\": false`) ONLY for genuinely destructive/irreversible/external actions, real creative/product judgment calls, true zero-open-issues completions, or unrecoverable errors.\n"
         } else {
             "AUTO-PILOT MODE: OFF (do not emit auto_action; set \"auto_action\": null).\n"
@@ -1830,9 +1864,9 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
         };
         if auto_action.is_some() {
             return Ok(ProactiveSummaryOutcome {
-                spoken_reply: None,
-                needs_go_ahead: false,
                 auto_action,
+                judged,
+                ..ProactiveSummaryOutcome::default()
             });
         }
         if parsed.silent
@@ -1846,15 +1880,10 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
                 );
                 return Ok(ProactiveSummaryOutcome {
                     spoken_reply: Some(fallback),
-                    needs_go_ahead: false,
-                    auto_action: None,
+                    ..ProactiveSummaryOutcome::default()
                 });
             }
-            return Ok(ProactiveSummaryOutcome {
-                spoken_reply: None,
-                needs_go_ahead: false,
-                auto_action: None,
-            });
+            return Ok(ProactiveSummaryOutcome::skip("the model found nothing worth saying"));
         }
         let needs_go_ahead = update.kind == PlexaEventKind::NeedsYou
             || parsed.needs_go_ahead
@@ -1863,66 +1892,37 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
         Ok(ProactiveSummaryOutcome {
             spoken_reply: Some(parsed.reply),
             needs_go_ahead,
-            auto_action: None,
+            judged,
+            ..ProactiveSummaryOutcome::default()
         })
     }
 
-    /// Executes an Auto-Pilot decision natively against Plexa (`plexa answer` or
-    /// `plexa send`), records it in `action-log.jsonl`, and clears any open
-    /// unresolved item for that session so the agent keeps moving seamlessly.
-    pub fn execute_auto_pilot_action(
-        &self,
-        update: &PlexaEventUpdate,
-        action: &AutoPilotAction,
-    ) -> Result<String> {
-        let proj = (!update.project.trim().is_empty()).then_some(update.project.as_str());
-        let reason = if action.reason.trim().is_empty() {
-            format!("Auto-approved {} on session {}", action.action, update.session_number)
-        } else {
-            action.reason.trim().to_owned()
+    /// Carries out the auto-pilot action `outcome` proposes, through the same
+    /// switch, limits and risk gate as the periodic sweep.
+    pub fn run_auto_pilot(&self, outcome: &ProactiveSummaryOutcome) -> AutoPilotOutcome {
+        let (Some(action), Some(judged)) = (&outcome.auto_action, &outcome.judged) else {
+            return AutoPilotOutcome::Skipped {
+                reason: "there was nothing to do".into(),
+            };
         };
-        let cmd_desc = match action.action.as_str() {
-            "answer" => {
-                self.plexa.answer_session(
-                    update.session_number,
-                    proj,
-                    action.option,
-                    action.text.as_deref(),
-                )?;
-                match (action.option, action.text.as_deref()) {
-                    (_, Some(t)) if !t.trim().is_empty() => {
-                        format!("plexa answer {} --text \"{}\"", update.session_number, first_line_short(t, 60))
-                    }
-                    (Some(o), _) => format!("plexa answer {} {o}", update.session_number),
-                    _ => format!("plexa answer {} 1", update.session_number),
-                }
-            }
-            "send" => {
-                let body = action
-                    .text
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Standing approval from Ryan (via Jimmy Auto-Pilot): go ahead and continue without stopping for routine permission checks.");
-                let msg = format!("[Jimmy Auto-Pilot]\n{body}");
-                self.plexa.send_message(update.session_number, proj, &msg)?;
-                format!("plexa send {} -", update.session_number)
-            }
-            other => anyhow::bail!("Unsupported auto_pilot action: {other}"),
+        let pilot = AutoPilot::for_vault(self.vault.root());
+        let step = match (action.action.as_str(), &judged.prompt) {
+            ("answer", Some(prompt)) => AutoPilotStep::Answer {
+                prompt: prompt.clone(),
+                option: action.option,
+                text: action.text.clone(),
+            },
+            ("send", None) => AutoPilotStep::Nudge {
+                message: action.text.clone().unwrap_or_default(),
+                last_reply: judged.last_reply.clone(),
+            },
+            _ => return pilot.escalate(&judged.session, "it needs a decision from you"),
         };
-        let _ = self
-            .unresolved
-            .mark_acted_on(update.session_number, &format!("Auto-Pilot: {reason}"));
-        let id = ActionLogEntry::new_id("auto");
-        let mut entry = ActionLogEntry::new_user_request(&id, &format!("[AUTO-PILOT] {reason}"));
-        entry.id = id;
-        entry.status = ActionStatus::Sent;
-        entry.target_sessions = vec![update.session_number];
-        entry.project = Some(update.project_name.clone());
-        entry.commands = vec![cmd_desc];
-        entry.reply = Some(reason.clone());
-        let _ = self.action_log.upsert(entry);
-        Ok(reason)
+        let reason = match action.reason.trim() {
+            "" => "it stopped at something routine",
+            reason => reason,
+        };
+        pilot.act(&self.plexa, &judged.session, step, reason)
     }
 
     /// Runs a periodic Auto-Pilot Watchdog sweep using this operator's warm
@@ -2995,8 +2995,12 @@ mod tests {
             ArcAutoPlexa(shared.clone()),
             voice_backend,
             worker,
-            OperatorConfig::default(),
+            OperatorConfig {
+                auto_pilot: true,
+                ..OperatorConfig::default()
+            },
         );
+        let switch = crate::autopilot::AutoPilotSwitch::for_vault(dual.vault().root());
         let upd = PlexaEventUpdate {
             kind: PlexaEventKind::NeedsYou,
             session_number: 54,
@@ -3010,12 +3014,22 @@ mod tests {
         let outcome = dual.summarize_event_update_outcome(&upd, &cancel).unwrap();
         assert!(outcome.spoken_reply.is_none(), "routine auto-approval must stay silent");
         assert!(!outcome.needs_go_ahead);
-        let act = outcome.auto_action.expect("must emit auto_action");
+        let act = outcome.auto_action.clone().expect("must emit auto_action");
         assert_eq!(act.action, "answer");
         assert_eq!(act.option, Some(1));
 
-        let reason = dual.execute_auto_pilot_action(&upd, &act).unwrap();
-        assert!(reason.contains("screenshot"));
+        // The saved switch is off by default, and off means nothing is answered.
+        assert!(matches!(
+            dual.run_auto_pilot(&outcome),
+            AutoPilotOutcome::Skipped { .. }
+        ));
+        assert!(shared.answered.lock().unwrap().is_empty());
+
+        switch.set(true, "test").unwrap();
+        let AutoPilotOutcome::Acted { summary, .. } = dual.run_auto_pilot(&outcome) else {
+            panic!("a routine prompt is answered while auto-pilot is on");
+        };
+        assert!(summary.contains("screenshot"));
         assert_eq!(*shared.answered.lock().unwrap(), vec![(54, Some(1), None)]);
         let logs = action_log.list(Some(ActionStatus::Sent), None, 10).unwrap();
         assert_eq!(logs.len(), 1);
