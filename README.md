@@ -206,6 +206,25 @@ Use `jimmy listen --wake-reply=false` to keep wake mode silent. Sidecar, WebSock
 
 The wake phrase is matched anywhere in what Jimmy hears, so “Um, hey Jimmy, …” or a retry right after other speech still wakes it. Words before the phrase are dropped.
 
+## Who Jimmy listens to
+
+`jimmy plaud` listens all day, often next to a speaker that plays its own voice. These are the rules it goes by:
+
+| When | What Jimmy reacts to |
+| --- | --- |
+| Quiet | “Hey Jimmy”, or push-to-talk |
+| Jimmy is talking | Its name alone, “hey Jimmy”, a request to stop (“stop”, “hold on”, “wait a second”), or push-to-talk. Anything else lets it finish. |
+| Right after it answered you | Your next words, without a wake phrase |
+| Right after it told you something unprompted | Its name alone, for 12 seconds. News never opens the microphone by itself. |
+
+With another wake phrase the name is its last word, so `--wake "hey nova"` answers to “Nova”. “Stop” drops what Jimmy was saying. “Hold on” pauses it.
+
+Jimmy also learns the sound of your voice from your own recordings, and then ignores a television or another person when it waits for your answer. Everybody can still wake it with the full phrase. The voice profile is one file next to your notes, it never leaves the computer, and nothing else uses it. `jimmy voice status` shows it, `jimmy voice learn` learns it again, `jimmy voice forget` deletes it, and `--no-voice-match` turns this off. The model is [WeSpeaker](https://github.com/wenet-e2e/wespeaker) CAM++, trained on VoxCeleb and licensed under CC BY 4.0. Jimmy fetches it (29 MB) the first time.
+
+When Jimmy did not react, or stopped by itself, its log says why: `journalctl --user -u jimmy-plaud | grep -E 'did not wake|ignored|interrupted by'`.
+
+A host with its own updates can send `speak.announce` to get the same behavior. It is refused with a cancelled `speak.end` while the user is talking.
+
 ## Playback on your speakers
 
 `jimmy talk`, `jimmy pipe` and `jimmy say` play through the default output device. Phonon makes speech at roughly the speed it is spoken, and slower on a busy machine, so Jimmy does not play each sample the moment it exists:
@@ -310,6 +329,7 @@ The server sends `session.ready` with `protocol: 1`. WebSocket input audio is ra
 {"type":"session.configure","mode":"wake","wake":"hey jimmy"}
 {"type":"speak.append","text":"The weather is clear."}
 {"type":"speak.flush"}
+{"type":"speak.announce","text":"Your build finished."}
 {"type":"speak.stop","turn":1}
 {"type":"cue.play","id":"chime"}
 {"type":"cancel","turn":1}
