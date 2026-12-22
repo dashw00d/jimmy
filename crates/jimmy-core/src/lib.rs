@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 use text::Chunker;
 
 use echo::{
-    combined_spoken_text, echo_overlap_percent, is_echo_of_spoken, strip_leading_echo_prefix,
+    combined_spoken_text, echo_overlap_percent, is_late_echo, strip_leading_echo_prefix,
 };
 use voice::excerpt;
 use wake::{
@@ -1954,12 +1954,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             .map(|word| normalized(&word.text))
             .filter(|word| !word.is_empty())
             .collect();
-        let echo = match rest.len() {
-            0..=4 => is_echo_of_spoken(&rest, &self.recent_spoken_text),
-            5..=16 => echo_overlap_percent(&rest, &self.recent_spoken_text) >= 60,
-            _ => false,
-        };
-        if echo {
+        if is_late_echo(&rest, &self.recent_spoken_text) {
             self.notes.push_back(Note::Ignored {
                 why: "sounded like Jimmy's own speech",
                 heard: excerpt(transcript),

@@ -26,6 +26,7 @@ use std::{
 
 const LINES: &[&str] = &[
     "Hey, I'm Jimmy. I'm connected to Plexa. Say hey Jimmy anytime.",
+    "That would have session 21 push code and deploy. I need your confirmation for that. Say my name with it.",
     "Plexa session 30 keeps crashing and wants your go-ahead to pull, fix it, push to main, and deploy.",
     "Session 82 finished the weapon visualizer. All one hundred fourteen tests pass, and it stopped the old server.",
     "Queued that for session 81 to run phases one through three in parallel, and to go ahead and add all the props.",
@@ -125,7 +126,7 @@ impl Rig {
             .and_then(|data| fs::read_to_string(data.join("lines.txt")).ok())
             .map_or_else(
                 || LINES.iter().map(|&line| line.to_owned()).collect(),
-                |text| [LINES[0]; 8].into_iter().chain(text.lines()).map(str::to_owned).collect(),
+                |text| [LINES[0], LINES[1]].repeat(4).into_iter().chain(text.lines()).map(str::to_owned).collect(),
             )
     }
 

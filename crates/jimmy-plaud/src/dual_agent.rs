@@ -2586,7 +2586,7 @@ mod tests {
         assert!(held.should_speak && held.needs_user);
         assert!(held.summary.contains("push code and deploy"), "{}", held.summary);
 
-        assert!(say("yes, go ahead", TurnTrust::Deliberate).spoken_reply.contains("actual word"));
+        assert!(say("yes, go ahead", TurnTrust::Deliberate).spoken_reply.contains("yes isn't enough"));
         // The right word, but maybe from the TV.
         assert!(say("confirm", TurnTrust::Ambient).spoken_reply.contains("my name"));
         assert!(plexa.state().sent.is_empty());

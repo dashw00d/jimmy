@@ -268,7 +268,7 @@ impl PendingApproval {
             ApprovalOrigin::AutoPilot => " Auto-pilot leaves that to you.",
             _ => "",
         };
-        format!("{}{who} I need your confirmation first.", self.description)
+        format!("{}{who} I need your confirmation for that. Say my name with it.", self.description)
     }
 
     fn is_open(&self, now: DateTime<Utc>) -> bool {
@@ -454,10 +454,10 @@ impl ApprovalStore {
                 ("Okay, I won't do that.".into(), true)
             }
             VoiceApproval::NeedsConfirmWord => (
-                "A plain yes isn't enough for this one. I need the actual word, confirmed or denied.".into(),
+                "A yes isn't enough for this one. I need your confirmation. Say my name with it.".into(),
                 false,
             ),
-            VoiceApproval::NeedsName => ("If that was for me, say my name first.".into(), false),
+            VoiceApproval::NeedsName => ("If that was for me, say it again with my name.".into(), false),
             VoiceApproval::Ambiguous => {
                 let waiting: Vec<String> =
                     self.pending()?.into_iter().map(|a| a.description).collect();
@@ -1106,14 +1106,21 @@ mod tests {
         let (_dir, store, plexa) = setup();
         for message in ["push to main", "deploy it", "delete the backups folder", "merge the PR"] {
             let approval = held(&store, &plexa, 30, message);
-            let asked = approval.ask();
-            let words: Vec<&str> = asked.split_whitespace().collect();
-            // The microphone may catch any stretch of it.
-            for from in 0..words.len() {
-                for to in from + 1..=words.len() {
-                    let heard = words[from..to].join(" ");
-                    let read = store.resolve_voice(&heard, Deliberate).unwrap();
-                    assert!(!matches!(read, VoiceApproval::Approve(_)), "{heard}");
+            let reply = |read| store.reply_to(&read).unwrap().unwrap().0;
+            for asked in [
+                approval.ask(),
+                reply(VoiceApproval::NeedsConfirmWord),
+                reply(VoiceApproval::NeedsName),
+                reply(VoiceApproval::Ambiguous),
+            ] {
+                let words: Vec<&str> = asked.split_whitespace().collect();
+                // The microphone may catch any stretch of it.
+                for from in 0..words.len() {
+                    for to in from + 1..=words.len() {
+                        let heard = words[from..to].join(" ");
+                        let read = store.resolve_voice(&heard, Deliberate).unwrap();
+                        assert!(!matches!(read, VoiceApproval::Approve(_)), "{heard}");
+                    }
                 }
             }
             store.deny(&approval.id).unwrap();

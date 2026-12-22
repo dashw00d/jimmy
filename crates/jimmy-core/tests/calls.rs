@@ -396,6 +396,27 @@ fn another_voice_that_only_sounded_like_the_wake_phrase_gets_no_answer() {
 }
 
 #[test]
+fn a_short_answer_may_repeat_what_jimmy_said() {
+    // No voice is known here, so the words are all there is to go by.
+    fn answer(said: &str, heard: &'static str) -> String {
+        let mut words = Dictionary::new();
+        let audio = words.say(heard);
+        let mut session = words.session(hands_free());
+        reply(&mut session, said);
+        finish(&mut session);
+        session.push_audio(&audio);
+        session.push_audio(&quiet(4_100));
+        finals(&events(&mut session)).join("|")
+    }
+    let ask = "That would push code and deploy. I need your confirmation for that. Say my name with it.";
+    assert_eq!(answer(ask, "confirm"), "confirm");
+    assert_eq!(answer(ask, "push it"), "push it");
+    // The end of the reply, still coming out of a slow speaker.
+    assert_eq!(answer(ask, "with it"), "");
+    assert_eq!(answer(ask, "say my name with it"), "");
+}
+
+#[test]
 fn a_different_name_works_the_same_way() {
     let mut words = Dictionary::new();
     let jimmy = words.say("Jimmy, stand by");

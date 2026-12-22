@@ -299,6 +299,34 @@ pub(crate) fn echo_overlap_percent(heard: &[String], spoken_text: &str) -> usize
     (overlap * 100) / heard.len()
 }
 
+/// The end of `text`, `count` words long.
+fn last_words(text: &str, count: usize) -> &str {
+    let starts = text
+        .split_whitespace()
+        .map(|word| word.as_ptr() as usize - text.as_ptr() as usize);
+    let starts: Vec<usize> = starts.collect();
+    let first = starts.len().saturating_sub(count);
+    starts.get(first).map_or("", |&start| &text[start..])
+}
+
+/// Whether words that began after a reply ended are the last of it, still
+/// coming out of a slow speaker. Those are its last two seconds or so. An
+/// answer may well repeat something Jimmy said before that.
+pub(crate) fn is_late_echo(heard: &[String], spoken_text: &str) -> bool {
+    match heard.len() {
+        0..=4 => {
+            let end = last_words(spoken_text, 7);
+            let spoken = expand_spoken_tokens(end);
+            let mut content = heard.iter().filter(|word| !is_echo_stopword(word)).peekable();
+            // Only "it" in common, as in "push it", proves nothing.
+            is_echo_of_spoken(heard, end)
+                && (content.peek().is_none() || content.any(|word| word_matches_spoken(word, &spoken)))
+        }
+        count @ 5..=16 => echo_overlap_percent(heard, last_words(spoken_text, count * 2)) >= 60,
+        _ => false,
+    }
+}
+
 pub(crate) fn is_echo_of_spoken(heard: &[String], spoken_text: &str) -> bool {
     if heard.is_empty() || spoken_text.is_empty() {
         return false;

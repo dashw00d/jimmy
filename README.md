@@ -60,7 +60,7 @@ jimmy app
 
 This opens one window for all of your agent sessions. While `jimmy plaud` runs, the window, your voice and `jimmy chat` in a terminal are the same Jimmy with the same conversation. Without it, `jimmy app` starts a Jimmy that only reads and writes, and the voice daemon takes over the open window when it starts.
 
-- **Needs you** collects every question, plan and permission prompt your sessions are waiting on, with buttons to answer them in place.
+- **Needs you** collects every question, plan and permission prompt your sessions are waiting on, with buttons to answer them in place. A card says so when a yes would push, deploy, delete or the like.
 - **Sessions** are listed by project with what each is doing. Open one to read its conversation, watch its screen, or see the files it changed.
 - **Messages to a session** go straight to it. No assistant reads or rewords them, and the app shows whether the session has the message or it is still queued. *Interrupt and send* stops the current turn first.
 - **Messages to Jimmy** are for questions and work across sessions, like speaking to it.
@@ -243,6 +243,18 @@ Jimmy also learns the sound of your voice from your own recordings, and then ign
 When Jimmy did not react, or stopped by itself, its log says why: `journalctl --user -u jimmy-plaud | grep -E 'did not wake|ignored|interrupted by'`.
 
 A host with its own updates can send `speak.announce` to get the same behavior. It is refused with a cancelled `speak.end` while the user is talking.
+
+## What Jimmy asks you first
+
+Some things can't be undone: a push, a merge, a release, a deploy, deleting, throwing away work, closing sessions, spending money, using credentials, and messages other people will read. Jimmy checks for these in code, on everything it sends to a session, every prompt it answers and every command it runs. It doesn't leave that to a model's judgment.
+
+- It goes ahead when you named the thing yourself: “Jimmy, tell session five to push”. Approving “push” does not approve “deploy”.
+- Otherwise it holds the action and tells you what it would do. Say **“Jimmy, confirm”**, or use the card in the companion app. A plain “yes” is not enough, and neither is a voice it can't place. “Never mind” drops it, and after 10 minutes it lapses.
+- `jimmy notes approvals` lists what is being held.
+
+Auto-pilot answers routine prompts and nudges agents that stop early. It is off until you turn it on, stays the way you left it after a restart, and leaves everything above to you.
+
+This prevents mistakes. It is not a sandbox: Claude Code and Antigravity run each command past Jimmy first, but Codex and OpenCode have no such hook, so a command they start by its full path isn't checked. Agents you talk to directly in Plexa follow their own permission settings.
 
 ## Playback on your speakers
 
