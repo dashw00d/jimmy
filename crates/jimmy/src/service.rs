@@ -431,7 +431,12 @@ WantedBy={wanted_by}
 
 #[cfg(target_os = "linux")]
 fn render_watchdog_service(bin: &Path, path_env: &str) -> String {
-    let exec = format!("{} watchdog", systemd_quote(&bin.display().to_string()));
+    // Only the running Jimmy sweeps, so his on/off switch and limits apply. The
+    // dash keeps the unit from counting as failed while he isn't running.
+    let exec = format!(
+        "-{} watchdog --daemon-only",
+        systemd_quote(&bin.display().to_string())
+    );
     format!(
         "\
 [Unit]
@@ -519,7 +524,7 @@ mod tests {
             "/home/ryan/.local/bin:/usr/bin",
         );
         assert!(wd_svc.contains("Type=oneshot"));
-        assert!(wd_svc.contains("ExecStart=/home/ryan/.local/bin/jimmy watchdog"));
+        assert!(wd_svc.contains("ExecStart=-/home/ryan/.local/bin/jimmy watchdog --daemon-only\n"));
         let wd_timer = render_watchdog_timer(5);
         assert!(wd_timer.contains("OnUnitActiveSec=5min"));
         assert!(wd_timer.contains("Persistent=false"));

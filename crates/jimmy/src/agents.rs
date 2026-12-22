@@ -97,6 +97,8 @@ pub struct Prompt {
     pub current: usize,
     /// Why the last answer didn't take, when it didn't.
     pub problem: Option<String>,
+    /// What saying yes would do that can't be taken back, like "push code".
+    pub risk: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -448,6 +450,12 @@ fn parse_prompt(value: &Value) -> Option<Prompt> {
     } else {
         text(&subject["Text"]["text"]).map(|text| Subject::Text { text })
     };
+    let risk = match &subject {
+        Some(Subject::Command { command, .. }) => {
+            crate::board::risk_label(&jimmy_plaud::risk::assess_command(command).kinds())
+        }
+        _ => None,
+    };
     let questions = value["questions"]
         .as_array()
         .into_iter()
@@ -486,6 +494,7 @@ fn parse_prompt(value: &Value) -> Option<Prompt> {
         questions,
         current: value["current"].as_u64().unwrap_or(0) as usize,
         problem: text(&value["busy"]["Failed"]),
+        risk,
     })
 }
 

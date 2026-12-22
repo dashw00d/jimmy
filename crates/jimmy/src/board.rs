@@ -10,11 +10,13 @@ use crate::{
     hub::{Hub, Kind},
 };
 use anyhow::{Context, Result, bail};
-use jimmy_plaud::{PlexaClient, UnresolvedTracker};
+use jimmy_plaud::{
+    ApprovalStore, Dispatch, PendingApproval, PlexaClient, RiskKind, UnresolvedTracker,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -29,6 +31,8 @@ const SAFETY_REFRESH: Duration = Duration::from_secs(60);
 /// Plexa can say an agent needs its person a moment before the question is
 /// readable, so an empty first look isn't the answer yet.
 const PROMPT_TRIES: u32 = 4;
+/// How long a click waits to hear that the session took the message.
+const PICK_UP_WAIT: Duration = Duration::from_secs(4);
 const PROMPT_RETRY: Duration = Duration::from_millis(1_200);
 
 /// Something Jimmy wants to do, or thinks a session is waiting to hear, that
@@ -41,10 +45,18 @@ pub struct HeldAction {
     pub title: String,
     /// All of what's being decided, never shortened.
     pub detail: String,
+    /// `detail` is what will be sent or run, to the letter.
+    pub exact: bool,
+    /// What it would do that can't be taken back, like "push code".
+    pub risk: Option<String>,
     /// What the two buttons really do.
     pub approve_label: String,
     pub deny_label: String,
     pub created_at: String,
+    /// It's about the question the session itself is showing, which has a card
+    /// of its own.
+    #[serde(skip)]
+    pub about_prompt: bool,
 }
 
 /// Where held actions are kept and decided. The app needs nothing else from
@@ -91,6 +103,9 @@ impl<P: PlexaClient + 'static> Approvals for GoAheads<P> {
             // A live prompt is shown from the session itself, with its options.
             .filter(|i| !i.from_needs_you)
             .map(|i| HeldAction {
+                exact: false,
+                risk: risk_label(&jimmy_plaud::risk::assess(&i.summary).kinds()),
+                about_prompt: true,
                 id: i.id,
                 session: Some(i.session_number),
                 project: i.project,
@@ -119,14 +134,19 @@ impl<P: PlexaClient + 'static> Approvals for GoAheads<P> {
         if self.dry_run {
             bail!("Dry run is on, so nothing was sent.");
         }
+        if !item.session_key.is_empty() && live.stable_key() != item.session_key {
+            bail!("Session {number} is a different session now, so nothing was sent.");
+        }
         let project = live.project_path();
-        self.plexa.send_message(
-            number,
-            (!project.is_empty()).then_some(project),
-            "Yes, go ahead.",
-        )?;
+        let project = (!project.is_empty()).then_some(project);
+        let mut sent = Dispatch::send(&self.plexa, number, project, "Yes, go ahead.")?;
         self.tracker.mark_acted_on(number, "approved in the app")?;
-        Ok(format!("Told #{number} to go ahead."))
+        let delivery = sent.settle(&self.plexa, PICK_UP_WAIT);
+        Ok(if delivery.is_picked_up() {
+            format!("Told #{number} to go ahead.")
+        } else {
+            delivery.spoken(number)
+        })
     }
 
     fn deny(&self, id: &str) -> Result<String> {
@@ -135,6 +155,93 @@ impl<P: PlexaClient + 'static> Approvals for GoAheads<P> {
             .dismiss(item.session_number, "dismissed in the app")?;
         Ok(format!("Dismissed #{}.", item.session_number))
     }
+}
+
+/// Everything that waits for the user's yes: what Jimmy itself holds back
+/// because it can't be undone, and the sessions that asked for a go-ahead.
+pub struct Decisions<P> {
+    held: ApprovalStore,
+    go_aheads: GoAheads<P>,
+}
+
+impl<P: PlexaClient> Decisions<P> {
+    pub fn new(vault: &Path, plexa: P, dry_run: bool) -> Self {
+        Self {
+            held: ApprovalStore::for_vault(vault),
+            go_aheads: GoAheads::new(vault, plexa, dry_run),
+        }
+    }
+
+    fn holds(&self, id: &str) -> Result<bool> {
+        Ok(self.held.get(id)?.is_some())
+    }
+}
+
+impl<P: PlexaClient + 'static> Approvals for Decisions<P> {
+    fn pending(&self) -> Vec<HeldAction> {
+        let held = self.held.pending().unwrap_or_default();
+        // Auto-pilot also lists the session whose go-ahead it holds back.
+        let covered: HashSet<u32> = held.iter().filter_map(|a| a.action.session()).collect();
+        let mut all: Vec<HeldAction> = held.into_iter().filter_map(card).collect();
+        let go_aheads = self.go_aheads.pending().into_iter();
+        all.extend(go_aheads.filter(|a| a.session.is_none_or(|n| !covered.contains(&n))));
+        all
+    }
+
+    fn approve(&self, id: &str) -> Result<String> {
+        if !self.holds(id)? {
+            return self.go_aheads.approve(id);
+        }
+        if self.go_aheads.dry_run {
+            bail!("Dry run is on, so nothing was done.");
+        }
+        let done = self.held.approve(id, &self.go_aheads.plexa)?;
+        if done.failed {
+            bail!(done.spoken);
+        }
+        Ok(done.spoken)
+    }
+
+    fn deny(&self, id: &str) -> Result<String> {
+        if !self.holds(id)? {
+            return self.go_aheads.deny(id);
+        }
+        self.held.deny(id)?;
+        Ok("Okay, that won't happen.".into())
+    }
+}
+
+/// How the app shows an action Jimmy holds back.
+fn card(held: PendingApproval) -> Option<HeldAction> {
+    use jimmy_plaud::HeldAction as Action;
+    let (title, approve_label, project) = match &held.action {
+        Action::Send { project, .. } => ("Send this message?", "Send it", project.as_deref()),
+        Action::Task { task } => ("Go ahead with this?", "Go ahead", task.project.as_deref()),
+        Action::Command { cwd, .. } | Action::Shell { cwd, .. } => {
+            ("Run this command?", "Run it", cwd.to_str())
+        }
+        // The session's own question is there to be answered directly, and
+        // when it's gone there is nothing left to approve.
+        Action::Answer { .. } => return None,
+    };
+    let project = project.unwrap_or_default().trim_end_matches('/');
+    Some(HeldAction {
+        session: held.action.session(),
+        project: project.rsplit('/').next().unwrap_or_default().to_owned(),
+        title: title.into(),
+        exact: true,
+        risk: risk_label(&held.risks),
+        approve_label: approve_label.into(),
+        deny_label: "Don't".into(),
+        created_at: held.created_at.to_rfc3339(),
+        about_prompt: false,
+        id: held.id,
+        detail: held.detail,
+    })
+}
+
+pub fn risk_label(kinds: &BTreeSet<RiskKind>) -> Option<String> {
+    (!kinds.is_empty()).then(|| jimmy_plaud::risk::spoken_kinds(kinds))
 }
 
 /// What's known of a session's prompt.
@@ -565,7 +672,7 @@ impl Board {
                 .session
                 .and_then(|n| state.sessions.values().find(|s| s.number == Some(n)));
             // A session with a live prompt is already listed once.
-            if session.is_some_and(AgentSession::needs_you) {
+            if action.about_prompt && session.is_some_and(AgentSession::needs_you) {
                 continue;
             }
             items.push(json!({
@@ -594,7 +701,7 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jimmy_plaud::PlexaSession;
+    use jimmy_plaud::{OpenKind, PlexaSession};
 
     #[derive(Clone, Default)]
     struct FakePlexa {
@@ -618,12 +725,17 @@ mod tests {
     /// Session 7 of `widgets` wants a go-ahead, and `live` is what runs now.
     fn store(live: &str, dry_run: bool) -> (GoAheads<FakePlexa>, FakePlexa, tempfile::TempDir) {
         let vault = tempfile::tempdir().unwrap();
+        let session = |key: &str, project: &str| -> PlexaSession {
+            let project = format!("/work/{project}");
+            let session = json!({"number": 7, "key": key, "project": project, "title": "Release"});
+            serde_json::from_value(session).unwrap()
+        };
+        let asked = session("k-widgets", "widgets");
         UnresolvedTracker::for_vault(vault.path())
-            .record_open(7, "widgets", "Release", "Wants to publish it.")
+            .record_open_for(&asked, "Wants to publish it.", OpenKind::Finished)
             .unwrap();
-        let session = json!({"number": 7, "project": format!("/work/{live}")});
         let plexa = FakePlexa {
-            sessions: vec![serde_json::from_value(session).unwrap()],
+            sessions: vec![session(&format!("k-{live}"), live)],
             ..FakePlexa::default()
         };
         (
@@ -664,6 +776,57 @@ mod tests {
         store.deny(&store.pending()[0].id).unwrap();
         assert!(store.pending().is_empty());
         assert!(plexa.sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_jimmy_holds_back_waits_for_a_click() {
+        use jimmy_plaud::{ApprovalOrigin, HeldAction as Action};
+        for dry_run in [false, true] {
+            let (go_aheads, plexa, vault) = store("widgets", dry_run);
+            let held = ApprovalStore::for_vault(vault.path());
+            let decisions = Decisions {
+                held: held.clone(),
+                go_aheads,
+            };
+            assert_eq!(decisions.pending().len(), 1, "the session's own request");
+            let hold = |message: &str| {
+                let action = Action::Send {
+                    session: 7,
+                    session_key: "k-widgets".into(),
+                    project: Some("/work/widgets".into()),
+                    message: message.into(),
+                    interrupt: false,
+                    replace_queued: false,
+                };
+                let risks = action.assess().kinds();
+                held.hold(action, risks, ApprovalOrigin::User, None).unwrap()
+            };
+            hold("Push it to **main** and deploy");
+            // One card for the session, and it says what is at stake.
+            let [card] = &decisions.pending()[..] else {
+                panic!("{:?}", decisions.pending());
+            };
+            assert_eq!(card.detail, "Push it to **main** and deploy");
+            assert_eq!(card.project, "widgets");
+            assert!(card.exact && !card.about_prompt);
+            assert_eq!(card.risk.as_deref(), Some("push code and deploy"));
+
+            let done = decisions.approve(&card.id);
+            let sent = plexa.sent.lock().unwrap().clone();
+            if dry_run {
+                assert!(done.is_err() && sent.is_empty());
+                assert_eq!(held.pending().unwrap().len(), 1, "it still waits");
+                continue;
+            }
+            done.unwrap();
+            assert_eq!(sent, [(7, "Push it to **main** and deploy".to_owned())]);
+            assert!(decisions.approve(&card.id).is_err(), "only once");
+
+            let second = hold("Delete the branch");
+            decisions.deny(&second.id).unwrap();
+            assert!(decisions.approve(&second.id).is_err());
+            assert_eq!(plexa.sent.lock().unwrap().len(), 1);
+        }
     }
 
     #[cfg(unix)]

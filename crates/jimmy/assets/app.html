@@ -114,6 +114,7 @@ a { color: var(--accent); }
 .reply { display: flex; gap: 8px; }
 .reply input { flex: 1; min-width: 0; }
 .problem { color: var(--bad); overflow-wrap: anywhere; }
+.risk { justify-self: start; align-self: flex-start; padding: 2px 8px; border-radius: 6px; background: var(--bad-soft); color: var(--bad); font-weight: 600; }
 pre { font: 12.5px/1.55 var(--mono); background: var(--sunk); border-radius: 7px; padding: 9px 11px; margin: 0; overflow-x: auto; }
 pre.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
 
@@ -840,7 +841,7 @@ function promptCard(item) {
     node.append(problem);
     return node;
   }
-  node.append(...[subjectOf(prompt.subject)].flat().filter(Boolean));
+  node.append(...[riskOf(prompt.risk), subjectOf(prompt.subject)].flat().filter(Boolean));
   if (prompt.problem) node.append(el('div', { class: 'problem' }, prompt.problem));
   const answer = (given) => act(() => api(sessionPath(s.id, 'answer'), { prompt: prompt.id, ...given }));
 
@@ -890,13 +891,18 @@ function promptCard(item) {
   return node;
 }
 
+function riskOf(risk) {
+  return risk && el('div', { class: 'risk' }, `This would ${risk}.`);
+}
+
 function heldCard(item) {
   const a = item.action;
   const { node, act, problem } = cardFrame(item, a.title && a.title !== item.session?.title ? a.title : 'Waiting for your go-ahead', a.created_at);
-  const text = markdown(a.detail);
+  // What will run is shown to the letter. Markdown could hide some of it.
+  const text = a.exact ? el('pre', { class: 'wrap', tabindex: '0', 'aria-label': 'In full' }, a.detail) : markdown(a.detail);
   text.classList.add('body');
   const decide = (approve) => act(() => api(`/api/approvals/${encodeURIComponent(a.id)}`, { approve }));
-  node.append(text, el('div', { class: 'choices' },
+  node.append(...[riskOf(a.risk), text].filter(Boolean), el('div', { class: 'choices' },
     el('button', { class: 'primary', onclick: () => decide(true) }, a.approve_label),
     el('button', { onclick: () => decide(false) }, a.deny_label)));
   if (item.session?.can_message) {

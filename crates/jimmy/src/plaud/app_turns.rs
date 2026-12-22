@@ -12,13 +12,13 @@ use crate::{
     agents::PlexaSource,
     app::{self, Claim},
     app_server::{AppServer, BrowserVoice, Config},
-    board::{Approvals, Board, GoAheads},
+    board::{Approvals, Board, Decisions},
     hotkey::ControlAction,
     hub::{Entry, EntrySession, Hub, HubCommand, Kind, Source, StatusHandle, TurnState},
     tray::TrayCommand,
 };
 use jimmy_plaud::{
-    ActionTask, ActionTaskResult, CliPlexaClient, PlexaEventKind, PlexaEventUpdate,
+    ActionTask, ActionTaskResult, CliPlexaClient, PlexaEventKind, PlexaEventUpdate, TurnTrust,
     UnresolvedTracker,
 };
 use std::{
@@ -175,7 +175,7 @@ impl Host {
 /// The store behind every approve and deny click in the app. This is the only
 /// place that picks it, so another store is connected here.
 fn approvals(vault: &Path, plexa: String, dry_run: bool) -> Arc<dyn Approvals> {
-    Arc::new(GoAheads::new(vault, CliPlexaClient::new(plexa), dry_run))
+    Arc::new(Decisions::new(vault, CliPlexaClient::new(plexa), dry_run))
 }
 
 pub(super) fn serve(claimed: Claimed, hub: Hub, brain: &PlaudBrain, dry_run: bool) -> Serving {
@@ -539,7 +539,8 @@ pub(super) fn run(
     let set_active = |next| *active.lock().unwrap_or_else(|e| e.into_inner()) = next;
     set_active(Some((CancelKind::UserTurn, cancel.clone())));
     // The same turn as a spoken one, only silent: nothing goes to the speaker.
-    let result = handle_turn(brain, 0, None, &text, false, &cancel, true, json, &|_| {});
+    let trust = TurnTrust::Deliberate;
+    let result = handle_turn(brain, 0, None, &text, trust, false, &cancel, true, json, &|_| {});
     set_active(None);
     done.touched.extend(&result.touched);
     match take_reply(&result, source) {

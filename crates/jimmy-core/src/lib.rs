@@ -1756,12 +1756,23 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             None => Speaker::Unsure,
         };
         let mut late_call = None;
+        let mut misheard = None;
         let result = transcribe_chunked(
             &mut self.stt,
             &utterance.audio[..kept],
             &self.settings.recognition,
         )
         .map(|mut transcript| {
+            // The first second of "she yearned to see her" can sound like "hey
+            // Jimmy". Someone else's words need the name in the whole of it.
+            if utterance.wake_match.is_some()
+                && speaker.is_other()
+                && !mentions_name(&word_list(&transcript), &self.settings.wake)
+            {
+                misheard = Some(excerpt(&transcript));
+                transcript.words.clear();
+                return transcript;
+            }
             let mut words = utterance.command_words(&transcript);
             if utterance.followup_turn
                 && utterance.wake_match.is_none()
@@ -1786,6 +1797,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         });
         let wake = utterance.wake_match.is_some();
         let bare_wake = wake
+            && misheard.is_none()
             && endpoint
             && result
                 .as_ref()
@@ -1834,6 +1846,12 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
                 return;
             }
         };
+        if let Some(heard) = misheard {
+            self.notes.push_back(Note::Ignored {
+                why: "not your voice, and no name when read again",
+                heard,
+            });
+        }
         if utterance.source == TurnSource::FollowUp
             && utterance.followup_turn
             && !transcript.words.is_empty()

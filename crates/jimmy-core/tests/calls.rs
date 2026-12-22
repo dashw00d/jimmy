@@ -152,7 +152,7 @@ fn events(session: &mut Session<impl Stt, Voice, Sound>) -> Vec<ServerEvent> {
     std::iter::from_fn(|| session.poll()).collect()
 }
 
-fn notes(session: &mut Test) -> Vec<Note> {
+fn notes(session: &mut Session<impl Stt, Voice, Sound>) -> Vec<Note> {
     std::iter::from_fn(|| session.take_note()).collect()
 }
 
@@ -323,16 +323,18 @@ fn everything_works_without_echo_cancellation_too() {
     assert_eq!(events(&mut session).len(), 0);
 }
 
-/// Hears a stop at first and something else when it reads the turn again.
+/// Hears one thing at first and another when it reads the turn again.
 struct Misreads {
-    first: bool,
+    first: Option<&'static str>,
     then: &'static str,
 }
 
 impl Stt for Misreads {
     fn transcribe(&mut self, _: &[i16], _: &Recognition) -> Result<Transcript, String> {
-        let first = std::mem::replace(&mut self.first, false);
-        let words = if first { "Stop talking." } else { self.then }
+        let words = self
+            .first
+            .take()
+            .unwrap_or(self.then)
             .split_whitespace()
             .enumerate()
             .map(|(index, word)| Word {
@@ -361,13 +363,36 @@ fn a_stop_stays_a_stop_when_it_is_read_again() {
         ("Stop talking and tell me about session five", "Stop talking and tell me about session five"),
         ("ask the other agent for its test results", "ask the other agent for its test results"),
     ] {
-        let reader = Misreads { first: true, then };
+        let first = Some("Stop talking.");
+        let reader = Misreads { first, then };
         let mut session = Session::with_vad(reader, Voice, Sound, hands_free());
         reply(&mut session, UPDATE);
         session.push_audio(&[7; 9_600]);
         session.push_audio(&quiet(1_100));
         assert_eq!(finals(&events(&mut session)), [final_text], "{then}");
     }
+}
+
+#[test]
+fn another_voice_that_only_sounded_like_the_wake_phrase_gets_no_answer() {
+    let read = |then, sample: i16| {
+        let first = Some("Hey Jimmy.");
+        let reader = Misreads { first, then };
+        let mut session = Session::with_vad(reader, Voice, Sound, hands_free());
+        session.set_voice_match(Some(Box::new(Knows)));
+        session.push_audio(&vec![sample; 32_000]);
+        session.push_audio(&quiet(4_100));
+        let heard = finals(&events(&mut session)).join("|");
+        (heard, notes(&mut session))
+    };
+    // This really happened, with an audiobook.
+    let audiobook = "She yearned to see her mother again";
+    let (heard, notes) = read(audiobook, OTHERS + 1);
+    assert_eq!(heard, "");
+    assert!(notes.iter().any(|note| matches!(note, Note::Ignored { .. })));
+    // A guest who does say it is answered, and so is the user who mumbles.
+    assert_eq!(read("Hey Jimmy, what's new", OTHERS + 1).0, "what's new");
+    assert_ne!(read("Hey gimme the news today", 7).0, "");
 }
 
 #[test]
