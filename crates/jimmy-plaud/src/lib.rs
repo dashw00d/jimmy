@@ -1,12 +1,16 @@
 //! Local Plaud voice-note vault, multi-backend voice operator, and smart router for Jimmy.
 pub mod action_log;
 pub mod backends;
+pub mod delivery;
 pub mod dual_agent;
 pub mod meeting;
 pub mod operator;
 pub mod plexa;
+pub mod prompt;
 pub mod risk;
 pub mod router;
+#[cfg(test)]
+pub(crate) mod testkit;
 pub mod unresolved;
 pub mod vault;
 pub mod watchdog;
@@ -16,6 +20,10 @@ pub use backends::{
     BackendKind, BackendRole, BackendSpec, ClaudeOperatorBackend, CodexOperatorBackend,
     DetectedBackend, DetectedEnvironment, MissingCliBackend, OpenCodeOperatorBackend,
     build_operator_backend, find_cli_program,
+};
+pub use delivery::{
+    Delivery, DeliveryState, Dispatch, LastTurn, PromptWatch, ReceiptState, SendReceipt, StuckSession,
+    find_stuck_sessions, stuck_reason,
 };
 pub use dual_agent::{
     ACTION_AGENT_INSTRUCTIONS, ActionTask, ActionTaskResult, ActionWorkerHandle, AutoPilotAction,
@@ -39,8 +47,9 @@ pub use plexa::{
     InterruptSendReport, PlexaClient, PlexaSession, clean_screen_tail, extract_hotwords,
     fetch_live_session_dossier, fetch_live_session_dossier_filtered, format_delivery_message,
     format_filtered_session_index, format_filtered_session_index_now, format_session_index,
-    interrupt_and_send_with_retry,
+    interrupt_and_dispatch, interrupt_and_send_with_retry,
 };
+pub use prompt::{PendingPrompt, PromptDetails, PromptOption, PromptQuestion};
 pub use risk::{RiskAssessment, RiskHit, RiskKind};
 pub use router::{
     AgyRouter, DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_ROUTER_MODEL, PlaudConfig, PlaudEngine,

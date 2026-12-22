@@ -12,16 +12,18 @@
 //!    alerts to the Voice side.
 use crate::{
     action_log::{ActionLog, ActionLogEntry, ActionStatus},
+    delivery::{DEFAULT_PICKUP_WAIT, Delivery, DeliveryState, Dispatch},
     operator::{
         OperatorBackend, OperatorConfig, PlexaEventKind, PlexaEventUpdate, StreamCallbacks,
         extract_touched_sessions, first_line_short, format_operator_sessions, is_cancel_phrase,
         is_mutating_plexa_action,
     },
     plexa::{
-        DEFAULT_INTERRUPT_POLL, DEFAULT_INTERRUPT_WAIT, InterruptOutcome, PlexaClient,
-        PlexaSession, extract_hotwords, fetch_live_session_dossier_filtered,
-        interrupt_and_send_with_retry,
+        DEFAULT_INTERRUPT_POLL, DEFAULT_INTERRUPT_WAIT, InterruptOutcome, InterruptSendReport,
+        PlexaClient, PlexaSession, extract_hotwords, fetch_live_session_dossier_filtered,
+        interrupt_and_dispatch,
     },
+    prompt::PendingPrompt,
     unresolved::{UnresolvedTracker, looks_like_waiting_for_approval},
     vault::{NoteRecord, NoteStatus, Vault},
 };
@@ -37,7 +39,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub const VOICE_AGENT_INSTRUCTIONS: &str = "\
@@ -383,13 +385,11 @@ impl ActionWorkerHandle {
             let fi_plexa = plexa.clone();
             let fi_cb = on_result.clone();
             Some(Box::new(move |task: ActionTask| {
-                let is_interrupt = matches!(task.action.as_str(), "interrupt" | "interrupt_send");
-                let Some(sess) = task.target_session else {
+                let native =
+                    matches!(task.action.as_str(), "send" | "interrupt" | "interrupt_send");
+                let Some(sess) = task.target_session.filter(|_| native) else {
                     return false;
                 };
-                if !is_interrupt {
-                    return false;
-                }
                 let v = fi_vault.clone();
                 let l = fi_log.clone();
                 let p = fi_plexa.clone();
@@ -397,8 +397,13 @@ impl ActionWorkerHandle {
                 thread::Builder::new()
                     .name(format!("jimmy-interrupt-{sess}"))
                     .spawn(move || {
-                        let res = execute_native_interrupt_task(&v, &l, &*p, sess, task);
-                        cb(res);
+                        let (result, pending) = execute_native_task(&v, &l, &*p, sess, task);
+                        cb(result.clone());
+                        if let Some(dispatch) = pending
+                            && let Some(news) = follow_dispatch(&v, &l, &*p, &result, dispatch)
+                        {
+                            cb(news);
+                        }
                     })
                     .ok();
                 true
@@ -537,93 +542,55 @@ impl Drop for ActionWorkerHandle {
     }
 }
 
-fn execute_native_interrupt_task<P: PlexaClient>(
+/// Longest time a queued message is followed before its fate is reported.
+const FOLLOW_UP_MAX: Duration = Duration::from_secs(30 * 60);
+const FOLLOW_UP_POLL: Duration = Duration::from_secs(10);
+
+/// Builds the message an agent receives for a voice request.
+fn voice_note_message(task: &ActionTask) -> String {
+    let raw = task.raw_transcript.trim();
+    let brief = task.instruction.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case(brief) {
+        format!("[Voice note via Jimmy]\n{brief}")
+    } else {
+        format!("[Voice note via Jimmy]\n{brief}\n\n> Raw voice note: {raw}")
+    }
+}
+
+/// Runs `send`, `interrupt` and `interrupt_send` directly against Plexa. Also
+/// returns the message if it still has to be followed.
+fn execute_native_task<P: PlexaClient>(
     vault: &Vault,
     action_log: &ActionLog,
     plexa: &P,
     session: u32,
     task: ActionTask,
-) -> ActionTaskResult {
+) -> (ActionTaskResult, Option<Dispatch>) {
     let started = Instant::now();
-    let mut entry = ActionLogEntry::new_user_request(&task.note_id, &task.instruction);
-    entry.id = task.id.clone();
-    entry.status = ActionStatus::Running;
+    let mut entry = task_entry(&task, ActionStatus::Running);
     entry.target_sessions = vec![session];
-    entry.project = task.project.clone();
     let _ = action_log.upsert(entry.clone());
 
-    let is_send = task.action == "interrupt_send";
-    let payload = if is_send && !task.instruction.trim().is_empty() {
-        let raw = task.raw_transcript.trim();
-        let brief = task.instruction.trim();
-        if raw.is_empty() || raw.eq_ignore_ascii_case(brief) {
-            Some(format!("[Voice note via Jimmy]\n{brief}"))
-        } else {
-            Some(format!(
-                "[Voice note via Jimmy]\n{brief}\n\n> Raw voice note: {raw}"
-            ))
-        }
+    let message = (task.action != "interrupt" && !task.instruction.trim().is_empty())
+        .then(|| voice_note_message(&task));
+    let res = if task.action == "send" {
+        queue_message(plexa, session, task.project.as_deref(), message.as_deref())
     } else {
-        None
+        interrupt_and_dispatch(
+            plexa,
+            session,
+            task.project.as_deref(),
+            message.as_deref(),
+            task.replace_queued,
+            DEFAULT_INTERRUPT_POLL,
+            DEFAULT_INTERRUPT_WAIT,
+        )
     };
-    let replace_queued = task.replace_queued;
-
-    let res = interrupt_and_send_with_retry(
-        plexa,
-        session,
-        task.project.as_deref(),
-        payload.as_deref(),
-        replace_queued,
-        DEFAULT_INTERRUPT_POLL,
-        DEFAULT_INTERRUPT_WAIT,
-    );
     let duration_ms = started.elapsed().as_millis() as u64;
-
-    match res {
-        Ok(report) => {
-            let needs_user = matches!(report.outcome, InterruptOutcome::NeedsUserPrompt(_));
-            let actually_interrupted = matches!(report.outcome, InterruptOutcome::Interrupted);
-            entry.status = ActionStatus::Sent;
-            entry.target_sessions = vec![session];
-            entry.commands = report.commands.clone();
-            entry.reply = Some(report.spoken_summary.clone());
-            let _ = action_log.upsert(entry);
-
-            if report.sent_message {
-                let unresolved = UnresolvedTracker::for_vault(vault.root());
-                let _ = unresolved.mark_acted_on(session, &report.spoken_summary);
-            }
-            if let Ok(mut note) = vault.get(&task.note_id) {
-                for c in &report.commands {
-                    if !note.actions.contains(c) {
-                        note.actions.push(c.clone());
-                    }
-                }
-                note.reply = Some(report.spoken_summary.clone());
-                note.status = NoteStatus::Sent;
-                let _ = vault.update(&note);
-            }
-
-            // Avoid redundant double-chatter when a normal default `interrupt_send`
-            // landed cleanly on an already-idle session (Voice Jimmy already spoke).
-            // Always speak up when we actually interrupted a busy turn, hit a live
-            // prompt, are still winding down a subprocess, or `report_back` was set!
-            let should_speak =
-                actually_interrupted || needs_user || !report.became_idle || task.report_back;
-            ActionTaskResult {
-                task,
-                status: ActionStatus::Sent,
-                summary: report.spoken_summary,
-                commands: report.commands,
-                touched_sessions: vec![session],
-                should_speak,
-                failed: false,
-                needs_user,
-                duration_ms,
-            }
-        }
+    let (report, dispatch) = match res {
+        Ok(ok) => ok,
         Err(err) => {
-            let msg = format!("Couldn't interrupt session {session}: {err:#}");
+            let msg = format!("I couldn't reach session {session}: {err:#}");
             entry.status = ActionStatus::Failed;
             entry.error = Some(msg.clone());
             let _ = action_log.upsert(entry);
@@ -632,7 +599,7 @@ fn execute_native_interrupt_task<P: PlexaClient>(
                 note.error = Some(msg.clone());
                 let _ = vault.update(&note);
             }
-            ActionTaskResult {
+            let result = ActionTaskResult {
                 task,
                 status: ActionStatus::Failed,
                 summary: msg,
@@ -642,9 +609,168 @@ fn execute_native_interrupt_task<P: PlexaClient>(
                 failed: true,
                 needs_user: false,
                 duration_ms,
-            }
+            };
+            return (result, None);
+        }
+    };
+
+    let state = report.delivery.as_ref().map(|d| d.state);
+    // An interrupt without a message is done once it is asked for.
+    let status = report
+        .delivery
+        .as_ref()
+        .map_or(ActionStatus::Sent, Delivery::action_status);
+    entry.status = status;
+    entry.commands = report.commands.clone();
+    entry.reply = Some(report.spoken_summary.clone());
+    if status == ActionStatus::Failed {
+        entry.error = Some(report.spoken_summary.clone());
+    }
+    let _ = action_log.upsert(entry);
+    record_note_delivery(vault, &task.note_id, status, &report.commands, &report.spoken_summary);
+    if state == Some(DeliveryState::PickedUp) {
+        let _ = UnresolvedTracker::for_vault(vault.root())
+            .mark_acted_on(session, &report.spoken_summary);
+    }
+
+    let needs_user = matches!(report.outcome, InterruptOutcome::NeedsUserPrompt(_))
+        || state == Some(DeliveryState::WaitingOnPrompt);
+    let interrupted = matches!(report.outcome, InterruptOutcome::Interrupted);
+    // Voice Jimmy already said the message is on its way, so stay quiet when
+    // that turned out to be true.
+    let as_promised = match state {
+        Some(DeliveryState::PickedUp) => !interrupted,
+        Some(DeliveryState::Queued) => task.action == "send",
+        Some(_) => false,
+        None => false,
+    };
+    let result = ActionTaskResult {
+        status,
+        summary: report.spoken_summary,
+        commands: report.commands,
+        touched_sessions: vec![session],
+        should_speak: !as_promised || task.report_back,
+        failed: status == ActionStatus::Failed,
+        needs_user,
+        duration_ms,
+        task,
+    };
+    let pending = dispatch.filter(|_| state != Some(DeliveryState::PickedUp));
+    (result, pending)
+}
+
+/// Leaves a message for a session without interrupting it.
+fn queue_message<P: PlexaClient>(
+    plexa: &P,
+    session: u32,
+    project_hint: Option<&str>,
+    message: Option<&str>,
+) -> Result<(InterruptSendReport, Option<Dispatch>)> {
+    let sessions = plexa.list_sessions()?;
+    let target = sessions
+        .iter()
+        .find(|s| s.number == session)
+        .ok_or_else(|| anyhow::anyhow!("session {session} isn't open in Plexa"))?;
+    if !target.is_routable() {
+        anyhow::bail!("session {session} is a shell, not an agent");
+    }
+    let message = message.ok_or_else(|| anyhow::anyhow!("there was nothing to send"))?;
+    let project = target.project_dir().or(project_hint);
+    let mut dispatch = Dispatch::send(plexa, session, project, message)?;
+    let delivery = dispatch.settle(plexa, DEFAULT_PICKUP_WAIT);
+    let report = InterruptSendReport {
+        session,
+        outcome: InterruptOutcome::AlreadyIdle,
+        became_idle: !target.is_working(),
+        attempts: 0,
+        cleared_queue: false,
+        sent_message: true,
+        commands: vec![format!("plexa send {session} -")],
+        spoken_summary: delivery.spoken(session),
+        delivery: Some(delivery),
+    };
+    Ok((report, Some(dispatch)))
+}
+
+/// Waits for a message that wasn't picked up right away, and corrects the
+/// records. Returns a result only when there is news worth telling.
+fn follow_dispatch<P: PlexaClient>(
+    vault: &Vault,
+    action_log: &ActionLog,
+    plexa: &P,
+    earlier: &ActionTaskResult,
+    mut dispatch: Dispatch,
+) -> Option<ActionTaskResult> {
+    let session = dispatch.session;
+    let started = Instant::now();
+    let landed = dispatch.follow_up(plexa, FOLLOW_UP_MAX, FOLLOW_UP_POLL);
+    let (status, summary) = match &landed {
+        Some(delivery) => (delivery.action_status(), delivery.spoken(session)),
+        None => (
+            ActionStatus::Failed,
+            format!(
+                "Session {session} still hasn't picked up your message after {} minutes.",
+                FOLLOW_UP_MAX.as_secs() / 60
+            ),
+        ),
+    };
+    let mut entry = task_entry(&earlier.task, status);
+    entry.target_sessions = vec![session];
+    entry.commands = earlier.commands.clone();
+    entry.reply = Some(summary.clone());
+    entry.error = (status == ActionStatus::Failed).then(|| summary.clone());
+    let _ = action_log.upsert(entry);
+    record_note_delivery(vault, &earlier.task.note_id, status, &[], &summary);
+    if status == ActionStatus::Sent {
+        let _ = UnresolvedTracker::for_vault(vault.root()).mark_acted_on(session, &summary);
+    }
+    // Good news only needs saying when the user asked to hear back.
+    let worth_saying = status == ActionStatus::Failed || earlier.task.report_back;
+    (worth_saying && summary != earlier.summary).then(|| ActionTaskResult {
+        task: earlier.task.clone(),
+        status,
+        summary,
+        commands: earlier.commands.clone(),
+        touched_sessions: vec![session],
+        should_speak: true,
+        failed: status == ActionStatus::Failed,
+        needs_user: false,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+fn task_entry(task: &ActionTask, status: ActionStatus) -> ActionLogEntry {
+    let mut entry = ActionLogEntry::new_user_request(&task.note_id, &task.instruction);
+    entry.id = task.id.clone();
+    entry.status = status;
+    entry.target_sessions = task.target_session.into_iter().collect();
+    entry.project = task.project.clone();
+    entry
+}
+
+fn record_note_delivery(
+    vault: &Vault,
+    note_id: &str,
+    status: ActionStatus,
+    commands: &[String],
+    summary: &str,
+) {
+    let Ok(mut note) = vault.get(note_id) else {
+        return;
+    };
+    for c in commands {
+        if !note.actions.contains(c) {
+            note.actions.push(c.clone());
         }
     }
+    note.reply = Some(summary.to_owned());
+    note.status = match status {
+        ActionStatus::Sent => NoteStatus::Sent,
+        ActionStatus::Failed => NoteStatus::Error,
+        _ => NoteStatus::Pending,
+    };
+    note.error = (status == ActionStatus::Failed).then(|| summary.to_owned());
+    let _ = vault.update(&note);
 }
 
 fn execute_action_task<P: PlexaClient, B: OperatorBackend>(
@@ -1224,10 +1350,10 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
                             auto_action: None,
                         });
                     }
-                    if let Ok(Some(fresh_prompt)) =
+                    if let Ok(PendingPrompt::Asking(prompt)) =
                         self.plexa.pending_prompt(update.session_number, proj_opt)
                     {
-                        detail = fresh_prompt;
+                        detail = prompt.full_text();
                     } else if let Some(ask) = live.asking_text() {
                         detail = ask;
                     }
@@ -1727,7 +1853,7 @@ fn build_action_task_prompt(
 mod tests {
     use super::*;
     use crate::operator::BackendTurn;
-    use std::time::Duration;
+    use crate::testkit::{FakePlexa, session};
 
     #[derive(Clone)]
     struct StaticPlexa(Vec<PlexaSession>);
@@ -1814,7 +1940,7 @@ mod tests {
         let voice_backend = ScriptedBackend {
             replies: Mutex::new(
                 vec![(
-                    r#"{"reply":"Queuing both tasks now.","exchange_complete":true,"tasks":[{"action":"send","target_session":80,"project":"jimmy","instruction":"Split Jimmy into two agents","report_back":false},{"action":"inspect","target_session":83,"project":"oathproof","instruction":"Check monster test","report_back":true}]}"#
+                    r#"{"reply":"Queuing both tasks now.","exchange_complete":true,"tasks":[{"action":"resend","target_session":80,"project":"jimmy","instruction":"Split Jimmy into two agents","report_back":false},{"action":"inspect","target_session":83,"project":"oathproof","instruction":"Check monster test","report_back":true}]}"#
                         .into(),
                     vec![],
                 )]
@@ -1938,7 +2064,7 @@ mod tests {
         worker.enqueue(ActionTask {
             id: n1.id.clone(),
             note_id: n1.id.clone(),
-            action: "send".into(),
+            action: "resend".into(),
             target_session: Some(99),
             project: None,
             instruction: "Send update to 99".into(),
@@ -2050,139 +2176,101 @@ mod tests {
         assert!(!action_prompts.lock().unwrap()[0].contains("plexa_bin="));
     }
 
-    #[test]
-    fn interrupt_send_runs_natively_bypassing_action_llm_and_clears_stale_queue() {
-        struct FastPlexa {
-            statuses: Mutex<Vec<&'static str>>,
-            cancelled: Mutex<u32>,
-            interrupted: Mutex<u32>,
-            sent: Mutex<Vec<String>>,
-        }
-        impl PlexaClient for FastPlexa {
-            fn list_sessions(&self) -> Result<Vec<PlexaSession>> {
-                let mut q = self.statuses.lock().unwrap();
-                let st = if q.len() > 1 { q.remove(0) } else { q[0] };
-                Ok(vec![PlexaSession {
-                    number: 50,
-                    name: "Agy 50".into(),
-                    heading: Some("Direct3D".into()),
-                    title: Some("Direct3D".into()),
-                    agent: "agy".into(),
-                    status: st.into(),
-                    project: Some("/hq/oathproof".into()),
-                    folder: Some("/hq/oathproof".into()),
-                    branch: None,
-                    started_at: None,
-                    active_at: None,
-                    asking: None,
-                    unread: false,
-                    parent: None,
-                    you: false,
-                }])
-            }
-            fn last_message(&self, _: u32, _: Option<&str>) -> Result<Option<String>> {
-                Ok(None)
-            }
-            fn send_message(&self, _: u32, _: Option<&str>, msg: &str) -> Result<()> {
-                self.sent.lock().unwrap().push(msg.to_owned());
-                Ok(())
-            }
-            fn interrupt_session(&self, _: u32, _: Option<&str>) -> Result<InterruptOutcome> {
-                *self.interrupted.lock().unwrap() += 1;
-                Ok(InterruptOutcome::Interrupted)
-            }
-            fn cancel_queued_messages(&self, _: u32, _: Option<&str>) -> Result<bool> {
-                *self.cancelled.lock().unwrap() += 1;
-                Ok(true)
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let vault = Vault::open(dir.path().to_path_buf()).unwrap();
-        let action_log = ActionLog::for_vault(vault.root());
-        let plexa = Arc::new(FastPlexa {
-            statuses: Mutex::new(vec!["working", "working", "idle"]),
-            cancelled: Mutex::new(0),
-            interrupted: Mutex::new(0),
-            sent: Mutex::new(vec![]),
-        });
-        struct ArcPlexa(Arc<FastPlexa>);
-        impl PlexaClient for ArcPlexa {
-            fn list_sessions(&self) -> Result<Vec<PlexaSession>> {
-                self.0.list_sessions()
-            }
-            fn last_message(&self, s: u32, p: Option<&str>) -> Result<Option<String>> {
-                self.0.last_message(s, p)
-            }
-            fn send_message(&self, s: u32, p: Option<&str>, m: &str) -> Result<()> {
-                self.0.send_message(s, p, m)
-            }
-            fn interrupt_session(&self, s: u32, p: Option<&str>) -> Result<InterruptOutcome> {
-                self.0.interrupt_session(s, p)
-            }
-            fn cancel_queued_messages(&self, s: u32, p: Option<&str>) -> Result<bool> {
-                self.0.cancel_queued_messages(s, p)
-            }
-        }
-
-        let voice_backend = ScriptedBackend {
-            replies: Mutex::new(
-                vec![(
-                    r#"{"reply":"Interrupting session 50 and sending your bundled decimation update now.","exchange_complete":true,"tasks":[{"action":"interrupt_send","target_session":50,"project":"oathproof","instruction":"1) Fix hands. 2) Bring back volume-build decimation.","report_back":true,"replace_queued":true}]}"#
-                        .into(),
-                    vec![],
-                )]
-                .into(),
-            ),
-            seen_prompts: Arc::new(Mutex::new(Vec::new())),
+    /// Voice Jimmy with one scripted reply, and Action Jimmy behind it.
+    fn dual_with(
+        dir: &Path,
+        plexa: &FakePlexa,
+        voice_replies: &[&str],
+        action_prompts: Arc<Mutex<Vec<String>>>,
+    ) -> (
+        DualAgentOperator<FakePlexa, ScriptedBackend>,
+        mpsc::Receiver<ActionTaskResult>,
+    ) {
+        let vault = Vault::open(dir.to_path_buf()).unwrap();
+        let backend = |replies: &[&str], seen_prompts| ScriptedBackend {
+            replies: Mutex::new(replies.iter().map(|r| ((*r).to_owned(), vec![])).collect()),
+            seen_prompts,
             delay: Duration::ZERO,
         };
-        let action_prompts = Arc::new(Mutex::new(Vec::new()));
-        let action_backend = ScriptedBackend {
-            replies: Mutex::new(VecDeque::new()),
-            seen_prompts: action_prompts.clone(),
-            delay: Duration::ZERO,
-        };
-
         let (tx, rx) = mpsc::channel();
         let worker = ActionWorkerHandle::spawn(
             vault.clone(),
-            action_log.clone(),
-            ArcPlexa(plexa.clone()),
-            action_backend,
+            ActionLog::for_vault(vault.root()),
+            plexa.clone(),
+            backend(&[], action_prompts),
             OperatorConfig::default(),
             move |res| {
                 let _ = tx.send(res);
             },
         );
-        let mut dual = DualAgentOperator::new(
-            vault,
-            ArcPlexa(plexa.clone()),
-            voice_backend,
-            worker,
-            OperatorConfig::default(),
+        let voice = backend(voice_replies, Arc::default());
+        let dual =
+            DualAgentOperator::new(vault, plexa.clone(), voice, worker, OperatorConfig::default());
+        (dual, rx)
+    }
+
+    #[test]
+    fn interrupt_send_runs_natively_bypassing_action_llm() {
+        let dir = tempfile::tempdir().unwrap();
+        let plexa = FakePlexa::with(vec![session(50, "working", chrono::Utc::now())]);
+        let action_prompts = Arc::new(Mutex::new(Vec::new()));
+        let (mut dual, rx) = dual_with(
+            dir.path(),
+            &plexa,
+            &[r#"{"reply":"Stopping session 50 and sending that.","exchange_complete":true,"tasks":[{"action":"interrupt_send","target_session":50,"project":"demo","instruction":"Fix the hands.","report_back":false,"replace_queued":true}]}"#],
+            action_prompts.clone(),
         );
+        dual.handle_utterance(None, "Interrupt session 50, fix the hands", &AtomicBool::new(false))
+            .unwrap();
 
-        let cancel = AtomicBool::new(false);
-        dual.handle_utterance(
-            None,
-            "Interrupt session 50 and blast my decimation update in right now",
-            &cancel,
-        )
-        .unwrap();
-
-        let res = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let res = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(res.status, ActionStatus::Sent);
         assert!(res.should_speak);
-        assert!(res.summary.contains("Interrupted session 50"));
-        assert!(res.summary.contains("cleared older queued notes"));
-        assert_eq!(*plexa.cancelled.lock().unwrap(), 1);
-        assert_eq!(*plexa.interrupted.lock().unwrap(), 1);
-        assert_eq!(plexa.sent.lock().unwrap().len(), 1);
-        assert!(plexa.sent.lock().unwrap()[0].contains("[Voice note via Jimmy]"));
+        assert_eq!(res.summary, "Stopped session 50, and it has your message.");
+        assert_eq!(plexa.state().interrupted, vec![50]);
+        assert_eq!(plexa.state().sent.len(), 1);
+        assert!(plexa.state().sent[0].1.contains("[Voice note via Jimmy]"));
+        assert!(action_prompts.lock().unwrap().is_empty(), "no model may be involved");
+    }
+
+    #[test]
+    fn a_message_nobody_picked_up_is_never_called_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        // Shown as working for 45 minutes, but its screen sits at an idle prompt.
+        let quiet = chrono::Utc::now() - chrono::Duration::minutes(45);
+        let plexa = FakePlexa::with(vec![session(54, "working", quiet)]);
+        {
+            let mut state = plexa.state();
+            state.picks_up = false;
+            state.receipt =
+                r#"{"message":"Queued for Agent 54: it's working, and gets your message when it finishes."}"#.into();
+            state.screens.insert(54, "Cooked for 1h · done 11:41 PM · 1 shell still running ❯".into());
+        }
+        let (mut dual, rx) = dual_with(
+            dir.path(),
+            &plexa,
+            &[r#"{"reply":"Queued.","tasks":[{"action":"send","target_session":54,"instruction":"Brighten the lane."}]}"#],
+            Arc::default(),
+        );
+        dual.unresolved()
+            .record_open(54, "demo", "Task 54", "Waiting for your go-ahead")
+            .unwrap();
+        dual.handle_utterance(None, "Queue for 54: brighten the lane", &AtomicBool::new(false))
+            .unwrap();
+        let res = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(res.status, ActionStatus::Failed);
+        assert!(res.should_speak && res.failed);
+        assert!(res.summary.contains("hasn't picked up your message"), "{}", res.summary);
+        let log = dual.action_log().list(Some(ActionStatus::Sent), None, 10).unwrap();
+        assert!(log.is_empty(), "{log:?}");
         assert!(
-            action_prompts.lock().unwrap().is_empty(),
-            "native interrupt_send fast lane must bypass Action Jimmy's LLM completely!"
+            !dual
+                .unresolved()
+                .list(true)
+                .unwrap()
+                .iter()
+                .any(|i| i.resolution_note.as_deref().is_some_and(|n| n.contains("message"))),
+            "an undelivered message must not close the item"
         );
     }
 
@@ -2213,6 +2301,7 @@ mod tests {
         let plexa = LivePlexa(vec![
             PlexaSession {
                 number: 53,
+                key: String::new(),
                 name: "Claude 53".into(),
                 heading: Some("Oathproof map redesign".into()),
                 title: Some("Oathproof map redesign".into()),
@@ -2230,6 +2319,7 @@ mod tests {
             },
             PlexaSession {
                 number: 54,
+                key: String::new(),
                 name: "Claude 54".into(),
                 heading: Some("Oathproof map overhaul".into()),
                 title: Some("Oathproof map overhaul".into()),
@@ -2345,6 +2435,7 @@ mod tests {
             fn list_sessions(&self) -> Result<Vec<PlexaSession>> {
                 Ok(vec![PlexaSession {
                     number: 54,
+                    key: String::new(),
                     name: "Claude 54".into(),
                     heading: Some("Oathproof map overhaul".into()),
                     title: Some("Oathproof map overhaul".into()),
@@ -2368,11 +2459,12 @@ mod tests {
                 self.0.sent.lock().unwrap().push((s, msg.to_owned()));
                 Ok(())
             }
-            fn pending_prompt(&self, _: u32, _: Option<&str>) -> Result<Option<String>> {
-                Ok(Some(
-                    "Kind: permission — Allow Bash: take map screenshot? — Options: 1. Allow | 2. Allow always | 3. Deny"
-                        .into(),
-                ))
+            fn pending_prompt(&self, _: u32, _: Option<&str>) -> Result<PendingPrompt> {
+                let prompt = serde_json::json!({
+                    "id": 4, "kind": "Approval", "title": "Allow Bash: take map screenshot?",
+                    "options": ["Allow", "Allow always", "Deny"],
+                });
+                Ok(PendingPrompt::parse(true, &prompt.to_string(), ""))
             }
             fn answer_session(
                 &self,
@@ -2487,6 +2579,7 @@ mod tests {
         // Session #2: VenueOutlook stale needs_you (5h ago > 2h stale_hours)
         let venue2 = PlexaSession {
             number: 2,
+            key: String::new(),
             name: "MVP Preview & Slides".into(),
             heading: Some("MVP Preview & Slides".into()),
             title: Some("Brainstorming Unique Project Details".into()),
@@ -2505,6 +2598,7 @@ mod tests {
         // Session #30: fresh needs_you (10m ago) that Ryan explicitly dismissed
         let dismissed_fresh = PlexaSession {
             number: 30,
+            key: String::new(),
             name: "Claude 30".into(),
             heading: Some("Dismissed prompt".into()),
             title: Some("Dismissed prompt".into()),
@@ -2523,6 +2617,7 @@ mod tests {
         // Session #54: genuinely working session
         let working54 = PlexaSession {
             number: 54,
+            key: String::new(),
             name: "Map Overhaul".into(),
             heading: Some("Map Overhaul".into()),
             title: Some("Oathproof map overhaul".into()),

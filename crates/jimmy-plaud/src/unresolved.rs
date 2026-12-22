@@ -751,6 +751,7 @@ mod tests {
     fn mock_session(number: u32, status: &str, asking: Option<&str>) -> PlexaSession {
         PlexaSession {
             number,
+            key: String::new(),
             name: format!("session-{number}"),
             heading: None,
             title: Some(format!("Task {number}")),

@@ -1144,6 +1144,7 @@ mod tests {
     fn session(number: u32, project: &str, title: &str, status: &str) -> PlexaSession {
         PlexaSession {
             number,
+            key: String::new(),
             name: format!("Agy {number}"),
             heading: Some(title.into()),
             title: Some(title.into()),

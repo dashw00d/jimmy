@@ -18,7 +18,7 @@ use jimmy_plaud::{
     DEFAULT_WATCHDOG_WINDOW_HOURS, DetectedBackend, DetectedEnvironment, DualAgentOperator,
     MEETING_SUMMARIZER_INSTRUCTIONS, MeetingRecord, MeetingRecorder, MeetingVault, MicTap,
     MissingCliBackend, NoteRecord, NoteStatus, OperatorBackend, OperatorConfig, PlaudConfig,
-    PlaudEngine, PlexaClient, PlexaEventKind, PlexaEventUpdate, PlexaEventWatcher, PlexaOperator,
+    PendingPrompt, PlaudEngine, PlexaClient, PlexaEventKind, PlexaEventUpdate, PlexaEventWatcher, PlexaOperator,
     STANDALONE_ACTION_INSTRUCTIONS, STANDALONE_VOICE_INSTRUCTIONS, StreamCallbacks,
     UnresolvedTracker, VOICE_AGENT_INSTRUCTIONS, Vault, WATCHDOG_SYSTEM_INSTRUCTIONS,
     WatchdogConfig, WatchdogDecisionKind, WatchdogSweepReport, build_operator_backend,
@@ -4534,13 +4534,17 @@ fn run_worker(
                                 (!p.is_empty()).then_some(p)
                             };
                             match client.pending_prompt(s.number, proj) {
-                                Ok(Some(fresh_prompt)) => {
+                                Ok(PendingPrompt::Asking(prompt)) => {
                                     // Always speak the LIVE prompt, never stale cached text.
-                                    item.update.detail = fresh_prompt;
+                                    item.update.detail = prompt.full_text();
                                     None
                                 }
-                                Ok(None) => Some("no live pending prompt on session"),
-                                Err(_) => None,
+                                Ok(PendingPrompt::None) => {
+                                    Some("no live pending prompt on session")
+                                }
+                                // Plexa still says it needs you, so a slow answer
+                                // is no reason to drop a real approval.
+                                Ok(PendingPrompt::Unknown(_)) | Err(_) => None,
                             }
                         }
                         (PlexaEventKind::Finished, Some(s)) if s.is_working() => {
@@ -4810,7 +4814,7 @@ fn run_worker(
                                 let p = live.project_path();
                                 (!p.is_empty()).then_some(p)
                             };
-                            if let Ok(None) = client.pending_prompt(live.number, proj) {
+                            if let Ok(PendingPrompt::None) = client.pending_prompt(live.number, proj) {
                                 let _ = unresolved
                                     .mark_acted_on(live.number, "live prompt no longer active");
                                 return false;

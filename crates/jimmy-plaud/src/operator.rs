@@ -11,6 +11,7 @@ use crate::{
         PlexaClient, PlexaSession, extract_hotwords, fetch_live_session_dossier_filtered,
         format_filtered_session_index,
     },
+    prompt::PendingPrompt,
     unresolved::UnresolvedTracker,
     vault::{NoteRecord, NoteStatus, Vault},
     watchdog::WatchdogStore,
@@ -918,10 +919,10 @@ impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
                     {
                         return Ok(None);
                     }
-                    if let Ok(Some(fresh_prompt)) =
+                    if let Ok(PendingPrompt::Asking(prompt)) =
                         self.plexa.pending_prompt(update.session_number, proj_opt)
                     {
-                        detail = fresh_prompt;
+                        detail = prompt.full_text();
                     } else if let Some(ask) = live.asking_text() {
                         detail = ask;
                     }
@@ -1704,6 +1705,7 @@ mod tests {
         let prompts = Arc::new(Mutex::new(Vec::new()));
         let session = PlexaSession {
             number: 76,
+            key: String::new(),
             name: "Agy 76".into(),
             heading: Some("Designing Vermintide-Style Enemies".into()),
             title: Some("Designing Vermintide-Style Enemies".into()),

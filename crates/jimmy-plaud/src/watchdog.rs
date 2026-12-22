@@ -737,7 +737,7 @@ pub fn run_watchdog_sweep<P: PlexaClient, B: OperatorBackend + ?Sized>(
             plexa
                 .pending_prompt(s.number, proj)
                 .ok()
-                .flatten()
+                .and_then(|p| p.details().map(|d| d.full_text()))
                 .or_else(|| s.asking_text())
         } else {
             None
@@ -1395,6 +1395,7 @@ mod tests {
     ) -> PlexaSession {
         PlexaSession {
             number,
+            key: String::new(),
             name: format!("Session {number}"),
             heading: Some(format!("Task {number}")),
             title: Some(format!("Task {number}")),
