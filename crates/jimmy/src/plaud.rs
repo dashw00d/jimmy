@@ -1,12 +1,17 @@
 //! Local Plaud + 24/7 Plexa Voice Operator (`jimmy plaud`) and vault CLI (`jimmy notes`).
+mod app_turns;
+
+pub use app_turns::{AppHost, TextOnly};
+
 use crate::{
     hotkey::{
         self, ControlAction, ControlServer, DEFAULT_MUTE_HOTKEY, DEFAULT_PTT_HOTKEY, Hotkey,
         HotkeyHandle,
     },
+    hub::{Hub, HubCommand, StatusHandle as TrayHandle},
     keep_awake::KeepAwake,
     print_json,
-    tray::{self, TrayActivity, TrayCommand, TrayHandle, TrayState, TrayStatusFlags},
+    tray::{self, TrayActivity, TrayCommand, TrayState, TrayStatusFlags},
 };
 use anyhow::{Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
@@ -136,6 +141,12 @@ pub struct PlaudArgs {
     /// Automatically download, install, and restart on new releases when idle (defaults to true on Windows, false on Linux).
     #[arg(long, env = "JIMMY_AUTO_UPDATE", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     pub auto_update: Option<bool>,
+    /// Local port serving the companion app (`jimmy app`).
+    #[arg(long, env = "JIMMY_APP_PORT", default_value_t = crate::app::DEFAULT_PORT)]
+    pub app_port: u16,
+    /// Don't serve the companion app.
+    #[arg(long, env = "JIMMY_NO_APP")]
+    pub no_app: bool,
 }
 
 impl PlaudArgs {
@@ -185,6 +196,10 @@ impl PlaudArgs {
             auto_update: std::env::var("JIMMY_AUTO_UPDATE")
                 .ok()
                 .and_then(|v| v.parse().ok()),
+            app_port: crate::app::port_from_env(),
+            no_app: std::env::var("JIMMY_NO_APP")
+                .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+                .unwrap_or(false),
         }
     }
 }
@@ -995,11 +1010,16 @@ pub struct PlaudStarter {
     pub stop: Arc<AtomicBool>,
     pub mic_tap: Arc<MicTap>,
     pub meeting_transcriber: Option<MeetingTranscriber>,
+    pub app: AppHost,
 }
 
 impl PlaudStarter {
     pub fn start(mut self, mode: Mode, send: impl Fn(ClientEvent) + Send + 'static) -> PlaudLink {
         let (tx, rx) = mpsc::channel();
+        let app = std::mem::take(&mut self.app);
+        let text_only = app.is_text_only();
+        let app = app.claim();
+        let hub = Hub::open(self.brain.vault().root());
         self.brain = self.brain.activate(tx.clone());
         let active_cancel: ActiveCancelSlot = Arc::new(Mutex::new(None));
         let stop_watcher = Arc::new(AtomicBool::new(false));
@@ -1087,7 +1107,9 @@ impl PlaudStarter {
             .as_ref()
             .and_then(|h| h.active_ptt.clone());
         let ctrl_tx = tx.clone();
-        let control_server: Option<ControlServer> =
+        let control_server: Option<ControlServer> = if text_only {
+            None
+        } else {
             match hotkey::spawn_control_server(self.mic_muted.clone(), move |action| {
                 let _ = ctrl_tx.send(PlaudMsg::Control(action));
             }) {
@@ -1098,64 +1120,76 @@ impl PlaudStarter {
                     }
                     None
                 }
-            };
-        let tray = if self.tray_enabled {
-            let (tray_tx, tray_rx) = mpsc::channel();
-            let state = TrayState {
-                activity: TrayActivity::Listening,
-                flags: TrayStatusFlags::default(),
-                mic_muted: self.mic_muted.load(Ordering::Acquire),
-                updates_muted: !self.auto_updates,
-                auto_pilot: self.auto_pilot,
-                tts_muted: self.no_tts,
-                cue_enabled: self.cue_enabled.load(Ordering::Acquire),
-                keep_awake: self.keep_awake,
-                aec_enabled: self.aec_enabled.load(Ordering::Acquire),
-                aec_available: jimmy_audio::pipewire_aec_available(),
-                wake_reply: self.wake_reply,
-                dry_run: self.dry_run,
-                plexa_enabled: self.brain.is_plexa_enabled(),
-                backend: self.brain.backend_kind(),
-                available_backends: self.brain.available_backends(),
-                update_scope: self.update_scope,
-                model: self.brain.model_name().to_owned(),
-                stale_hours: self.stale_hours,
-                wake_phrase: self.wake_phrase.clone(),
-                mute_hotkey: active_mute_hotkey,
-                ptt_hotkey: active_ptt_hotkey,
-                mode,
-                endpoint_ms: self.endpoint_ms,
-                queued_updates: 0,
-                queued_tasks: 0,
-                unresolved_count: UnresolvedTracker::for_vault(self.brain.vault().root()).open_count(),
-                sessions_count: 0,
-                last_summary: None,
-                available_update: None,
-                notes_dir: self.brain.vault().root().to_path_buf(),
-                instructions_path: self.instructions_path.clone(),
-            };
-            match tray::spawn(state, tray_tx, self.mic_muted.clone(), self.stop.clone()) {
-                Ok(handle) => {
-                    let fwd_tx = tx.clone();
-                    thread::spawn(move || {
-                        while let Ok(cmd) = tray_rx.recv() {
-                            if fwd_tx.send(PlaudMsg::Tray(cmd)).is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    Some(handle)
-                }
-                Err(err) => {
-                    if !self.json {
-                        eprintln!("jimmy: system tray unavailable ({err:#}); continuing headless.");
-                    }
-                    None
-                }
             }
+        };
+        let state = TrayState {
+            activity: TrayActivity::Listening,
+            flags: TrayStatusFlags::default(),
+            mic_muted: self.mic_muted.load(Ordering::Acquire),
+            updates_muted: !self.auto_updates,
+            auto_pilot: self.auto_pilot,
+            tts_muted: self.no_tts,
+            cue_enabled: self.cue_enabled.load(Ordering::Acquire),
+            keep_awake: self.keep_awake,
+            aec_enabled: self.aec_enabled.load(Ordering::Acquire),
+            aec_available: jimmy_audio::pipewire_aec_available(),
+            wake_reply: self.wake_reply,
+            dry_run: self.dry_run,
+            plexa_enabled: self.brain.is_plexa_enabled(),
+            backend: self.brain.backend_kind(),
+            available_backends: self.brain.available_backends(),
+            update_scope: self.update_scope,
+            model: self.brain.model_name().to_owned(),
+            stale_hours: self.stale_hours,
+            wake_phrase: self.wake_phrase.clone(),
+            mute_hotkey: active_mute_hotkey,
+            ptt_hotkey: active_ptt_hotkey,
+            mode,
+            endpoint_ms: self.endpoint_ms,
+            queued_updates: 0,
+            queued_tasks: 0,
+            unresolved_count: UnresolvedTracker::for_vault(self.brain.vault().root()).open_count(),
+            sessions_count: 0,
+            last_summary: None,
+            available_update: None,
+            notes_dir: self.brain.vault().root().to_path_buf(),
+            instructions_path: self.instructions_path.clone(),
+        };
+        let (tray_tx, tray_rx) = mpsc::channel();
+        let icon = if self.tray_enabled {
+            tray::spawn(
+                state.clone(),
+                tray_tx,
+                self.mic_muted.clone(),
+                self.stop.clone(),
+            )
+            .inspect_err(|err| {
+                if !self.json {
+                    eprintln!("jimmy: system tray unavailable ({err:#}); continuing headless.");
+                }
+            })
+            .ok()
         } else {
             None
         };
+        let (tray, status) = TrayHandle::new(state, hub.clone(), !text_only).with_tray(icon);
+        app_turns::connect(
+            &hub,
+            &status,
+            tx.clone(),
+            active_cancel.clone(),
+            self.mic_muted.clone(),
+        );
+        let fwd_tx = tx.clone();
+        thread::spawn(move || {
+            while let Ok(cmd) = tray_rx.recv() {
+                status.apply(&cmd);
+                if fwd_tx.send(PlaudMsg::Tray(cmd)).is_err() {
+                    break;
+                }
+            }
+        });
+        let app = app_turns::serve(app, hub.clone(), &self.brain, self.dry_run);
         if !self.no_self_update {
             let upd_tx = tx.clone();
             let upd_stop = stop_watcher.clone();
@@ -1188,7 +1222,8 @@ impl PlaudStarter {
         let worker_cancel = active_cancel.clone();
         let worker_tx = tx.clone();
         let thread = thread::spawn(move || {
-            run_worker(self, mode, send, rx, worker_tx, worker_cancel, tray);
+            app_turns::enter(hub);
+            run_worker(self, mode, send, rx, worker_tx, worker_cancel, Some(tray));
         });
         PlaudLink {
             tx,
@@ -1197,6 +1232,7 @@ impl PlaudStarter {
             watcher,
             _hotkey: hotkey_handle,
             _control: control_server,
+            _app: app,
             thread: Some(thread),
         }
     }
@@ -1229,6 +1265,7 @@ pub struct PlaudLink {
     watcher: Option<PlexaEventWatcher>,
     _hotkey: Option<HotkeyHandle>,
     _control: Option<ControlServer>,
+    _app: app_turns::Serving,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -1258,6 +1295,8 @@ enum PlaudMsg {
     },
     Tray(TrayCommand),
     Control(ControlAction),
+    /// Typed in the companion app or the terminal chat.
+    App(HubCommand),
     Stop,
 }
 
@@ -2233,7 +2272,7 @@ fn msg_priority(msg: &PlaudMsg) -> u8 {
         PlaudMsg::Control(_) => 1,
         PlaudMsg::Tray(_) => 2,
         PlaudMsg::MicStateChanged { .. } => 3,
-        PlaudMsg::Event { .. } => 4,
+        PlaudMsg::Event { .. } | PlaudMsg::App(_) => 4,
         PlaudMsg::ActionTaskResult(_)
         | PlaudMsg::MeetingReady(_)
         | PlaudMsg::InstantNotice { .. } => 5,
@@ -2289,6 +2328,7 @@ fn run_worker(
         stop,
         mic_tap,
         meeting_transcriber,
+        app: _,
     } = starter;
 
     let action_log = ActionLog::for_vault(brain.vault().root());
@@ -2408,6 +2448,25 @@ fn run_worker(
             for msg in batch {
                 match msg {
                     PlaudMsg::Stop => break 'worker,
+                    PlaudMsg::App(command) => {
+                        let done = app_turns::run(command, &mut brain, &active_cancel, json);
+                        touched_sessions.extend(done.touched);
+                        if let Some(reply) = done.speak.filter(|_| !no_tts) {
+                            task_results.enqueue(reply, None, false);
+                        }
+                        last_activity_at = Instant::now();
+                        last_user_voice_at = Instant::now();
+                        last_context_activity_at = Instant::now();
+                        context_dirty = true;
+                        let (tasks, open) = (brain.pending_task_count(), unresolved.open_count());
+                        if let Some(t) = &tray {
+                            t.update(move |s| {
+                                s.queued_tasks = tasks;
+                                s.unresolved_count = open;
+                                s.flags.action_acting = tasks > 0;
+                            });
+                        }
+                    }
                     PlaudMsg::Control(action) => match action {
                         ControlAction::ToggleMute | ControlAction::SetMute(_) => {
                             let muted = match action {
@@ -2940,6 +2999,7 @@ fn run_worker(
                         }
                     }
                     PlaudMsg::ActionTaskResult(res) => {
+                        app_turns::note_task_result(&res);
                         touched_sessions.extend(&res.touched_sessions);
                         let pending_tasks = brain.pending_task_count();
                         let open_unresolved = unresolved.open_count();
@@ -3024,6 +3084,7 @@ fn run_worker(
                                 let title = format!("Meeting: {}", record.title);
                                 t.update(move |s| s.last_summary = Some(title));
                             }
+                            app_turns::note_notice(&spoken, None);
                             task_results.enqueue(spoken, Some(record.title.clone()), false);
                         }
                         Err(err) => {
@@ -3048,6 +3109,7 @@ fn run_worker(
                         topic,
                         session,
                     } => {
+                        app_turns::note_notice(&summary, session);
                         if let Some(n) = session {
                             touched_sessions.insert(n);
                         }
@@ -3428,6 +3490,7 @@ fn run_worker(
                             if !json {
                                 eprintln!("You: {text}");
                             }
+                            app_turns::note_heard(text);
                             last_user_voice_at = now;
                             if is_bare_wake_phrase(text, &wake_phrase) {
                                 const BARE_WAKE_REPLIES: &[&str] =
@@ -3472,6 +3535,7 @@ fn run_worker(
                                     || !task_results.is_empty()
                                     || paused_reply.is_some(),
                             ) {
+                                app_turns::note_command(&cmd);
                                 match cmd {
                                     LocalVoiceCmd::DismissUnresolved { session, all }
                                         if all
@@ -4218,6 +4282,7 @@ fn run_worker(
                                 json,
                                 &send,
                             );
+                            app_turns::note_replied(&result);
                             touched_sessions.extend(result.touched);
                             *active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             if result.cancelled {
@@ -4667,6 +4732,7 @@ fn run_worker(
                     json,
                     &send,
                 );
+                app_turns::note_update(&item.update, summary.as_deref(), needs_go_ahead);
                 *active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 if let Some(t) = &tray {
                     t.update(|s| s.flags.voice_thinking = false);
@@ -4845,6 +4911,7 @@ fn run_worker(
                 } else {
                     eprintln!("Jimmy (unresolved reminder): {reminder}");
                 }
+                app_turns::note_said(&reminder);
                 let mut prog = SpokenProgress::new(reminder.clone(), Some("unresolved items".into()));
                 prog.mark_started(now);
                 active_reply = Some(prog);
@@ -5005,6 +5072,7 @@ fn run_worker(
                             if !json {
                                 eprintln!("Jimmy ({topic}): {spoken}");
                             }
+                            app_turns::note_said(&spoken);
                             let mut prog =
                                 SpokenProgress::new(spoken.clone(), Some(topic.into()));
                             prog.mark_started(Instant::now());
@@ -6175,6 +6243,7 @@ fn handle_proactive_update(
                                         send(ClientEvent::SpeakFlush { turn: None });
                                         return (Some(notice), false);
                                     }
+                                    app_turns::note_auto_pilot(update, &act.action, &reason);
                                     return (None, false);
                                 }
                                 Err(err) => {
@@ -6251,8 +6320,11 @@ fn handle_proactive_update(
                         (None, false)
                     }
                 }
-                Err(err) if !cancel.load(Ordering::Acquire) && !json => {
-                    eprintln!("jimmy: auto-update summary skipped ({err:#})");
+                Err(err) if !cancel.load(Ordering::Acquire) => {
+                    app_turns::note_update_failed(update, &err);
+                    if !json {
+                        eprintln!("jimmy: auto-update summary skipped ({err:#})");
+                    }
                     (None, false)
                 }
                 Err(_) => (None, false),
@@ -6323,8 +6395,11 @@ fn handle_proactive_update(
                     (Some(reply), needs_go_ahead)
                 }
                 Ok(None) => (None, false),
-                Err(err) if !cancel.load(Ordering::Acquire) && !json => {
-                    eprintln!("jimmy: auto-update summary skipped ({err:#})");
+                Err(err) if !cancel.load(Ordering::Acquire) => {
+                    app_turns::note_update_failed(update, &err);
+                    if !json {
+                        eprintln!("jimmy: auto-update summary skipped ({err:#})");
+                    }
                     (None, false)
                 }
                 Err(_) => (None, false),
@@ -6409,6 +6484,7 @@ fn handle_turn(
                     .iter()
                     .filter_map(|t| t.target_session)
                     .collect();
+                app_turns::note_tasks(&outcome.queued_tasks);
                 let spoken_reply = (!outcome.was_cancel
                     && !outcome.spoken_reply.trim().is_empty())
                 .then(|| outcome.spoken_reply.clone());
@@ -6468,6 +6544,7 @@ fn handle_turn(
                 }
             }
             Err(err) => {
+                app_turns::note_turn_failed(&err);
                 if json {
                     let _ = print_json(&serde_json::json!({
                         "type": "plaud.error",
@@ -6611,6 +6688,7 @@ fn handle_turn(
                     }
                 }
                 Err(err) => {
+                    app_turns::note_turn_failed(&err);
                     if json {
                         let _ = print_json(&serde_json::json!({
                             "type": "plaud.error",
@@ -6688,6 +6766,7 @@ fn handle_turn(
                 }
             }
             Err(err) => {
+                app_turns::note_turn_failed(&err);
                 if json {
                     let _ = print_json(&serde_json::json!({
                         "type": "plaud.error",

@@ -2421,6 +2421,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "directories",
+ "getrandom 0.3.4",
  "jimmy-audio",
  "jimmy-core",
  "jimmy-parakeet",
@@ -2439,6 +2440,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
+ "tungstenite 0.29.0",
  "ureq",
  "zbus",
 ]

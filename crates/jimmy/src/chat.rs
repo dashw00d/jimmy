@@ -2,18 +2,20 @@
 //! full live Plexa context on every turn (sessions, live terminal dossier,
 //! unresolved go-aheads, recent action log, and watchdog state).
 use crate::{
+    app::{self, Client, Found},
     plaud::{load_assistant_prefs, resolve_vault},
     print_json,
 };
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::Args;
 use jimmy_plaud::{
     BackendKind, BackendRole, BackendSpec, CHAT_OPERATOR_INSTRUCTIONS, CliPlexaClient,
     DEFAULT_OPERATOR_MODEL, DEFAULT_STALE_HOURS, DetectedBackend, DetectedEnvironment,
     MissingCliBackend, OperatorBackend, OperatorConfig, PlexaClient, PlexaOperator,
-    STANDALONE_CHAT_INSTRUCTIONS, StreamCallbacks, WatchdogConfig, build_operator_backend,
+    STANDALONE_CHAT_INSTRUCTIONS, StreamCallbacks, Vault, WatchdogConfig, build_operator_backend,
     format_filtered_session_index_now,
 };
+use serde_json::{Value, json};
 use std::{
     cell::Cell,
     io::{self, BufRead, IsTerminal, Read, Write},
@@ -24,6 +26,7 @@ use std::{
     },
     time::Duration,
 };
+use tungstenite::Message;
 
 #[derive(Args, Debug, Clone)]
 pub struct ChatArgs {
@@ -53,29 +56,38 @@ pub struct ChatArgs {
     /// Optional extra custom instructions file (defaults to ~/.config/jimmy/operator.md if present).
     #[arg(long, env = "JIMMY_OPERATOR_INSTRUCTIONS")]
     pub instructions_file: Option<PathBuf>,
+    /// Use an assistant of its own instead of the Jimmy that's already running.
+    #[arg(long)]
+    pub standalone: bool,
+    /// Local port the running Jimmy serves its app on.
+    #[arg(long, env = "JIMMY_APP_PORT", default_value_t = app::DEFAULT_PORT)]
+    pub app_port: u16,
 }
 
 pub struct ChatOperatorBundle {
     pub op: PlexaOperator<CliPlexaClient, Box<dyn OperatorBackend>>,
     pub backend: Option<DetectedBackend>,
     pub model: String,
+}
+
+/// Which assistant CLI, model and vault to use, from the options, the saved
+/// preferences and what's installed.
+pub struct BackendChoice {
+    pub vault: Vault,
+    pub env: DetectedEnvironment,
+    pub backend: Option<DetectedBackend>,
+    pub model: String,
     pub plexa_bin: String,
     pub plexa_enabled: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn build_chat_operator(
+pub fn choose_backend(
     explicit_backend: Option<&str>,
     explicit_model: Option<String>,
     config_model: Option<String>,
     notes_dir: Option<PathBuf>,
     config_notes_dir: Option<PathBuf>,
-    instructions_file: Option<PathBuf>,
-    stale_hours: u64,
-    dry_run: bool,
-    max_turns: u32,
-    cwd_name: &str,
-) -> Result<ChatOperatorBundle> {
+) -> Result<BackendChoice> {
     let vault = resolve_vault(notes_dir, config_notes_dir)?;
     let detected = DetectedEnvironment::probe();
     let saved = load_assistant_prefs();
@@ -111,6 +123,43 @@ pub fn build_chat_operator(
             .map(|b| b.kind.default_model().to_owned())
             .unwrap_or_else(|| DEFAULT_OPERATOR_MODEL.to_owned())
     });
+    Ok(BackendChoice {
+        vault,
+        env: detected,
+        backend: chosen,
+        model,
+        plexa_bin,
+        plexa_enabled,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_chat_operator(
+    explicit_backend: Option<&str>,
+    explicit_model: Option<String>,
+    config_model: Option<String>,
+    notes_dir: Option<PathBuf>,
+    config_notes_dir: Option<PathBuf>,
+    instructions_file: Option<PathBuf>,
+    stale_hours: u64,
+    dry_run: bool,
+    max_turns: u32,
+    cwd_name: &str,
+) -> Result<ChatOperatorBundle> {
+    let BackendChoice {
+        vault,
+        env: _,
+        backend: chosen,
+        model,
+        plexa_bin,
+        plexa_enabled,
+    } = choose_backend(
+        explicit_backend,
+        explicit_model,
+        config_model,
+        notes_dir,
+        config_notes_dir,
+    )?;
     let cfg = OperatorConfig {
         model: model.clone(),
         plexa_bin: plexa_bin.clone(),
@@ -143,14 +192,187 @@ pub fn build_chat_operator(
             "No AI CLI detected (install Claude Code, Codex, OpenCode, or Agy).",
         )),
     };
-    let op = PlexaOperator::new(vault, CliPlexaClient::new(plexa_bin.clone()), backend, cfg);
+    let op = PlexaOperator::new(vault, CliPlexaClient::new(plexa_bin), backend, cfg);
     Ok(ChatOperatorBundle {
         op,
         backend: chosen,
         model,
-        plexa_bin,
-        plexa_enabled,
     })
+}
+
+/// The message given on the command line or piped in, if any.
+fn one_shot(prompt: &[String]) -> Result<Option<String>> {
+    if !prompt.is_empty() {
+        return Ok(Some(prompt.join(" ")));
+    }
+    if io::stdin().is_terminal() {
+        return Ok(None);
+    }
+    let mut text = String::new();
+    io::stdin().read_to_string(&mut text)?;
+    let text = text.trim();
+    Ok((!text.is_empty()).then(|| text.to_owned()))
+}
+
+/// Chats with the Jimmy that's already running, in the same conversation as
+/// speech and the app.
+fn attached(client: &Client, message: Option<String>, json: bool) -> Result<()> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let waiting = Arc::new(AtomicBool::new(false));
+    let (stop, busy) = (cancel.clone(), waiting.clone());
+    let _ = ctrlc::set_handler(move || {
+        if busy.load(Ordering::Acquire) {
+            stop.store(true, Ordering::Release);
+        } else {
+            eprintln!();
+            std::process::exit(0);
+        }
+    });
+    let mut seen = u64::MAX;
+    let mut ask = |text: &str| {
+        cancel.store(false, Ordering::Release);
+        waiting.store(true, Ordering::Release);
+        let answer = ask_attached(client, text, &cancel, &mut seen, !json);
+        waiting.store(false, Ordering::Release);
+        answer
+    };
+    if let Some(message) = message {
+        let reply = ask(&message)?;
+        if json {
+            return print_json(&reply);
+        }
+        println!("{}", reply["text"].as_str().unwrap_or_default());
+        return Ok(());
+    }
+    let state = client.get("/api/state")?;
+    eprintln!(
+        "\x1b[1mJimmy\x1b[0m · in the running conversation · {} sessions · {} waiting on you",
+        state["sessions"].as_array().map_or(0, Vec::len),
+        state["inbox"].as_array().map_or(0, Vec::len),
+    );
+    eprintln!(
+        "\x1b[2m/sessions, /inbox, /exit. Ctrl+C stops an answer. `jimmy chat --standalone` starts a separate one.\x1b[0m"
+    );
+    let mut line = String::new();
+    loop {
+        print!("\n\x1b[1;36myou>\x1b[0m ");
+        io::stdout().flush()?;
+        line.clear();
+        if io::stdin().lock().read_line(&mut line)? == 0 {
+            println!();
+            return Ok(());
+        }
+        match line.trim() {
+            "" => {}
+            "/exit" | "/quit" | "/q" => return Ok(()),
+            "/sessions" => print_sessions(&client.get("/api/state")?["sessions"], false),
+            "/inbox" | "/unresolved" => print_sessions(&client.get("/api/state")?["inbox"], true),
+            "/help" => eprintln!("/sessions  /inbox  /exit"),
+            other if other.starts_with('/') => {
+                eprintln!("Not here. Try /help, or `jimmy chat --standalone`.");
+            }
+            text => match ask(text) {
+                Ok(reply) => println!(
+                    "\x1b[1;32mjimmy>\x1b[0m {}",
+                    reply["text"].as_str().unwrap_or_default()
+                ),
+                Err(err) => eprintln!("\x1b[31m{err:#}\x1b[0m"),
+            },
+        }
+    }
+}
+
+fn print_sessions(rows: &Value, asking: bool) {
+    for row in rows.as_array().into_iter().flatten() {
+        let session = if asking { &row["session"] } else { row };
+        let text = |key: &str| session[key].as_str().unwrap_or_default();
+        let number = session["number"].as_u64().unwrap_or(0);
+        let status = text("status").replace('_', " ");
+        println!(
+            "{number:>4}  {status:<10} {} · {}",
+            text("project_name"),
+            text("title")
+        );
+        if asking {
+            let question = row["prompt"]["prompt"]["title"]
+                .as_str()
+                .or_else(|| row["action"]["detail"].as_str())
+                .unwrap_or_default();
+            println!("      {question}");
+        }
+    }
+}
+
+/// Sends `text` and waits for its answer. Updates that came in since the last
+/// one (`seen`) are printed on the way when `show` is set.
+fn ask_attached(
+    client: &Client,
+    text: &str,
+    cancel: &AtomicBool,
+    seen: &mut u64,
+    show: bool,
+) -> Result<Value> {
+    // Listen first, so even an instant answer isn't missed.
+    let mut live = client.live()?;
+    live.get_ref()
+        .set_read_timeout(Some(Duration::from_millis(250)))?;
+    let sent = client.post("/api/chat", &json!({"text": text, "terminal": true}))?;
+    let turn = sent["turn"].as_u64().unwrap_or(0);
+    let mut reply = Value::Null;
+    let mut asked_to_stop = false;
+    loop {
+        if cancel.load(Ordering::Acquire) && !asked_to_stop {
+            asked_to_stop = true;
+            client.post("/api/chat/cancel", &json!({"turn": turn}))?;
+        }
+        let event: Value = match live.read() {
+            Ok(Message::Text(text)) => serde_json::from_str(&text)?,
+            Ok(Message::Close(_)) => bail!("Jimmy stopped before answering."),
+            Ok(_) => continue,
+            Err(tungstenite::Error::Io(err))
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => bail!("Lost Jimmy before the answer came: {err}"),
+        };
+        let first = event["entries"].as_array().into_iter().flatten();
+        for entry in first.chain(event.get("entry")) {
+            let id = entry["id"].as_u64().unwrap_or(0);
+            if entry["kind"] == "update" && id > *seen && show {
+                eprintln!(
+                    "\x1b[2m  • #{} {}: {}\x1b[0m",
+                    entry["session"]["number"],
+                    entry["session"]["project"].as_str().unwrap_or_default(),
+                    entry["text"].as_str().unwrap_or_default()
+                );
+            }
+            if *seen == u64::MAX || id > *seen {
+                *seen = if *seen == u64::MAX { turn } else { id };
+            }
+            if entry["kind"] == "jimmy" && entry["turn"] == turn {
+                reply = entry.clone();
+            }
+            if id != turn {
+                continue;
+            }
+            match entry["turn_state"].as_str() {
+                Some("answered") => {
+                    let _ = live.close(None);
+                    return Ok(reply);
+                }
+                Some("cancelled") => bail!("Stopped."),
+                Some("failed") => bail!(
+                    "{}",
+                    entry["detail"].as_str().unwrap_or("Jimmy had no answer.")
+                ),
+                _ => {}
+            }
+        }
+    }
 }
 
 pub fn run(
@@ -159,6 +381,15 @@ pub fn run(
     config_model: Option<String>,
     json: bool,
 ) -> Result<()> {
+    // One conversation: join the Jimmy that's running, if there is one. A dry
+    // run needs its own, because the running one may change things.
+    if !args.standalone
+        && !args.dry_run
+        && let Ok(token) = crate::app_server::install_token()
+        && let Found::Jimmy(client) = app::find(args.app_port, &token)
+    {
+        return attached(&client, one_shot(&args.prompt)?, json);
+    }
     let mut bundle = build_chat_operator(
         args.backend.as_deref(),
         args.model,
@@ -172,19 +403,7 @@ pub fn run(
         ".chat-cwd",
     )?;
 
-    // One-shot mode: positional prompt OR piped stdin.
-    let one_shot = if !args.prompt.is_empty() {
-        Some(args.prompt.join(" "))
-    } else if !io::stdin().is_terminal() {
-        let mut buf = String::new();
-        io::stdin().read_to_string(&mut buf)?;
-        let trimmed = buf.trim().to_owned();
-        (!trimmed.is_empty()).then_some(trimmed)
-    } else {
-        None
-    };
-
-    if let Some(message) = one_shot {
+    if let Some(message) = one_shot(&args.prompt)? {
         let cancel = Arc::new(AtomicBool::new(false));
         let sig_cancel = cancel.clone();
         let _ = ctrlc::set_handler(move || {
