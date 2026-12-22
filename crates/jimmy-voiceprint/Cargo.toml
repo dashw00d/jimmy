@@ -1,0 +1,15 @@
+[package]
+name = "jimmy-voiceprint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+jimmy-core.workspace = true
+# The same runtime `parakeet-rs` links, so there is only one copy of it.
+ort = { version = "=2.0.0-rc.15", features = ["api-22"] }
+realfft = "3"
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

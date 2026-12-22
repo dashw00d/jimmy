@@ -2532,6 +2532,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "jimmy-voiceprint"
+version = "0.2.6"
+dependencies = [
+ "anyhow",
+ "jimmy-core",
+ "ort",
+ "realfft",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "jimmy-web"
 version = "0.2.6"
 dependencies = [
