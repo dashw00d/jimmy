@@ -12,6 +12,7 @@ jimmy-parakeet.workspace = true
 jimmy-plaud.workspace = true
 jimmy-whistle = { workspace = true, optional = true }
 jimmy-phonon.workspace = true
+jimmy-voiceprint.workspace = true
 jimmy-audio.workspace = true
 jimmy-rvoip = { workspace = true, optional = true }
 serde.workspace = true

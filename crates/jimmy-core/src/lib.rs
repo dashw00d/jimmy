@@ -26,7 +26,7 @@ use echo::{
 use voice::excerpt;
 use wake::{
     Call, Listening, find_call, find_wake, is_filler, is_quick_repeat_command,
-    mentions_name, strip_trailing_stop_word,
+    mentions_name, strip_trailing_stop_word, without_name,
 };
 
 const FRAME: usize = 320;
@@ -132,6 +132,9 @@ pub struct Settings {
     /// end of an utterance after a brief 700 ms pause, the phrase is stripped and the turn
     /// finalizes immediately without waiting for the full `endpoint_ms`.
     pub stop_words: Vec<String>,
+    /// Say "the assistant" instead of the wake name, so that the name in the
+    /// microphone always means that somebody else said it.
+    pub avoid_own_name: bool,
     pub input_rate: u32,
     pub output_codec: Codec,
     pub opus_supported: bool,
@@ -156,6 +159,7 @@ impl Default for Settings {
             retain_audio: false,
             post_speak_guard_ms: 0,
             stop_words: Vec::new(),
+            avoid_own_name: false,
             input_rate: INPUT_RATE,
             output_codec: Codec::Pcm16,
             opus_supported: false,
@@ -1856,7 +1860,10 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         }
     }
 
-    fn enqueue_speech(&mut self, text: String) {
+    fn enqueue_speech(&mut self, mut text: String) {
+        if self.settings.avoid_own_name {
+            text = without_name(&text, &self.settings.wake);
+        }
         self.followup = 0;
         self.name_window = 0;
         if !self.spoken_text.is_empty() {

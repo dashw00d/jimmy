@@ -397,3 +397,66 @@ pub(crate) fn mentions_name(words: &[Word], wake_phrase: &str) -> bool {
     wake_name(wake_phrase)
         .is_some_and(|name| words.iter().any(|w| is_name(&normalized(&w.text), &name)))
 }
+
+/// Rewrites what Jimmy is about to say so that it does not say its own name.
+/// The full wake phrase stays, because it is how Jimmy explains itself.
+pub(crate) fn without_name(text: &str, wake_phrase: &str) -> String {
+    let Some(name) = wake_name(wake_phrase) else {
+        return text.to_owned();
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut greeted = false;
+    for (index, piece) in text.split_inclusive(char::is_whitespace).enumerate() {
+        let word = piece.trim_matches(|c: char| !c.is_alphanumeric());
+        let (stem, ending) = match word.strip_suffix("'s").or(word.strip_suffix("’s")) {
+            Some(stem) => (stem, "'s"),
+            None => (word, ""),
+        };
+        if greeted || !is_name(&stem.to_lowercase(), &name) {
+            out.push_str(piece);
+            greeted = matches!(normalized(word).as_str(), "hey" | "hi" | "hello" | "im");
+            continue;
+        }
+        let starts = index == 0 || out.trim_end().ends_with(['.', '!', '?', ':']);
+        let spoken = if starts { "The assistant" } else { "the assistant" };
+        let after_the = out.trim_end().to_lowercase().ends_with(" the");
+        let spoken = if after_the { "assistant" } else { spoken };
+        out.push_str(&piece.replacen(word, &format!("{spoken}{ending}"), 1));
+        greeted = false;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jimmy_does_not_say_its_own_name() {
+        for (text, spoken) in [
+            (
+                "Jimmy session 61 finished the hub.",
+                "The assistant session 61 finished the hub.",
+            ),
+            (
+                "Done. I told jimmy's session, (Jimmy), to wait.",
+                "Done. I told the assistant's session, (the assistant), to wait.",
+            ),
+            (
+                "I pushed the Jimmy branch.",
+                "I pushed the assistant branch.",
+            ),
+            (
+                "Hey, I'm Jimmy. Say hey Jimmy anytime.",
+                "Hey, I'm Jimmy. Say hey Jimmy anytime.",
+            ),
+            ("Jim is a jimmying tool.", "Jim is a jimmying tool."),
+        ] {
+            assert_eq!(without_name(text, "hey jimmy"), spoken);
+        }
+        assert_eq!(
+            without_name("Nova told Jimmy.", "hey nova"),
+            "The assistant told Jimmy."
+        );
+    }
+}

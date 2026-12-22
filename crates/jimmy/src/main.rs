@@ -12,6 +12,7 @@ mod sip;
 mod talk;
 mod tray;
 mod updater;
+mod voice;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -223,6 +224,11 @@ Examples:
         #[command(subcommand)]
         command: service::ServiceCommand,
     },
+    /// Manage what Jimmy knows about the sound of your voice. It uses it to ignore the TV and other people.
+    Voice {
+        #[command(subcommand)]
+        command: voice::VoiceCommand,
+    },
     /// Toggle microphone mute on the running `jimmy plaud` instance.
     ToggleMute,
     /// Mute the microphone on the running `jimmy plaud` instance.
@@ -369,10 +375,13 @@ fn run() -> Result<()> {
             plaud_settings.retain_audio = true;
             plaud_settings.post_speak_guard_ms = 450;
             plaud_settings.stop_words = parse_stop_words(&args.stop_word);
+            plaud_settings.avoid_own_name = true;
             if args.no_tts {
                 plaud_settings.wake_reply = false;
             }
             let vault = plaud::resolve_vault(args.notes_dir, options.notes_dir)?;
+            let voice_match = (!args.no_voice_match)
+                .then(|| voice::load(models.clone(), vault.root().to_path_buf()));
             let detected_env = jimmy_plaud::DetectedEnvironment::probe();
             let saved_prefs = plaud::load_assistant_prefs();
             let explicit_backend = args
@@ -546,6 +555,7 @@ fn run() -> Result<()> {
                 stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 mic_tap: jimmy_plaud::MicTap::new(),
                 meeting_transcriber: Some(meeting_transcriber),
+                voice_match,
             };
             local::run(
                 stt,
@@ -571,6 +581,10 @@ fn run() -> Result<()> {
             plaud::run_watchdog_cli(args, options.notes_dir, options.router_model, json)?;
         }
         Command::Service { command } => service::run(command)?,
+        Command::Voice { command } => {
+            let vault = plaud::resolve_vault(None, options.notes_dir)?;
+            voice::run(&command, &models, vault.root())?;
+        }
         Command::ToggleMute => {
             let state = hotkey::send_control("toggle-mute")?;
             if json {

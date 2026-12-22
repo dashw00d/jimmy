@@ -1,7 +1,9 @@
 use crate::print_json;
 use anyhow::{Result, ensure};
 use jimmy_audio::{Capture, Hold, Playback};
-use jimmy_core::{AudioStep, AudioStream, Resampler, Session, Settings, Speech, Stt, Tts};
+use jimmy_core::{
+    AudioStep, AudioStream, Resampler, Session, Settings, Speech, Stt, Tts, TurnInfo,
+};
 use jimmy_phonon::Phonon;
 use jimmy_proto::{ClientEvent, Configure, INPUT_RATE, OUTPUT_RATE, ServerEvent};
 use std::{
@@ -218,11 +220,11 @@ impl ActiveHandler {
         matches!(self, Self::Plaud(_))
     }
 
-    fn event(&self, event: &ServerEvent, audio: Option<Vec<i16>>) {
+    fn event(&self, event: &ServerEvent, audio: Option<Vec<i16>>, info: Option<TurnInfo>) {
         match self {
             Self::None => {}
             Self::Talk(link) => link.event(event),
-            Self::Plaud(link) => link.event(event, audio),
+            Self::Plaud(link) => link.event(event, audio, info),
         }
     }
 
@@ -256,6 +258,14 @@ pub fn run(
     };
     let listening_cue = synthesize_listening_cue();
     let chunk_heard_cue = synthesize_chunk_heard_cue();
+    let mut voice_match = None;
+    let handler = match handler {
+        Handler::Plaud(mut starter) => {
+            voice_match = starter.voice_match.take();
+            Handler::Plaud(starter)
+        }
+        handler => handler,
+    };
     let mut retry_input = None;
     let mut was_aec = false;
     let mut capture = match Capture::open_with_aec(aec_enabled.load(Ordering::Acquire)) {
@@ -368,7 +378,7 @@ pub fn run(
     if json {
         let ready = session.poll().expect("session ready");
         print_json(&ready)?;
-        active.event(&ready, None);
+        active.event(&ready, None, None);
     }
     let mut holding = false;
     let mut eof = false;
@@ -385,6 +395,16 @@ pub fn run(
     let mut pace = Pace::new();
     let mut storm = Storm::new(0);
     while !stop.load(Ordering::Relaxed) {
+        if let Some(ready) = &voice_match {
+            match ready.try_recv() {
+                Ok(voice) => {
+                    session.set_voice_match(Some(voice));
+                    voice_match = None;
+                }
+                Err(TryRecvError::Disconnected) => voice_match = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         let mut stopped = false;
         for _ in 0..32 {
             match rx.try_recv() {
@@ -647,7 +667,10 @@ pub fn run(
             } else {
                 None
             };
-            active.event(&event, audio);
+            let info = matches!(event, ServerEvent::Final { .. })
+                .then(|| session.take_turn_info())
+                .flatten();
+            active.event(&event, audio, info);
         }
         if eof
             && !session.is_speaking()
@@ -703,6 +726,11 @@ pub fn run(
                     retry_input = Some(retry_capture(&error));
                 }
                 Err(error) => return Err(error),
+            }
+        }
+        while let Some(note) = session.take_note() {
+            if active.is_plaud() {
+                eprintln!("jimmy: {note}");
             }
         }
         let hearing_now = !muted && session.is_hearing_speech();

@@ -30,6 +30,7 @@ use jimmy_plaud::{
 /// Shared offline CPU speech-to-text callback used to transcribe dual-track
 /// meeting recordings in the background without loading a second model.
 pub type MeetingTranscriber = Arc<dyn Fn(&[i16]) -> Result<String> + Send + Sync>;
+use jimmy_core::{Speaker, TurnInfo, TurnSource};
 use jimmy_proto::{ClientEvent, Configure, EndReason, Mode, ServerEvent, Turn};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -85,6 +86,9 @@ pub struct PlaudArgs {
     /// Disable PipeWire WebRTC acoustic echo cancellation (enabled by default on Linux when available).
     #[arg(long, env = "JIMMY_NO_AEC")]
     pub no_aec: bool,
+    /// Do not tell your voice from others. Jimmy then answers anyone, and any TV, after a reply.
+    #[arg(long, env = "JIMMY_NO_VOICE_MATCH")]
+    pub no_voice_match: bool,
     /// Global hotkey to toggle microphone mute/unmute (e.g. "Ctrl+Alt+M", "Meta+Shift+M", or "none").
     #[arg(long, env = "JIMMY_MUTE_HOTKEY")]
     pub mute_hotkey: Option<String>,
@@ -154,6 +158,9 @@ impl PlaudArgs {
                 .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
                 .unwrap_or(false),
             no_aec: std::env::var("JIMMY_NO_AEC")
+                .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+                .unwrap_or(false),
+            no_voice_match: std::env::var("JIMMY_NO_VOICE_MATCH")
                 .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
                 .unwrap_or(false),
             mute_hotkey: std::env::var("JIMMY_MUTE_HOTKEY").ok(),
@@ -995,6 +1002,7 @@ pub struct PlaudStarter {
     pub stop: Arc<AtomicBool>,
     pub mic_tap: Arc<MicTap>,
     pub meeting_transcriber: Option<MeetingTranscriber>,
+    pub voice_match: Option<crate::voice::Ready>,
 }
 
 impl PlaudStarter {
@@ -1236,6 +1244,8 @@ enum PlaudMsg {
     Event {
         event: ServerEvent,
         audio: Option<Vec<i16>>,
+        /// Who spoke a final transcript, and what made Jimmy listen.
+        info: Option<TurnInfo>,
     },
     MicStateChanged {
         hearing: bool,
@@ -1262,7 +1272,7 @@ enum PlaudMsg {
 }
 
 impl PlaudLink {
-    pub fn event(&self, event: &ServerEvent, audio: Option<Vec<i16>>) {
+    pub fn event(&self, event: &ServerEvent, audio: Option<Vec<i16>>, info: Option<TurnInfo>) {
         if matches!(event, ServerEvent::SpeechStart { .. }) {
             // Only interrupt background proactive-update summarization on user
             // speech; never kill an in-flight user instruction before it sends.
@@ -1271,6 +1281,7 @@ impl PlaudLink {
         let _ = self.tx.send(PlaudMsg::Event {
             event: event.clone(),
             audio,
+            info,
         });
     }
 
@@ -1541,7 +1552,10 @@ impl ExchangeTracker {
             self.followup_until = None;
             return false;
         }
-        let open_followup = mode == Mode::Wake && followup_ms > 0;
+        // Nothing listens after an announcement until the user says a name.
+        let open_followup = mode == Mode::Wake
+            && followup_ms > 0
+            && self.kind != Some(ExchangeKind::ProactiveUpdate);
         let quick_wrap = std::mem::take(&mut self.quick_wrap);
         if quick_wrap && has_pending_updates {
             self.followup_until = None;
@@ -1565,7 +1579,7 @@ impl ExchangeTracker {
                     .then(|| now + Duration::from_secs(PTT_COOLDOWN_SECS));
             }
             Some(ExchangeKind::ProactiveUpdate) | None => {
-                self.hold_until = (!open_followup).then(|| now + Duration::from_secs(2));
+                self.hold_until = (!open_followup).then(|| now + ANNOUNCEMENT_GAP);
             }
         }
         open_followup
@@ -1676,6 +1690,11 @@ impl SpokenProgress {
     /// ran before interruption, snapping back to the nearest sentence or clause
     /// boundary so resuming always sounds natural and never skips unheard words.
     fn record_interruption(&mut self, now: Instant) {
+        if self.started_at.is_none() {
+            // The user was talking when it was their turn. None of it was heard.
+            self.current_intro_words = 0;
+            return;
+        }
         self.was_interrupted = true;
         let elapsed = self
             .started_at
@@ -1738,6 +1757,11 @@ fn snap_resume_word_index(words: &[&str], candidate: usize) -> usize {
     let backed = clamped.saturating_sub(2);
     if backed < 3 { 0 } else { backed }
 }
+
+/// Pause between announcements, long enough to call Jimmy by name.
+const ANNOUNCEMENT_GAP: Duration = Duration::from_secs(4);
+/// How long after the user spoke a result still counts as the answer to it.
+const EXPECTS_ANSWER: Duration = Duration::from_secs(90);
 
 /// Drop normal queued proactive updates that wait longer than 10 minutes
 /// (and interrupted updates older than 20 minutes) so stale alerts never
@@ -2107,6 +2131,17 @@ impl UpdateDeliveryState {
         self.pending.front()
     }
 
+    /// Forgets updates that were cut off, because the user said to stop.
+    fn drop_interrupted(&mut self, now: Instant) -> Vec<QueuedUpdate> {
+        let (dropped, kept): (Vec<_>, Vec<_>) =
+            self.pending.drain(..).partition(|q| q.was_interrupted);
+        self.pending = kept.into();
+        for item in &dropped {
+            self.record_silent_skip(&item.update, now);
+        }
+        dropped
+    }
+
     fn record_silent_skip(&mut self, update: &PlexaEventUpdate, now: Instant) {
         let key = (update.session_number, update.kind);
         self.last_announced.insert(key, (now, update.detail.clone()));
@@ -2217,6 +2252,10 @@ impl TaskResultDeliveryState {
         })
     }
 
+    fn drop_interrupted(&mut self) {
+        self.pending.retain(|item| !item.progress.was_interrupted);
+    }
+
     fn interrupt_in_flight(&mut self, now: Instant) -> bool {
         let Some(mut item) = self.in_flight.take() else {
             return false;
@@ -2250,6 +2289,28 @@ fn is_exchange_complete(mutated_plexa: bool, spoken_reply: &str, was_cancel: boo
         return true;
     }
     mutated_plexa && !spoken_reply.trim_end().ends_with('?')
+}
+
+/// How a turn began and how surely it was the user, for the log.
+fn describe_turn(info: TurnInfo) -> String {
+    let source = match info.source {
+        TurnSource::Wake => "wake phrase",
+        TurnSource::Name => "name",
+        TurnSource::Stop => "stop",
+        TurnSource::PushToTalk => "push-to-talk",
+        TurnSource::FollowUp => "follow-up",
+    };
+    match info.speaker {
+        Speaker::User(score) => format!("{source}, your voice {score:.2}"),
+        Speaker::Other(score) => format!("{source}, another voice {score:.2}"),
+        Speaker::Unsure => format!("{source}, voice unclear"),
+    }
+}
+
+/// Speaks something the user did not ask for. It never opens the microphone,
+/// and the session refuses it while the user is talking.
+fn announce(send: &impl Fn(ClientEvent), text: impl Into<String>) {
+    send(ClientEvent::Announce { text: text.into() });
 }
 
 fn run_worker(
@@ -2289,6 +2350,7 @@ fn run_worker(
         stop,
         mic_tap,
         meeting_transcriber,
+        voice_match: _,
     } = starter;
 
     let action_log = ActionLog::for_vault(brain.vault().root());
@@ -3119,7 +3181,7 @@ fn run_worker(
                             );
                         }
                     }
-                    PlaudMsg::Event { event, audio } => match event {
+                    PlaudMsg::Event { event, audio, info } => match event {
                         ServerEvent::Ready { .. } => {
                             ready_announced = true;
                             sync_hotwords(&brain, &mut last_hotwords, update_scope, mode, true);
@@ -3142,11 +3204,7 @@ fn run_worker(
                                     let greeting = brain.first_run_greeting(&wake_phrase);
                                     eprintln!("Jimmy (welcome): {greeting}");
                                     exchange.jimmy_speaking = true;
-                                    send(ClientEvent::SpeakAppend {
-                                        text: greeting,
-                                        turn: None,
-                                    });
-                                    send(ClientEvent::SpeakFlush { turn: None });
+                                    announce(&send, greeting);
                                 }
                             }
                             if let Some(period) = refresh_every {
@@ -3426,7 +3484,10 @@ fn run_worker(
                                 continue;
                             }
                             if !json {
-                                eprintln!("You: {text}");
+                                match info {
+                                    Some(info) => eprintln!("You ({}): {text}", describe_turn(info)),
+                                    None => eprintln!("You: {text}"),
+                                }
                             }
                             last_user_voice_at = now;
                             if is_bare_wake_phrase(text, &wake_phrase) {
@@ -3666,6 +3727,37 @@ fn run_worker(
                                             if let Some(t) = &tray {
                                                 t.update(|s| s.activity = TrayActivity::Listening);
                                             }
+                                        }
+                                        continue;
+                                    }
+                                    LocalVoiceCmd::StopTalking => {
+                                        // Drop what was cut off for good and stay quiet. The
+                                        // user heard enough of it to decide that.
+                                        paused_reply = None;
+                                        task_results.drop_interrupted();
+                                        for dropped in updates.drop_interrupted(now) {
+                                            record_update_log(
+                                                &action_log,
+                                                &dropped.log_id,
+                                                &dropped.update,
+                                                dropped
+                                                    .progress
+                                                    .as_ref()
+                                                    .map(|p| p.full_text.clone()),
+                                                ActionStatus::Delivered,
+                                            );
+                                        }
+                                        exchange.reset_idle();
+                                        let queued = updates.len();
+                                        if let Some(t) = &tray {
+                                            t.update(move |s| {
+                                                s.queued_updates = queued;
+                                                s.activity = TrayActivity::Listening;
+                                                s.flags.interrupted = false;
+                                            });
+                                        }
+                                        if !json {
+                                            eprintln!("jimmy: stopped talking");
                                         }
                                         continue;
                                     }
@@ -4296,16 +4388,17 @@ fn run_worker(
         }
         if recovered_speaking {
             active_reply = None;
-            if let Some(delivered) = updates.mark_delivered(now) {
+            // Nobody knows whether this was heard. Saying it again beats losing it.
+            if let Some(saved) = updates.interrupt_in_flight(now) {
                 record_update_log(
                     &action_log,
-                    &delivered.log_id,
-                    &delivered.update,
-                    Some(delivered.progress.full_text.clone()),
-                    ActionStatus::Delivered,
+                    &saved.log_id,
+                    &saved.update,
+                    saved.progress.as_ref().map(|p| p.full_text.clone()),
+                    ActionStatus::Interrupted,
                 );
             }
-            let _ = task_results.mark_delivered();
+            task_results.interrupt_in_flight(now);
             if !json {
                 eprintln!(
                     "jimmy: recovered wedged speaking state (SpeakStart/SpeakEnd missing) — releasing queued updates & watchdog"
@@ -4452,13 +4545,21 @@ fn run_worker(
                 ExchangeKind::Completed
             });
             if !no_tts {
+                // The user can answer right away if they asked a moment ago.
+                // Later on it is an announcement like any other.
+                let expected = item.needs_user || last_user_voice_at.elapsed() < EXPECTS_ANSWER;
                 task_results.mark_speaking(item);
                 exchange.jimmy_speaking = true;
-                send(ClientEvent::SpeakAppend {
-                    text: spoken,
-                    turn: None,
-                });
-                send(ClientEvent::SpeakFlush { turn: None });
+                if expected {
+                    send(ClientEvent::SpeakAppend {
+                        text: spoken,
+                        turn: None,
+                    });
+                    send(ClientEvent::SpeakFlush { turn: None });
+                } else {
+                    exchange.on_proactive_start();
+                    announce(&send, spoken);
+                }
             } else {
                 last_spoken = Some(item.progress.full_text);
             }
@@ -4637,11 +4738,7 @@ fn run_worker(
                     );
                 }
                 if !no_tts {
-                    send(ClientEvent::SpeakAppend {
-                        text: spoken,
-                        turn: None,
-                    });
-                    send(ClientEvent::SpeakFlush { turn: None });
+                    announce(&send, spoken);
                 }
                 (false, Some(prog))
             } else {
@@ -4851,11 +4948,7 @@ fn run_worker(
                 exchange.on_proactive_start();
                 exchange.jimmy_speaking = true;
                 last_activity_at = now;
-                send(ClientEvent::SpeakAppend {
-                    text: reminder,
-                    turn: None,
-                });
-                send(ClientEvent::SpeakFlush { turn: None });
+                announce(&send, reminder);
                 continue;
             }
         }
@@ -5012,11 +5105,7 @@ fn run_worker(
                             exchange.on_proactive_start();
                             exchange.mark_speak_queued(Instant::now());
                             last_activity_at = Instant::now();
-                            send(ClientEvent::SpeakAppend {
-                                text: spoken,
-                                turn: None,
-                            });
-                            send(ClientEvent::SpeakFlush { turn: None });
+                            announce(&send, spoken);
                         }
                     }
                 }
@@ -5324,6 +5413,7 @@ enum LocalVoiceCmd {
     ResetContext,
     DeliverUpdates,
     HoldOn,
+    StopTalking,
     RepeatLast,
     ThankYou,
     FinishExchange,
@@ -5937,6 +6027,24 @@ fn parse_local_voice_command(
         | "hang on"
         | "hold up"
         | "pause" => Some(LocalVoiceCmd::HoldOn),
+        "stop"
+        | "stop it"
+        | "stop talking"
+        | "stop please"
+        | "please stop"
+        | "shut up"
+        | "be quiet"
+        | "quiet"
+        | "enough"
+        | "that s enough"
+        | "cancel"
+        | "cancel that"
+        | "never mind"
+        | "nevermind"
+        | "forget it"
+        | "skip"
+        | "skip it"
+        | "skip that" => Some(LocalVoiceCmd::StopTalking),
         "repeat"
         | "repeat that"
         | "repeat please"
@@ -6168,11 +6276,7 @@ fn handle_proactive_update(
                                                 update.session_number, update.project_name
                                             );
                                         }
-                                        send(ClientEvent::SpeakAppend {
-                                            text: notice.clone(),
-                                            turn: None,
-                                        });
-                                        send(ClientEvent::SpeakFlush { turn: None });
+                                        announce(send, notice.clone());
                                         return (Some(notice), false);
                                     }
                                     return (None, false);
@@ -6186,11 +6290,7 @@ fn handle_proactive_update(
                                         eprintln!("Jimmy [AUTO-PILOT FAILED]: {escalation}");
                                     }
                                     if !no_tts {
-                                        send(ClientEvent::SpeakAppend {
-                                            text: escalation.clone(),
-                                            turn: None,
-                                        });
-                                        send(ClientEvent::SpeakFlush { turn: None });
+                                        announce(send, escalation.clone());
                                     }
                                     return (Some(escalation), true);
                                 }
@@ -6211,11 +6311,7 @@ fn handle_proactive_update(
                                 eprintln!("Jimmy [AUTO-PILOT LOOP GUARD]: {escalation}");
                             }
                             if !no_tts {
-                                send(ClientEvent::SpeakAppend {
-                                    text: escalation.clone(),
-                                    turn: None,
-                                });
-                                send(ClientEvent::SpeakFlush { turn: None });
+                                announce(send, escalation.clone());
                             }
                             return (Some(escalation), true);
                         }
@@ -6240,11 +6336,7 @@ fn handle_proactive_update(
                             );
                         }
                         if !no_tts {
-                            send(ClientEvent::SpeakAppend {
-                                text: reply.clone(),
-                                turn: None,
-                            });
-                            send(ClientEvent::SpeakFlush { turn: None });
+                            announce(send, reply.clone());
                         }
                         (Some(reply), needs_go_ahead)
                     } else {
@@ -6260,29 +6352,7 @@ fn handle_proactive_update(
         }
         PlaudBrain::DualAgentInit(_) => (None, false),
         PlaudBrain::Operator { op, .. } => {
-            let spoke_any = std::cell::Cell::new(false);
-            let mut buf = String::new();
-            let mut on_delta = |delta: &str| {
-                if cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                buf.push_str(delta);
-                // Buffer the first few characters so we don't accidentally speak "SILENT".
-                if !no_tts && !spoke_any.get() && buf.trim().len() >= 7 {
-                    if !buf.trim().eq_ignore_ascii_case("silent") {
-                        spoke_any.set(true);
-                        send(ClientEvent::SpeakAppend {
-                            text: buf.clone(),
-                            turn: None,
-                        });
-                    }
-                } else if !no_tts && spoke_any.get() {
-                    send(ClientEvent::SpeakAppend {
-                        text: delta.to_owned(),
-                        turn: None,
-                    });
-                }
-            };
+            let mut on_delta = |_: &str| {};
             let mut on_tool = |_: &str| {};
             match op.summarize_event_update(
                 update,
@@ -6312,13 +6382,7 @@ fn handle_proactive_update(
                         eprintln!("Plexa update (#{} {}): {reply}", update.session_number, update.project_name);
                     }
                     if !no_tts {
-                        if !spoke_any.get() {
-                            send(ClientEvent::SpeakAppend {
-                                text: reply.clone(),
-                                turn: None,
-                            });
-                        }
-                        send(ClientEvent::SpeakFlush { turn: None });
+                        announce(send, reply.clone());
                     }
                     (Some(reply), needs_go_ahead)
                 }
@@ -6370,11 +6434,7 @@ fn handle_proactive_update(
                 eprintln!("Plexa update: {msg}");
             }
             if !no_tts {
-                send(ClientEvent::SpeakAppend {
-                    text: msg.clone(),
-                    turn: None,
-                });
-                send(ClientEvent::SpeakFlush { turn: None });
+                announce(send, msg.clone());
             }
             (Some(msg), needs_go_ahead)
         }
@@ -7374,11 +7434,78 @@ mod tests {
         ex.on_proactive_start();
         ex.on_speak_start();
         ex.on_speak_end(t0 + Duration::from_secs(4), EndReason::Done, Mode::Wake, 12_000, false, true);
-        assert!(ex.blocks_updates(t0 + Duration::from_secs(10)));
         assert!(
-            !ex.blocks_updates(t0 + Duration::from_secs(17)),
-            "second queued proactive update should deliver after 12s followup, not 90s"
+            ex.blocks_updates(t0 + Duration::from_secs(7)),
+            "there must be a moment to call Jimmy by name before the next update"
         );
+        assert!(
+            !ex.blocks_updates(t0 + Duration::from_secs(9)),
+            "nothing listens after an update, so the next one need not wait long"
+        );
+    }
+
+    fn sample_update() -> PlexaEventUpdate {
+        PlexaEventUpdate {
+            kind: PlexaEventKind::Finished,
+            session_number: 1,
+            project: "/work/oven".into(),
+            project_name: "oven".into(),
+            title: "Bake".into(),
+            detail: String::new(),
+            is_subagent: false,
+        }
+    }
+
+    #[test]
+    fn an_update_refused_while_the_user_talks_is_said_in_full_later() {
+        let mut updates = UpdateDeliveryState::default();
+        let now = Instant::now();
+        let update = PlexaEventUpdate {
+            session_number: 5,
+            detail: "All tests pass.".into(),
+            ..sample_update()
+        };
+        assert!(updates.enqueue(update, now));
+        let item = updates.pop_next().unwrap();
+        let text = "Session five finished. All of its tests pass now.";
+        let progress = SpokenProgress::new(text.into(), None);
+        updates.mark_speaking(item.log_id, item.update, progress);
+        // The session refused it, so playback never started.
+        updates.interrupt_in_flight(now);
+        let mut item = updates.pop_next().unwrap();
+        let progress = item.progress.as_mut().unwrap();
+        assert_eq!(progress.prepare_next_utterance("Back to that update"), text);
+    }
+
+    #[test]
+    fn stop_drops_what_was_cut_off_and_nothing_else() {
+        let mut updates = UpdateDeliveryState::default();
+        let now = Instant::now();
+        for session_number in [5, 6] {
+            let update = PlexaEventUpdate {
+                session_number,
+                detail: format!("Session {session_number} is done."),
+                ..sample_update()
+            };
+            assert!(updates.enqueue(update, now));
+        }
+        let item = updates.pop_next().unwrap();
+        let repeat = item.update.clone();
+        let progress = SpokenProgress::new("Session five is done.".into(), None);
+        updates.mark_speaking(item.log_id, item.update, progress);
+        updates.mark_playback_started(now);
+        updates.interrupt_in_flight(now + Duration::from_secs(2));
+
+        assert_eq!(updates.drop_interrupted(now).len(), 1);
+        assert_eq!(updates.pop_next().unwrap().update.session_number, 6);
+        assert!(!updates.enqueue(repeat, now), "it must not come back");
+        for said in ["stop", "Jimmy, stop.", "never mind", "That's enough"] {
+            assert_eq!(
+                parse_local_voice_command(said, "hey jimmy", false),
+                Some(LocalVoiceCmd::StopTalking),
+                "{said}"
+            );
+        }
     }
 
     #[test]
@@ -7448,6 +7575,7 @@ mod tests {
             PlaudMsg::Event {
                 event: ServerEvent::SpeechEnd { turn: 1 },
                 audio: None,
+                info: None,
             },
             PlaudMsg::Event {
                 event: ServerEvent::Final {
@@ -7455,6 +7583,7 @@ mod tests {
                     transcript: jimmy_proto::Transcript::default(),
                 },
                 audio: None,
+                info: None,
             },
             PlaudMsg::Control(ControlAction::PttStart),
         ];

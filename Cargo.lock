@@ -2428,6 +2428,7 @@ dependencies = [
  "jimmy-plaud",
  "jimmy-proto",
  "jimmy-rvoip",
+ "jimmy-voiceprint",
  "jimmy-whistle",
  "ksni",
  "libc",
