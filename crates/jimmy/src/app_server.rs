@@ -39,7 +39,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -252,6 +252,8 @@ struct App {
     config: Config,
     lookups: Semaphore,
     talking: AtomicBool,
+    /// Counts how often a window said that its button is down.
+    talk_presses: AtomicU64,
     closing: watch::Receiver<bool>,
 }
 
@@ -276,6 +278,7 @@ impl AppServer {
             config,
             lookups: Semaphore::new(MAX_LOOKUPS),
             talking: AtomicBool::new(false),
+            talk_presses: AtomicU64::new(0),
             closing: closing.clone(),
         });
         listener.set_nonblocking(true)?;
@@ -539,6 +542,9 @@ async fn live(State(app): Shared, ws: WebSocketUpgrade) -> Response {
         .on_upgrade(move |socket| window(app, socket))
 }
 
+/// How long a window with its talk button held may take to reconnect.
+const TALK_GRACE: Duration = Duration::from_secs(2);
+
 async fn window(app: Arc<App>, mut socket: WebSocket) {
     app.hub.window_opened();
     // Nothing was refreshed while no window was open.
@@ -578,8 +584,17 @@ async fn window(app: Arc<App>, mut socket: WebSocket) {
         }
     }
     // Never leave the microphone open because a window went away mid-sentence.
-    if app.hub.window_closed() == 0 && app.talking.swap(false, Ordering::AcqRel) {
-        app.hub.command(HubCommand::PushToTalk(false));
+    // One that only lost its connection comes back and says it's still held.
+    let presses = app.talk_presses.load(Ordering::Acquire);
+    if app.hub.window_closed() == 0 && app.talking.load(Ordering::Acquire) {
+        tokio::spawn(async move {
+            tokio::time::sleep(TALK_GRACE).await;
+            if app.talk_presses.load(Ordering::Acquire) == presses
+                && app.talking.swap(false, Ordering::AcqRel)
+            {
+                app.hub.command(HubCommand::PushToTalk(false));
+            }
+        });
     }
 }
 
@@ -716,6 +731,12 @@ async fn talk(State(app): Shared, body: Body<Talk>) -> Response {
     };
     if !app.config.daemon_voice {
         return problem(StatusCode::CONFLICT, "This Jimmy has no microphone.");
+    }
+    if down && app.hub.status()["mic_muted"] == true {
+        return problem(StatusCode::CONFLICT, "The microphone is off. Turn it on first.");
+    }
+    if down {
+        app.talk_presses.fetch_add(1, Ordering::AcqRel);
     }
     if app.talking.swap(down, Ordering::AcqRel) != down {
         app.hub.command(HubCommand::PushToTalk(down));

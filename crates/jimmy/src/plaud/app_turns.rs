@@ -253,8 +253,15 @@ pub(super) fn connect(
                 trigger_cancel(&active, false);
                 return true;
             }
-            HubCommand::PushToTalk(true) => PlaudMsg::Control(ControlAction::PttStart),
-            HubCommand::PushToTalk(false) => PlaudMsg::Control(ControlAction::PttStop),
+            HubCommand::PushToTalk(down) => {
+                let what = if down { "pressed" } else { "let go" };
+                eprintln!("jimmy: the app's talk button was {what}");
+                PlaudMsg::Control(if down {
+                    ControlAction::PttStart
+                } else {
+                    ControlAction::PttStop
+                })
+            }
         };
         tx.send(message).is_ok()
     });

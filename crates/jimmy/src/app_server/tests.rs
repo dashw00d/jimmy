@@ -685,6 +685,45 @@ fn closing_the_last_window_lets_go_of_push_to_talk() {
 }
 
 #[test]
+fn a_window_that_reconnects_keeps_its_talk_button_held() {
+    let rig = rig();
+    let mut window = rig.window();
+    event(&mut window, |e| e["type"] == "hello");
+    assert_eq!(rig.post("/api/talk", json!({"down": true})).0, 200);
+    drop(window);
+    let mut window = rig.window();
+    event(&mut window, |e| e["type"] == "hello");
+    assert_eq!(rig.post("/api/talk", json!({"down": true})).0, 200);
+    thread::sleep(TALK_GRACE + Duration::from_millis(300));
+    assert!(matches!(
+        rig.commands.lock().unwrap()[..],
+        [HubCommand::PushToTalk(true)]
+    ));
+    assert_eq!(rig.post("/api/talk", json!({"down": false})).0, 200);
+    assert!(matches!(
+        rig.commands.lock().unwrap()[..],
+        [HubCommand::PushToTalk(true), HubCommand::PushToTalk(false)]
+    ));
+}
+
+#[test]
+fn a_reloaded_window_does_not_leave_the_microphone_open() {
+    let rig = rig();
+    let mut window = rig.window();
+    event(&mut window, |e| e["type"] == "hello");
+    assert_eq!(rig.post("/api/talk", json!({"down": true})).0, 200);
+    drop(window);
+    let mut window = rig.window();
+    event(&mut window, |e| e["type"] == "hello");
+    until(|| {
+        matches!(
+            rig.commands.lock().unwrap().last(),
+            Some(HubCommand::PushToTalk(false))
+        )
+    });
+}
+
+#[test]
 fn an_idle_app_asks_for_no_lists() {
     let rig = rig();
     let before = rig.source.lists.load(Ordering::SeqCst);

@@ -2424,6 +2424,47 @@ fn describe_turn(info: TurnInfo) -> String {
 
 /// Speaks something the user did not ask for. It never opens the microphone,
 /// and the session refuses it while the user is talking.
+/// How long push-to-talk goes on after the button is let go. People let go
+/// during their last word, and a mouse button or a window can lose its grip
+/// for a moment.
+const PTT_TAIL: Duration = Duration::from_millis(400);
+
+/// The push-to-talk button, wherever it is.
+#[derive(Default)]
+struct TalkButton {
+    pressed: Option<Instant>,
+    let_go: Option<Instant>,
+}
+
+impl TalkButton {
+    /// Whether this starts a turn. Pressed again right away, the last one goes on.
+    fn press(&mut self, now: Instant) -> bool {
+        if self.let_go.take().is_some() {
+            return false;
+        }
+        self.pressed = Some(now);
+        true
+    }
+
+    fn let_go(&mut self, now: Instant) {
+        if self.pressed.is_some() && self.let_go.is_none() {
+            self.let_go = Some(now);
+        }
+    }
+
+    /// How long until the turn ends, if the button isn't pressed again.
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        Some((self.let_go? + PTT_TAIL).saturating_duration_since(now))
+    }
+
+    /// Says once that the turn is over, and how long the button was held.
+    fn released(&mut self, now: Instant) -> Option<Duration> {
+        self.wait(now).filter(Duration::is_zero)?;
+        let let_go = self.let_go.take()?;
+        Some(let_go.saturating_duration_since(self.pressed.take()?))
+    }
+}
+
 fn announce(send: &impl Fn(ClientEvent), text: impl Into<String>) {
     send(ClientEvent::Announce { text: text.into() });
 }
@@ -2496,6 +2537,7 @@ fn run_worker(
     let mut active_reply: Option<SpokenProgress> = None;
     let mut paused_reply: Option<SpokenProgress> = None;
     let mut interrupt_flash_until: Option<Instant> = None;
+    let mut talk_button = TalkButton::default();
     let mut available_app_update: Option<crate::updater::UpdateInfo> = None;
     let mut install_app_update_when_idle = false;
     let mut ready_batch: Vec<PlaudMsg> = Vec::new();
@@ -2580,6 +2622,13 @@ fn run_worker(
     };
 
     'worker: loop {
+        if let Some(held) = talk_button.released(Instant::now()) {
+            if !json {
+                eprintln!("jimmy: push-to-talk — let go after {:.1}s", held.as_secs_f32());
+            }
+            exchange.on_user_end(Instant::now());
+            send(ClientEvent::ListenStop);
+        }
         // 1. Always drain ready messages in strict priority order first so user
         //    speech, Final transcripts, hotkeys, and tray commands ALWAYS run
         //    ahead of queued background Plexa updates.
@@ -2691,6 +2740,9 @@ fn run_worker(
                                 continue;
                             }
                             let now = Instant::now();
+                            if !talk_button.press(now) {
+                                continue;
+                            }
                             trigger_cancel(&active_cancel, true);
                             let mut did_interrupt = false;
                             if let Some(mut rep) = active_reply.take() {
@@ -2750,11 +2802,9 @@ fn run_worker(
                             send(ClientEvent::ListenStart);
                         }
                         ControlAction::PttStop => {
-                            if mic_muted.load(Ordering::Acquire) {
-                                continue;
+                            if !mic_muted.load(Ordering::Acquire) {
+                                talk_button.let_go(Instant::now());
                             }
-                            exchange.on_user_end(Instant::now());
-                            send(ClientEvent::ListenStop);
                         }
                         ControlAction::RunWatchdog => {
                             sync_auto_pilot(&auto_pilot_switch, &mut auto_pilot, &mut brain, &tray);
@@ -4451,6 +4501,7 @@ fn run_worker(
                             }
                             // A decision about a held action is answered at once.
                             let skip_ack = is_casual_backchannel_utterance(text)
+                                || only_agrees(text)
                                 || !matches!(
                                     held_actions.resolve_voice(text, trust),
                                     Ok(VoiceApproval::NotAnApproval) | Err(_)
@@ -4507,6 +4558,10 @@ fn run_worker(
                                     // Never leave the user hanging in dead silence after
                                     // already playing a thinking cue like "One moment."!
                                     let closeout = "All good.".to_owned();
+                                    if !json {
+                                        eprintln!("Jimmy (canned): {closeout}");
+                                    }
+                                    app_turns::note_said(&closeout);
                                     last_spoken = Some(closeout.clone());
                                     send(ClientEvent::SpeakAppend {
                                         text: closeout,
@@ -5292,6 +5347,9 @@ fn run_worker(
         if watchdog_requested {
             timeout = timeout.min(Duration::from_secs(10));
         }
+        if let Some(wait) = talk_button.wait(Instant::now()) {
+            timeout = timeout.min(wait);
+        }
         if unresolved.open_count() > 0 {
             timeout = timeout.min(Duration::from_secs(30));
         }
@@ -5738,6 +5796,21 @@ fn is_bare_wake_phrase(text: &str, wake_phrase: &str) -> bool {
 /// "okay", "huh, that's cool", "interesting") queued during speech — skipping
 /// the pre-LLM "One moment." cue lets Voice Jimmy stay pleasantly silent if no
 /// spoken reply is warranted.
+/// "Okay, cool, that works for me, um" asks for nothing, so "working on it"
+/// would be a strange thing to say first.
+fn only_agrees(text: &str) -> bool {
+    normalize_phrase(text).split_whitespace().all(|word| {
+        matches!(
+            word,
+            "okay" | "ok" | "cool" | "nice" | "great" | "good" | "perfect" | "awesome" | "alright"
+                | "yeah" | "yep" | "yes" | "sure" | "right" | "fine" | "thanks" | "thank" | "you"
+                | "that" | "thats" | "it" | "its" | "s" | "is" | "this" | "works" | "sounds"
+                | "looks" | "for" | "to" | "me" | "um" | "uh" | "oh" | "ah" | "hmm" | "well" | "so"
+                | "got" | "all" | "very" | "really" | "much" | "then" | "jimmy"
+        )
+    })
+}
+
 fn is_casual_backchannel_utterance(text: &str) -> bool {
     let norm = normalize_phrase(text);
     matches!(
@@ -7762,6 +7835,39 @@ mod tests {
         assert_eq!(turn(TurnSource::FollowUp, Speaker::Unsure), Ambient);
         assert_eq!(turn(TurnSource::Wake, Speaker::Other(0.0)), Ambient);
         assert_eq!(turn_trust(None), Ambient);
+    }
+
+    #[test]
+    fn push_to_talk_outlasts_a_button_that_slips() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut button = TalkButton::default();
+        button.let_go(at(0));
+        assert_eq!(button.wait(at(0)), None, "nothing was being said");
+
+        assert!(button.press(at(0)));
+        button.let_go(at(5_000));
+        assert_eq!(button.wait(at(5_100)), Some(Duration::from_millis(300)));
+        assert_eq!(button.released(at(5_100)), None);
+        assert!(!button.press(at(5_200)), "the same turn goes on");
+        assert_eq!(button.released(at(9_000)), None);
+
+        button.let_go(at(9_000));
+        // A second report of the same release doesn't put off the end.
+        button.let_go(at(9_300));
+        assert_eq!(button.released(at(9_400)), Some(Duration::from_millis(9_000)));
+        assert_eq!(button.released(at(9_500)), None);
+        assert!(button.press(at(9_600)), "this one is new");
+    }
+
+    #[test]
+    fn plain_agreement_needs_no_working_on_it() {
+        for text in ["Okay, cool. That works for me. Um", "Sounds good, thanks.", "Yeah that's fine"] {
+            assert!(only_agrees(text), "{text}");
+        }
+        for text in ["Okay, push it", "Yeah keep me posted", "That works, tell session five"] {
+            assert!(!only_agrees(text), "{text}");
+        }
     }
 
     #[test]

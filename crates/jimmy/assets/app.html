@@ -381,6 +381,8 @@ function receive(event) {
       // was here, and what's half-typed into it, until it has.
       if (event.loaded || !S.sessions.size) putBoard(event);
       S.voice = event.voice;
+      // The connection was lost for a moment while the button was held.
+      if (held && S.voice.daemon) api('/api/talk', { down: true }).catch(() => {});
       const newest = Math.max(0, ...S.entries.keys());
       // Older pages stay unless there's now a gap after them.
       if (!event.entries.length || event.entries[0].id > newest + 1) {
@@ -1141,6 +1143,7 @@ async function speakReply(entry) {
 // records and Jimmy writes down what it heard.
 let recorder = null;
 let held = false;
+let heldBy = '';
 
 async function talk(down) {
   if (held === down) return;
@@ -1198,11 +1201,15 @@ function wav(samples) {
   return view.buffer;
 }
 
-$('talk').onpointerdown = (e) => { if (e.button === 0) { $('talk').setPointerCapture(e.pointerId); talk(true); } };
-$('talk').onpointerup = $('talk').onpointercancel = () => talk(false);
-$('talk').onkeydown = (e) => { if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); talk(true); } };
+$('talk').onpointerdown = (e) => { if (e.button === 0) { $('talk').setPointerCapture(e.pointerId); heldBy = 'pointer'; talk(true); } };
+for (const type of ['pointerup', 'pointercancel']) window.addEventListener(type, () => { if (heldBy === 'pointer') talk(false); });
+$('talk').onkeydown = (e) => { if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); heldBy = 'key'; talk(true); } };
 $('talk').onkeyup = (e) => { if (e.key === ' ' || e.key === 'Enter') talk(false); };
-window.addEventListener('blur', () => talk(false));
+// Losing the focus for a moment doesn't mean the mouse button was let go, and
+// the page still hears when it is. A key that's let go elsewhere is never heard.
+window.addEventListener('blur', () => { if (heldBy === 'key') talk(false); });
+// In case that was missed: the mouse moves without a button.
+window.addEventListener('pointermove', (e) => { if (heldBy === 'pointer' && e.pointerType === 'mouse' && !e.buttons) talk(false); });
 
 // ---- One session ----
 
