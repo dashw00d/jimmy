@@ -1,0 +1,553 @@
+//! Every agent session as it stands now, and everything that's waiting on the
+//! user.
+//!
+//! The board follows each source's event stream and passes changes on as they
+//! arrive. It asks for a full list only when it starts, when a stream
+//! reconnects, when something ended, and once a minute while a window is open,
+//! in case an event was missed.
+use crate::{
+    agents::{AgentEvent, AgentSession, AgentSource, Delivery, ErrorKind, Prompt, SourceError},
+    hub::{Hub, Kind},
+};
+use anyhow::{Context, Result, bail};
+use jimmy_plaud::{PlexaClient, UnresolvedTracker};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const SAFETY_REFRESH: Duration = Duration::from_secs(60);
+/// Plexa can say an agent needs its person a moment before the question is
+/// readable, so an empty first look isn't the answer yet.
+const PROMPT_TRIES: u32 = 4;
+const PROMPT_RETRY: Duration = Duration::from_millis(1_200);
+
+/// Something Jimmy wants to do, or thinks a session is waiting to hear, that
+/// needs the user's yes first.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HeldAction {
+    pub id: String,
+    pub session: Option<u32>,
+    pub project: String,
+    pub title: String,
+    /// All of what's being decided, never shortened.
+    pub detail: String,
+    /// What the two buttons really do.
+    pub approve_label: String,
+    pub deny_label: String,
+    pub created_at: String,
+}
+
+/// Where held actions are kept and decided. The app needs nothing else from
+/// it, so a different store can be put in its place.
+pub trait Approvals: Send + Sync + 'static {
+    fn pending(&self) -> Vec<HeldAction>;
+    /// Goes ahead, and says what happened.
+    fn approve(&self, id: &str) -> Result<String>;
+    fn deny(&self, id: &str) -> Result<String>;
+}
+
+/// Approvals from what Jimmy tracks today: sessions that stopped to ask for a
+/// go-ahead in their final message.
+pub struct GoAheads<P> {
+    tracker: UnresolvedTracker,
+    plexa: P,
+    dry_run: bool,
+}
+
+impl<P: PlexaClient> GoAheads<P> {
+    pub fn new(vault: &Path, plexa: P, dry_run: bool) -> Self {
+        Self {
+            tracker: UnresolvedTracker::for_vault(vault),
+            plexa,
+            dry_run,
+        }
+    }
+
+    fn item(&self, id: &str) -> Result<jimmy_plaud::UnresolvedItem> {
+        self.tracker
+            .list(false)?
+            .into_iter()
+            .find(|i| i.id == id)
+            .context("That's already been dealt with.")
+    }
+}
+
+impl<P: PlexaClient + 'static> Approvals for GoAheads<P> {
+    fn pending(&self) -> Vec<HeldAction> {
+        self.tracker
+            .list(false)
+            .unwrap_or_default()
+            .into_iter()
+            // A live prompt is shown from the session itself, with its options.
+            .filter(|i| !i.from_needs_you)
+            .map(|i| HeldAction {
+                id: i.id,
+                session: Some(i.session_number),
+                project: i.project,
+                title: i.title,
+                detail: i.summary,
+                approve_label: "Reply “go ahead”".into(),
+                deny_label: "Dismiss".into(),
+                created_at: i.created_at,
+            })
+            .collect()
+    }
+
+    fn approve(&self, id: &str) -> Result<String> {
+        let item = self.item(id)?;
+        let number = item.session_number;
+        // Numbers are reused, so make sure this is still the same session.
+        let live = self
+            .plexa
+            .list_sessions()?
+            .into_iter()
+            .find(|s| s.number == number)
+            .with_context(|| format!("Session {number} has closed."))?;
+        if live.project_name() != item.project {
+            bail!("Session {number} is a different session now, so nothing was sent.");
+        }
+        if self.dry_run {
+            bail!("Dry run is on, so nothing was sent.");
+        }
+        let project = live.project_path();
+        self.plexa.send_message(
+            number,
+            (!project.is_empty()).then_some(project),
+            "Yes, go ahead.",
+        )?;
+        self.tracker.mark_acted_on(number, "approved in the app")?;
+        Ok(format!("Told #{number} to go ahead."))
+    }
+
+    fn deny(&self, id: &str) -> Result<String> {
+        let item = self.item(id)?;
+        self.tracker
+            .dismiss(item.session_number, "dismissed in the app")?;
+        Ok(format!("Dismissed #{}.", item.session_number))
+    }
+}
+
+/// What's known of a session's prompt.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum PromptState {
+    Loading,
+    Ready {
+        prompt: Box<Prompt>,
+    },
+    /// It needs its person, but not in a form that can be answered from here.
+    Unreadable,
+    /// Couldn't find out. Not the same as nothing being asked.
+    Unknown {
+        problem: String,
+    },
+}
+
+#[derive(Default)]
+struct State {
+    sessions: BTreeMap<String, AgentSession>,
+    prompts: HashMap<String, PromptState>,
+    /// Why a source can't be reached, by source.
+    offline: HashMap<&'static str, String>,
+    loaded: bool,
+    inbox: Value,
+}
+
+enum Job {
+    Refresh,
+    Prompt { id: String, tries: u32 },
+    Inbox,
+    Stop,
+}
+
+struct Inner {
+    sources: Vec<Arc<dyn AgentSource>>,
+    approvals: Arc<dyn Approvals>,
+    hub: Hub,
+    state: Mutex<State>,
+    jobs: mpsc::Sender<Job>,
+    stop: AtomicBool,
+}
+
+/// Cheap to clone. Stops following when [`Board::stop`] is called.
+#[derive(Clone)]
+pub struct Board(Arc<Inner>);
+
+impl Board {
+    pub fn start(
+        hub: Hub,
+        sources: Vec<Arc<dyn AgentSource>>,
+        approvals: Arc<dyn Approvals>,
+    ) -> Self {
+        let (jobs, queue) = mpsc::channel();
+        let board = Self(Arc::new(Inner {
+            sources,
+            approvals,
+            hub,
+            state: Mutex::new(State {
+                inbox: json!([]),
+                ..State::default()
+            }),
+            jobs,
+            stop: AtomicBool::new(false),
+        }));
+        for source in &board.0.sources {
+            let (board, source) = (board.clone(), source.clone());
+            thread::spawn(move || {
+                let sink = |event| board.on_event(source.id(), event);
+                source.follow(&board.0.stop, &sink);
+            });
+        }
+        let worker = board.clone();
+        thread::spawn(move || worker.work(&queue));
+        board
+    }
+
+    pub fn stop(&self) {
+        self.0.stop.store(true, Ordering::Release);
+        let _ = self.0.jobs.send(Job::Stop);
+    }
+
+    /// Asks for a fresh list, for when an event may have been missed.
+    pub fn refresh(&self) {
+        let _ = self.0.jobs.send(Job::Refresh);
+    }
+
+    /// Looks again at what's waiting on the user.
+    pub fn check_inbox(&self) {
+        let _ = self.0.jobs.send(Job::Inbox);
+    }
+
+    pub fn find(&self, id: &str) -> Option<(Arc<dyn AgentSource>, AgentSession)> {
+        let session = self.state().sessions.get(id).cloned()?;
+        let source = self
+            .0
+            .sources
+            .iter()
+            .find(|s| s.id() == session.source)?
+            .clone();
+        Some((source, session))
+    }
+
+    /// What `id` is asking, as last read.
+    pub fn prompt(&self, id: &str) -> Option<Prompt> {
+        match self.state().prompts.get(id)? {
+            PromptState::Ready { prompt } => Some((**prompt).clone()),
+            _ => None,
+        }
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let state = self.state();
+        json!({
+            "sessions": state.sessions.values().collect::<Vec<_>>(),
+            "inbox": state.inbox,
+            "sources": self.sources_json(&state),
+            "loaded": state.loaded,
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sources_json(&self, state: &State) -> Value {
+        self.0
+            .sources
+            .iter()
+            .map(|s| json!({"id": s.id(), "problem": state.offline.get(s.id())}))
+            .collect()
+    }
+
+    fn on_event(&self, source: &'static str, event: AgentEvent) {
+        match event {
+            AgentEvent::Connected | AgentEvent::Ended => self.refresh(),
+            AgentEvent::Disconnected(problem) => self.set_offline(source, Some(problem)),
+            AgentEvent::Changed(session) => self.put(session),
+            AgentEvent::Prompted { session, text } => {
+                self.mark_received(&session, &text);
+                self.put(session);
+            }
+        }
+    }
+
+    fn put(&self, session: AgentSession) {
+        let asks = session.needs_you();
+        let id = session.id.clone();
+        let mut state = self.state();
+        let before = state.sessions.insert(id.clone(), session.clone());
+        let changed = before.as_ref() != Some(&session);
+        let asked_before = before.is_some_and(|b| b.needs_you() && b.asking == session.asking);
+        if !asks {
+            state.prompts.remove(&id);
+        } else if !asked_before || !state.prompts.contains_key(&id) {
+            state.prompts.insert(id.clone(), PromptState::Loading);
+        }
+        if changed {
+            self.0
+                .hub
+                .emit(&json!({"type": "session", "session": session}));
+        }
+        drop(state);
+        if asks {
+            // Even when the wording is the same, it can be a new prompt.
+            let _ = self.0.jobs.send(Job::Prompt { id, tries: 0 });
+        }
+        self.check_inbox();
+    }
+
+    /// A queued message has reached its session.
+    fn mark_received(&self, session: &AgentSession, text: &str) {
+        let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let arrived = squash(text.trim_end_matches('…'));
+        if arrived.is_empty() {
+            return;
+        }
+        let waiting = self.0.hub.find(|e| {
+            e.kind == Kind::Direct
+                && e.delivery != Some(Delivery::Delivered)
+                && e.delivery != Some(Delivery::Failed)
+                && e.session.as_ref().and_then(|s| s.id.as_ref()) == Some(&session.id)
+                && squash(&e.text).starts_with(&arrived)
+        });
+        if let Some(entry) = waiting {
+            self.0.hub.change(entry.id, |e| {
+                e.delivery = Some(Delivery::Delivered);
+                e.detail = Some(format!("{} has it now.", session.label()));
+            });
+        }
+    }
+
+    fn set_offline(&self, source: &'static str, problem: Option<String>) {
+        let mut state = self.state();
+        let before = state.offline.get(source).cloned();
+        if before == problem {
+            return;
+        }
+        match problem {
+            Some(problem) => state.offline.insert(source, problem),
+            None => state.offline.remove(source),
+        };
+        let sources = self.sources_json(&state);
+        drop(state);
+        self.0
+            .hub
+            .emit(&json!({"type": "sources", "sources": sources}));
+    }
+
+    fn work(&self, queue: &mpsc::Receiver<Job>) {
+        let mut retries: Vec<(Instant, String, u32)> = Vec::new();
+        let mut refreshed = Instant::now();
+        loop {
+            let now = Instant::now();
+            let mut wake = SAFETY_REFRESH.saturating_sub(now - refreshed);
+            for (at, ..) in &retries {
+                wake = wake.min(at.saturating_duration_since(now));
+            }
+            // Take everything that's waiting, so a burst of events costs one look.
+            let mut jobs: Vec<Job> = queue
+                .recv_timeout(wake.max(Duration::from_millis(1)))
+                .into_iter()
+                .collect();
+            jobs.extend(queue.try_iter());
+            if self.0.stop.load(Ordering::Acquire) || jobs.iter().any(|j| matches!(j, Job::Stop)) {
+                return;
+            }
+            let now = Instant::now();
+            let due = now.duration_since(refreshed) >= SAFETY_REFRESH;
+            if due && self.0.hub.windows() == 0 {
+                refreshed = now;
+            }
+            let refresh =
+                (due && self.0.hub.windows() > 0) || jobs.iter().any(|j| matches!(j, Job::Refresh));
+            let mut prompts: BTreeMap<String, u32> = BTreeMap::new();
+            if refresh {
+                refreshed = now;
+                for id in self.reload() {
+                    prompts.insert(id, 0);
+                }
+            }
+            for job in jobs {
+                if let Job::Prompt { id, tries } = job {
+                    prompts.insert(id, tries);
+                }
+            }
+            retries.retain(|(at, id, tries)| {
+                let ready = *at <= now;
+                if ready {
+                    prompts.entry(id.clone()).or_insert(*tries);
+                }
+                !ready
+            });
+            for (id, tries) in self.load_prompts(prompts) {
+                retries.push((Instant::now() + PROMPT_RETRY, id, tries));
+            }
+            self.publish_inbox();
+        }
+    }
+
+    /// Lists every source again and returns the sessions whose prompt to read.
+    fn reload(&self) -> Vec<String> {
+        let mut asking = Vec::new();
+        for source in &self.0.sources {
+            let listed = match source.list() {
+                Ok(listed) => listed,
+                Err(err) => {
+                    self.set_offline(source.id(), Some(err.message));
+                    continue;
+                }
+            };
+            self.set_offline(source.id(), None);
+            let mut state = self.state();
+            state.loaded = true;
+            let gone: Vec<String> = state
+                .sessions
+                .values()
+                .filter(|s| s.source == source.id() && !listed.iter().any(|l| l.id == s.id))
+                .map(|s| s.id.clone())
+                .collect();
+            for id in gone {
+                state.sessions.remove(&id);
+                state.prompts.remove(&id);
+                self.0.hub.emit(&json!({"type": "session_gone", "id": id}));
+            }
+            for session in listed {
+                if session.needs_you() {
+                    asking.push(session.id.clone());
+                    state
+                        .prompts
+                        .entry(session.id.clone())
+                        .or_insert(PromptState::Loading);
+                } else {
+                    state.prompts.remove(&session.id);
+                }
+                if state.sessions.get(&session.id) != Some(&session) {
+                    self.0
+                        .hub
+                        .emit(&json!({"type": "session", "session": session}));
+                    state.sessions.insert(session.id.clone(), session);
+                }
+            }
+        }
+        asking
+    }
+
+    /// Reads prompts, a few at a time. Returns those worth another look.
+    fn load_prompts(&self, wanted: BTreeMap<String, u32>) -> Vec<(String, u32)> {
+        let wanted: Vec<_> = wanted
+            .into_iter()
+            .filter_map(|(id, tries)| Some((self.find(&id)?, tries)))
+            .filter(|((_, session), _)| session.needs_you())
+            .collect();
+        let mut again = Vec::new();
+        for few in wanted.chunks(4) {
+            let read: Vec<_> = thread::scope(|scope| {
+                let running: Vec<_> = few
+                    .iter()
+                    .map(|((source, session), _)| scope.spawn(|| source.prompt(&session.key)))
+                    .collect();
+                running
+                    .into_iter()
+                    .map(|r| {
+                        r.join().unwrap_or_else(|_| {
+                            Err(SourceError::new(ErrorKind::Failed, "It stopped working."))
+                        })
+                    })
+                    .collect()
+            });
+            for (((_, session), tries), result) in few.iter().zip(read) {
+                let retry = tries + 1 < PROMPT_TRIES;
+                let next = match result {
+                    Ok(Some(prompt)) => PromptState::Ready {
+                        prompt: Box::new(prompt),
+                    },
+                    Ok(None) if retry => PromptState::Loading,
+                    Ok(None) => PromptState::Unreadable,
+                    Err(err) => PromptState::Unknown {
+                        problem: err.message,
+                    },
+                };
+                if retry && !matches!(next, PromptState::Ready { .. }) {
+                    again.push((session.id.clone(), tries + 1));
+                }
+                let mut state = self.state();
+                // It may have been answered while this was being read.
+                if state
+                    .sessions
+                    .get(&session.id)
+                    .is_some_and(|s| s.needs_you())
+                {
+                    state.prompts.insert(session.id.clone(), next);
+                }
+            }
+        }
+        again
+    }
+
+    /// Forgets a prompt that was just answered, before the source says so.
+    pub fn answered(&self, id: &str) {
+        let mut state = self.state();
+        state.prompts.remove(id);
+        if let Some(session) = state.sessions.get_mut(id) {
+            session.asking = None;
+            if session.status == "needs_you" {
+                session.status = "working".into();
+            }
+            let session = session.clone();
+            self.0
+                .hub
+                .emit(&json!({"type": "session", "session": session}));
+        }
+        drop(state);
+        self.check_inbox();
+    }
+
+    fn publish_inbox(&self) {
+        let held = self.0.approvals.pending();
+        let mut state = self.state();
+        let mut items: Vec<Value> = state
+            .sessions
+            .values()
+            .filter(|s| s.needs_you())
+            .map(|s| {
+                let prompt = state.prompts.get(&s.id).unwrap_or(&PromptState::Loading);
+                json!({"type": "prompt", "id": s.id, "session": s, "prompt": prompt})
+            })
+            .collect();
+        for action in held {
+            let session = action
+                .session
+                .and_then(|n| state.sessions.values().find(|s| s.number == Some(n)));
+            // A session with a live prompt is already listed once.
+            if session.is_some_and(AgentSession::needs_you) {
+                continue;
+            }
+            items.push(json!({
+                "type": "held",
+                "id": action.id,
+                "session": session,
+                "action": action,
+            }));
+        }
+        let inbox = Value::from(items);
+        if inbox != state.inbox {
+            state.inbox = inbox.clone();
+            drop(state);
+            self.0.hub.emit(&json!({"type": "inbox", "inbox": inbox}));
+        }
+    }
+
+    pub fn approvals(&self) -> &dyn Approvals {
+        &*self.0.approvals
+    }
+}
