@@ -50,6 +50,8 @@ pub enum ActionStatus {
     Cancelled,
     Failed,
     DryRun,
+    /// An update that was not told to the user. The reply says why.
+    Skipped,
 }
 
 impl ActionStatus {
@@ -71,6 +73,7 @@ impl ActionStatus {
             Self::Cancelled => "cancelled",
             Self::Failed => "failed",
             Self::DryRun => "dry_run",
+            Self::Skipped => "skipped",
         }
     }
 
@@ -87,6 +90,7 @@ impl ActionStatus {
             Self::Cancelled => "CANCELLED",
             Self::Failed => "FAILED",
             Self::DryRun => "DRY_RUN",
+            Self::Skipped => "SKIPPED",
         }
     }
 }
@@ -288,7 +292,9 @@ impl ActionLog {
     /// `max_age_mins` (older entries stay on disk for `jimmy notes log`).
     pub fn format_recent_within_for_prompt(&self, limit: usize, max_age_mins: i64) -> String {
         let now = Utc::now();
-        let mut entries = self.list(None, None, limit.saturating_mul(3).max(limit)).unwrap_or_default();
+        let mut entries = self.list(None, None, 0).unwrap_or_default();
+        // What was left unsaid is for the log, not for the conversation.
+        entries.retain(|e| e.status != ActionStatus::Skipped);
         if max_age_mins > 0 {
             let cutoff_secs = max_age_mins * 60;
             entries.retain(|e| {

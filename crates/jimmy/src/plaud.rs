@@ -22,9 +22,10 @@ use jimmy_plaud::{
     STANDALONE_ACTION_INSTRUCTIONS, STANDALONE_VOICE_INSTRUCTIONS, StreamCallbacks, TurnTrust,
     UnresolvedTracker, VOICE_AGENT_INSTRUCTIONS, Vault, WATCHDOG_SYSTEM_INSTRUCTIONS,
     WatchdogConfig, WatchdogDecisionKind, WatchdogSweepReport, build_operator_backend,
-    extract_touched_sessions, guard, interrupt_and_send_with_retry, looks_like_waiting_for_approval,
-    run_watchdog_sweep, save_meeting_record, spawn_plexa_event_watcher,
-    summarize_meeting_transcript, transcribe_meeting_tracks,
+    extract_touched_sessions, guard, interrupt_and_send_with_retry, live_window_hours,
+    looks_like_waiting_for_approval, run_watchdog_sweep, save_meeting_record,
+    spawn_plexa_event_watcher, summarize_meeting_transcript, transcribe_meeting_tracks,
+    verify_update,
 };
 
 /// Shared offline CPU speech-to-text callback used to transcribe dual-track
@@ -569,6 +570,7 @@ pub enum ActionStatusArg {
     Cancelled,
     Failed,
     DryRun,
+    Skipped,
 }
 
 impl From<ActionStatusArg> for ActionStatus {
@@ -585,6 +587,7 @@ impl From<ActionStatusArg> for ActionStatus {
             ActionStatusArg::Cancelled => Self::Cancelled,
             ActionStatusArg::Failed => Self::Failed,
             ActionStatusArg::DryRun => Self::DryRun,
+            ActionStatusArg::Skipped => Self::Skipped,
         }
     }
 }
@@ -1777,9 +1780,6 @@ fn snap_resume_word_index(words: &[&str], candidate: usize) -> usize {
 /// trickle out long after the moment has passed.
 const MAX_QUEUED_UPDATE_AGE: Duration = Duration::from_secs(10 * 60);
 const MAX_INTERRUPTED_UPDATE_AGE: Duration = Duration::from_secs(20 * 60);
-/// Drop `session.finished` proactive updates if the live session's `active_at`
-/// is older than 15 minutes (guards against Plexa restart replays of idle tabs).
-const MAX_FINISHED_SESSION_AGE_SECS: i64 = 15 * 60;
 /// Run periodic garbage collection every 60 seconds, and auto-recycle Voice
 /// Jimmy's LLM context after 15 minutes of user inactivity so old conversations
 /// never pollute what is happening right now.
@@ -1795,6 +1795,8 @@ struct QueuedUpdate {
     progress: Option<SpokenProgress>,
     /// True once this update was interrupted mid-speech and re-queued.
     was_interrupted: bool,
+    /// Summarizing it went wrong before.
+    failed_once: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1804,6 +1806,7 @@ struct InFlightUpdate {
     progress: SpokenProgress,
 }
 
+const QUESTION_MEMORY: Duration = Duration::from_secs(10 * 60);
 const MAX_DELIVERED_UPDATE_HASHES: usize = 256;
 /// Canonical prefix length hashed for proactive update deduplication.
 /// Kept below `parse_plexa_event`'s 2,500-char truncation limit so a truncated
@@ -1811,36 +1814,40 @@ const MAX_DELIVERED_UPDATE_HASHES: usize = 256;
 /// exact same SHA-256 digest.
 const DEDUP_HASH_PREFIX_CHARS: usize = 2_000;
 
-/// Computes a deterministic SHA-256 fingerprint for `(session_number, kind, raw_text)`
-/// after normalizing whitespace and taking a canonical prefix. Returns `None` when
-/// `raw_text` has no non-whitespace content.
-fn update_content_hash(
-    session_number: u32,
-    kind: PlexaEventKind,
-    raw_text: &str,
-) -> Option<String> {
-    let normalized: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
+/// Fingerprint of what an update is about: the turn or the question when Plexa
+/// named it, or else the session, kind and text with whitespace normalized.
+/// `None` when neither is known.
+fn update_content_hash(update: &PlexaEventUpdate) -> Option<String> {
+    let mut hasher = Sha256::new();
+    if let Some(identity) = update.identity() {
+        hasher.update(identity.as_bytes());
+        return Some(hex_digest(hasher));
+    }
+    let normalized: String = update.detail.split_whitespace().collect::<Vec<_>>().join(" ");
     if normalized.is_empty() {
         return None;
     }
     let canonical: String = normalized.chars().take(DEDUP_HASH_PREFIX_CHARS).collect();
-    let kind_tag = match kind {
+    let kind_tag = match update.kind {
         PlexaEventKind::Finished => "finished",
         PlexaEventKind::NeedsYou => "needs_you",
         PlexaEventKind::Ended => "ended",
     };
-    let mut hasher = Sha256::new();
-    hasher.update(session_number.to_string().as_bytes());
+    hasher.update(update.session_number.to_string().as_bytes());
     hasher.update(b":");
     hasher.update(kind_tag.as_bytes());
     hasher.update(b":");
     hasher.update(canonical.as_bytes());
+    Some(hex_digest(hasher))
+}
+
+fn hex_digest(hasher: Sha256) -> String {
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
     for b in digest {
         let _ = write!(&mut hex, "{b:02x}");
     }
-    Some(hex)
+    hex
 }
 
 /// State machine guaranteeing proactive Plexa updates are NEVER lost when the
@@ -1860,6 +1867,11 @@ struct UpdateDeliveryState {
     delivered_hashes: HashSet<String>,
     delivered_order: VecDeque<String>,
     persist_path: Option<PathBuf>,
+    /// Questions told a short while ago. Not kept for long, because Plexa may
+    /// count its questions from one again.
+    asked: HashMap<String, Instant>,
+    /// Updates that were given up on, for the log.
+    dropped: Vec<(QueuedUpdate, &'static str)>,
 }
 
 impl UpdateDeliveryState {
@@ -1894,10 +1906,14 @@ impl UpdateDeliveryState {
     }
 
     fn record_delivered_hash(&mut self, update: &PlexaEventUpdate) {
-        let Some(hash) = update_content_hash(update.session_number, update.kind, &update.detail)
-        else {
+        let Some(hash) = update_content_hash(update) else {
             return;
         };
+        if update.kind == PlexaEventKind::NeedsYou {
+            self.asked.retain(|_, at| at.elapsed() < QUESTION_MEMORY);
+            self.asked.insert(hash, Instant::now());
+            return;
+        }
         if !self.insert_delivered_hash_in_memory(hash) {
             return;
         }
@@ -1920,11 +1936,13 @@ impl UpdateDeliveryState {
         }
     }
 
-    /// True if an update with the exact same `(session_number, kind, normalized raw text)`
-    /// hash was already read aloud (or intentionally silenced).
+    /// True if this turn or question was already read aloud (or deliberately
+    /// left unsaid).
     fn is_already_delivered(&self, update: &PlexaEventUpdate) -> bool {
-        update_content_hash(update.session_number, update.kind, &update.detail)
-            .is_some_and(|h| self.delivered_hashes.contains(&h))
+        update_content_hash(update).is_some_and(|hash| {
+            self.delivered_hashes.contains(&hash)
+                || self.asked.get(&hash).is_some_and(|at| at.elapsed() < QUESTION_MEMORY)
+        })
     }
 
     fn len(&self) -> usize {
@@ -1947,8 +1965,7 @@ impl UpdateDeliveryState {
     /// Garbage-collects stale queued updates past their TTL and old in-memory
     /// `last_announced` entries. Returns the number of dropped queued updates.
     fn prune_stale(&mut self, now: Instant) -> usize {
-        let before = self.pending.len();
-        self.pending.retain(|q| {
+        let (kept, expired): (Vec<_>, Vec<_>) = self.pending.drain(..).partition(|q| {
             let max_age = if q.was_interrupted {
                 MAX_INTERRUPTED_UPDATE_AGE
             } else {
@@ -1956,7 +1973,10 @@ impl UpdateDeliveryState {
             };
             now.saturating_duration_since(q.enqueued_at) < max_age
         });
-        let dropped = before.saturating_sub(self.pending.len());
+        self.pending = kept.into();
+        let dropped = expired.len();
+        self.dropped
+            .extend(expired.into_iter().map(|q| (q, "it waited too long for a quiet moment")));
         self.last_announced
             .retain(|_, (at, _)| now.saturating_duration_since(*at) < Duration::from_secs(30 * 60));
         dropped
@@ -1992,11 +2012,9 @@ impl UpdateDeliveryState {
     fn enqueue(&mut self, update: PlexaEventUpdate, now: Instant) -> bool {
         let key = (update.session_number, update.kind);
         let incoming_hash =
-            update_content_hash(update.session_number, update.kind, &update.detail);
+            update_content_hash(&update);
 
-        if let Some(ref hash) = incoming_hash
-            && self.delivered_hashes.contains(hash)
-        {
+        if self.is_already_delivered(&update) {
             return false;
         }
         if let Some((at, prev_detail)) = self.last_announced.get(&key) {
@@ -2005,7 +2023,11 @@ impl UpdateDeliveryState {
                 if elapsed < Duration::from_secs(60) {
                     return false;
                 }
-            } else if elapsed < Duration::from_secs(60) && *prev_detail == update.detail {
+            } else if elapsed < Duration::from_secs(60)
+                && *prev_detail == update.detail
+                // The same words about another turn or question are news.
+                && update.origin.subject.is_none()
+            {
                 return false;
             }
         }
@@ -2013,11 +2035,7 @@ impl UpdateDeliveryState {
             && active.update.session_number == update.session_number
             && active.update.kind == update.kind
         {
-            let active_hash = update_content_hash(
-                active.update.session_number,
-                active.update.kind,
-                &active.update.detail,
-            );
+            let active_hash = update_content_hash(&active.update);
             if incoming_hash.is_none() || incoming_hash == active_hash {
                 return false;
             }
@@ -2025,11 +2043,7 @@ impl UpdateDeliveryState {
         if let Some(existing) = self.pending.iter_mut().find(|q| {
             q.update.session_number == update.session_number && q.update.kind == update.kind
         }) {
-            let existing_hash = update_content_hash(
-                existing.update.session_number,
-                existing.update.kind,
-                &existing.update.detail,
-            );
+            let existing_hash = update_content_hash(&existing.update);
             if incoming_hash.is_some() && incoming_hash == existing_hash {
                 return false;
             }
@@ -2044,8 +2058,10 @@ impl UpdateDeliveryState {
             return false;
         }
         const MAX_QUEUED_UPDATES: usize = 16;
-        if self.pending.len() >= MAX_QUEUED_UPDATES {
-            self.pending.pop_front();
+        if self.pending.len() >= MAX_QUEUED_UPDATES
+            && let Some(oldest) = self.pending.pop_front()
+        {
+            self.dropped.push((oldest, "too many updates were waiting"));
         }
         self.pending.push_back(QueuedUpdate {
             log_id: ActionLogEntry::new_id("upd"),
@@ -2053,6 +2069,7 @@ impl UpdateDeliveryState {
             enqueued_at: now,
             progress: None,
             was_interrupted: false,
+            failed_once: false,
         });
         true
     }
@@ -2127,6 +2144,7 @@ impl UpdateDeliveryState {
                 enqueued_at: now,
                 progress: None,
                 was_interrupted: true,
+                failed_once: false,
             },
             None => QueuedUpdate {
                 log_id: active.log_id,
@@ -2134,6 +2152,7 @@ impl UpdateDeliveryState {
                 enqueued_at: now,
                 progress: Some(active.progress),
                 was_interrupted: true,
+                failed_once: false,
             },
         };
         self.pending.push_front(requeued);
@@ -2160,6 +2179,35 @@ struct PendingTaskResult {
 struct TaskResultDeliveryState {
     pending: VecDeque<PendingTaskResult>,
     in_flight: Option<PendingTaskResult>,
+    /// What was said lately, and about which session.
+    said: VecDeque<(Instant, Option<String>, String)>,
+}
+
+/// Saying the same thing about the same session again within this time is a
+/// repeat, not news.
+const REPEAT_WINDOW: Duration = Duration::from_secs(60);
+
+/// The words that matter when two confirmations are compared.
+fn plain_words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether `new` says nothing that `known` didn't already say.
+fn repeats(new: &str, known: &str) -> bool {
+    // "It picked it up" is news after "it hasn't picked it up yet".
+    const TURNS_IT_AROUND: &[&str] = &[
+        "t", "not", "no", "never", "cannot", "without", "yet", "until", "once", "when", "if",
+        "but", "failed", "waiting", "queued",
+    ];
+    let (new, known) = (plain_words(new), plain_words(known));
+    new.iter().all(|w| known.contains(w))
+        && !known
+            .iter()
+            .any(|w| TURNS_IT_AROUND.contains(&w.as_str()) && !new.contains(w))
 }
 
 impl TaskResultDeliveryState {
@@ -2171,7 +2219,37 @@ impl TaskResultDeliveryState {
         self.pending.iter().any(|p| p.progress.was_interrupted)
     }
 
+    /// Queues something to say. Confirmations about the same session are said
+    /// together, and one that adds nothing isn't said again.
     fn enqueue(&mut self, summary: String, topic: Option<String>, needs_user: bool) {
+        let same_topic = |item: &PendingTaskResult| topic.is_some() && item.progress.topic == topic;
+        let queued = self
+            .in_flight
+            .iter()
+            .chain(&self.pending)
+            .any(|q| same_topic(q) && q.needs_user >= needs_user && repeats(&summary, &q.progress.full_text));
+        self.said.retain(|(at, ..)| at.elapsed() < REPEAT_WINDOW);
+        let said = !needs_user
+            && topic.is_some()
+            && self.said.iter().any(|(_, about, text)| *about == topic && repeats(&summary, text));
+        if queued || said {
+            return;
+        }
+        if !needs_user
+            && let Some(waiting) = self
+                .pending
+                .iter_mut()
+                .find(|q| same_topic(q) && !q.needs_user && !q.progress.was_interrupted)
+        {
+            let known = &waiting.progress.full_text;
+            let text = if repeats(known, &summary) {
+                summary
+            } else {
+                format!("{} {summary}", known.trim_end())
+            };
+            waiting.progress = SpokenProgress::new(text, topic);
+            return;
+        }
         self.pending.push_back(PendingTaskResult {
             progress: SpokenProgress::new(summary, topic),
             needs_user,
@@ -2195,6 +2273,11 @@ impl TaskResultDeliveryState {
     fn mark_delivered(&mut self) -> Option<String> {
         self.in_flight.take().map(|mut item| {
             item.progress.fully_delivered = true;
+            self.said.push_back((
+                Instant::now(),
+                item.progress.topic.clone(),
+                item.progress.full_text.clone(),
+            ));
             item.progress.full_text
         })
     }
@@ -3066,23 +3149,27 @@ fn run_worker(
                             } else {
                                 update.detail.clone()
                             };
-                            let _ = unresolved.record_open(
-                                update.session_number,
-                                &update.project_name,
-                                &update.title,
-                                &detail_text,
-                            );
+                            // Only what was read from the session itself; the
+                            // rest is recorded once it has been checked.
+                            if update.origin.verified {
+                                let _ = unresolved.record_update(&update, &detail_text);
+                            }
                             let open_unresolved = unresolved.open_count();
                             if let Some(t) = &tray {
                                 t.update(move |s| s.unresolved_count = open_unresolved);
                             }
                         }
-                        if updates_muted {
-                            continue;
-                        }
-                        if update_scope == UpdateScope::Touched
+                        let unwanted = if updates_muted {
+                            Some("updates are muted")
+                        } else if update_scope == UpdateScope::Touched
                             && !touched_sessions.contains(&update.session_number)
                         {
+                            Some("it is about a session you haven't talked about")
+                        } else {
+                            None
+                        };
+                        if let Some(reason) = unwanted {
+                            log_skip(&action_log, None, &update, reason, json);
                             continue;
                         }
                         let now = Instant::now();
@@ -4340,6 +4427,9 @@ fn run_worker(
         if now.saturating_duration_since(last_gc_at) >= GC_INTERVAL {
             last_gc_at = now;
             let dropped_updates = updates.prune_stale(now);
+            for (item, reason) in updates.dropped.drain(..) {
+                log_skip(&action_log, Some(&item.log_id), &item.update, reason, true);
+            }
             let pruned_unres = unresolved
                 .prune_stale_now(DEFAULT_UNRESOLVED_STALE_SECS)
                 .unwrap_or(0);
@@ -4480,86 +4570,34 @@ fn run_worker(
             } else {
                 MAX_QUEUED_UPDATE_AGE
             };
+            let mut drop_reason = None;
             if now.saturating_duration_since(item.enqueued_at) >= max_age {
-                if !json {
-                    eprintln!(
-                        "jimmy: GC dropped expired queued update #{} {} ({:?})",
-                        item.update.session_number, item.update.project_name, item.update.kind
-                    );
-                }
-                continue;
-            }
-            if item.update.kind == PlexaEventKind::NeedsYou
+                drop_reason = Some("it waited too long for a quiet moment".to_owned());
+            } else if item.update.kind == PlexaEventKind::NeedsYou
                 && unresolved.is_dismissed_active(item.update.session_number)
             {
-                if !json {
-                    eprintln!(
-                        "jimmy: skipped dismissed NeedsYou alert for #{} {}",
-                        item.update.session_number, item.update.project_name
-                    );
-                }
-                continue;
-            }
-            if brain.is_plexa_enabled() {
+                drop_reason = Some("you dismissed it".to_owned());
+            } else if brain.is_plexa_enabled() {
                 let client = CliPlexaClient::new(brain.plexa_bin());
                 if let Ok(live_sessions) = client.list_sessions() {
-                    let live = live_sessions
-                        .iter()
-                        .find(|s| s.number == item.update.session_number);
-                    let drop_reason: Option<&'static str> = match (item.update.kind, live) {
-                        (_, None) => Some("session closed"),
-                        (PlexaEventKind::NeedsYou, Some(s)) if !s.needs_attention() => {
-                            Some("prompt already cleared (session is no longer needs_you)")
-                        }
-                        (PlexaEventKind::NeedsYou, Some(s))
-                            if !s.is_fresh_in_snapshot_now(
-                                &live_sessions,
-                                if stale_hours == 0 { 24 } else { stale_hours },
-                            ) =>
-                        {
-                            Some("stale or restart-boot needs_you session")
-                        }
-                        (PlexaEventKind::NeedsYou, Some(s)) => {
-                            let proj = {
-                                let p = s.project_path();
-                                (!p.is_empty()).then_some(p)
-                            };
-                            match client.pending_prompt(s.number, proj) {
-                                Ok(PendingPrompt::Asking(prompt)) => {
-                                    // Always speak the LIVE prompt, never stale cached text.
-                                    item.update.detail = prompt.full_text();
-                                    None
-                                }
-                                Ok(PendingPrompt::None) => {
-                                    Some("no live pending prompt on session")
-                                }
-                                // Plexa still says it needs you, so a slow answer
-                                // is no reason to drop a real approval.
-                                Ok(PendingPrompt::Unknown(_)) | Err(_) => None,
+                    match verify_update(&client, &live_sessions, &item.update, stale_hours) {
+                        Ok(live) => {
+                            item.update.session_number = live.session.number;
+                            // Always the live prompt, never stale cached text.
+                            if let Some(prompt) = &live.prompt {
+                                item.update.detail = live.detail;
+                                item.update.origin.verified = true;
+                                item.update.origin.subject = prompt.id.map(|id| id.to_string());
+                                let _ = unresolved.record_update(&item.update, &item.update.detail);
                             }
                         }
-                        (PlexaEventKind::Finished, Some(s)) if s.is_working() => {
-                            Some("session already moved on to a new turn")
-                        }
-                        (PlexaEventKind::Finished, Some(s))
-                            if !s.is_active_within_secs(MAX_FINISHED_SESSION_AGE_SECS) =>
-                        {
-                            Some("stale idle session (inactive > 15m)")
-                        }
-                        _ => None,
-                    };
-                    if let Some(reason) = drop_reason {
-                        if !json {
-                            eprintln!(
-                                "jimmy: GC skipped stale Plexa update #{} {} ({:?}) — {reason}",
-                                item.update.session_number,
-                                item.update.project_name,
-                                item.update.kind
-                            );
-                        }
-                        continue;
+                        Err(why) => drop_reason = Some(why),
                     }
                 }
+            }
+            if let Some(reason) = drop_reason {
+                log_skip(&action_log, Some(&item.log_id), &item.update, &reason, json);
+                continue;
             }
             // Resolve empty-detail poller events to the actual latest session
             // message BEFORE deduplication & LLM summarization so repeated
@@ -4610,6 +4648,7 @@ fn run_worker(
                 );
             }
             exchange.on_proactive_start();
+            let mut skipped_because = "there was nothing worth saying".to_owned();
 
             let (interrupted_during_llm, progress_opt) = if let Some(mut prog) = item.progress.take()
             {
@@ -4653,7 +4692,7 @@ fn run_worker(
                     last_user_voice_at.elapsed() < Duration::from_secs(45 * 60);
                 sync_auto_pilot(&auto_pilot_switch, &mut auto_pilot, &mut brain, &tray);
                 let mut quiet = None;
-                let (summary, needs_go_ahead) = handle_proactive_update(
+                let (mut summary, needs_go_ahead) = handle_proactive_update(
                     &mut brain,
                     &item.update,
                     &mut quiet,
@@ -4670,15 +4709,41 @@ fn run_worker(
                 if needs_go_ahead
                     && let Some(ref sum_text) = summary
                 {
-                    let _ = unresolved.record_open(
-                        item.update.session_number,
-                        &item.update.project_name,
-                        &item.update.title,
-                        sum_text,
-                    );
+                    let _ = unresolved.record_update(&item.update, sum_text);
                     let open_unresolved = unresolved.open_count();
                     if let Some(t) = &tray {
                         t.update(move |s| s.unresolved_count = open_unresolved);
+                    }
+                }
+                let is_cancelled = cancel.load(Ordering::Acquire);
+                if summary.is_none() && !is_cancelled {
+                    match quiet {
+                        Some(Quiet::Failed(err)) if !item.failed_once => {
+                            if !json {
+                                eprintln!("jimmy: update summary failed, trying again ({err})");
+                            }
+                            item.failed_once = true;
+                            updates.requeue_from_summarizing(item);
+                            exchange.kind = None;
+                            continue;
+                        }
+                        Some(Quiet::Failed(err)) => {
+                            if !json {
+                                eprintln!("jimmy: update summary failed again ({err})");
+                            }
+                            // Better the bare fact than nothing at all.
+                            let plain = plain_update(&item.update);
+                            if !no_tts {
+                                send(ClientEvent::SpeakAppend {
+                                    text: plain.clone(),
+                                    turn: None,
+                                });
+                                send(ClientEvent::SpeakFlush { turn: None });
+                            }
+                            summary = Some(plain);
+                        }
+                        Some(Quiet::ByChoice(why)) => skipped_because = why,
+                        None => {}
                     }
                 }
                 let topic = Some(format!(
@@ -4686,10 +4751,7 @@ fn run_worker(
                     item.update.project_name.replace(['_', '-'], " "),
                     item.update.session_number
                 ));
-                (
-                    cancel.load(Ordering::Acquire),
-                    summary.map(|text| SpokenProgress::new(text, topic)),
-                )
+                (is_cancelled, summary.map(|text| SpokenProgress::new(text, topic)))
             };
             last_activity_at = Instant::now();
 
@@ -4743,12 +4805,7 @@ fn run_worker(
                 }
             } else {
                 updates.record_silent_skip(&item.update, Instant::now());
-                if !json {
-                    eprintln!(
-                        "jimmy: Plexa event #{} {} skipped (silent/cancelled)",
-                        item.update.session_number, item.update.project_name
-                    );
-                }
+                log_skip(&action_log, Some(&item.log_id), &item.update, &skipped_because, json);
                 exchange.kind = None;
                 if let Some(t) = &tray {
                     t.update(|s| s.activity = TrayActivity::Listening);
@@ -4791,11 +4848,10 @@ fn run_worker(
                             return false;
                         }
                         if item.from_needs_you {
-                            let effective_stale = if stale_hours == 0 { 24 } else { stale_hours };
                             if !live.needs_attention()
                                 || !live.is_fresh_in_snapshot_now(
                                     &live_sessions,
-                                    effective_stale,
+                                    live_window_hours(stale_hours),
                                 )
                             {
                                 let _ = unresolved
@@ -4806,10 +4862,15 @@ fn run_worker(
                                 let p = live.project_path();
                                 (!p.is_empty()).then_some(p)
                             };
-                            if let Ok(PendingPrompt::None) = client.pending_prompt(live.number, proj) {
-                                let _ = unresolved
-                                    .mark_acted_on(live.number, "live prompt no longer active");
-                                return false;
+                            match client.pending_prompt(live.number, proj) {
+                                Ok(PendingPrompt::Asking(_)) => {}
+                                Ok(PendingPrompt::None) => {
+                                    let _ = unresolved
+                                        .expire(live.number, "live prompt no longer active");
+                                    return false;
+                                }
+                                // Not known to be asking, so not this time.
+                                Ok(PendingPrompt::Unknown(_)) | Err(_) => return false,
                             }
                         } else if !live.is_active_within_secs(DEFAULT_UNRESOLVED_STALE_SECS) {
                             let _ = unresolved.expire(live.number, "expired (stale idle)");
@@ -5291,6 +5352,43 @@ fn record_update_log(
         status,
     );
     let _ = log.upsert(entry);
+}
+
+/// Writes down that an update was not told, and why.
+fn log_skip(
+    log: &ActionLog,
+    log_id: Option<&str>,
+    update: &PlexaEventUpdate,
+    reason: &str,
+    json: bool,
+) {
+    if !json {
+        eprintln!(
+            "jimmy: Plexa update #{} {} ({:?}) not told: {reason}",
+            update.session_number, update.project_name, update.kind
+        );
+    }
+    let id = log_id.map_or_else(|| ActionLogEntry::new_id("upd"), str::to_owned);
+    let reply = Some(format!("Not told: {reason}."));
+    record_update_log(log, &id, update, reply, ActionStatus::Skipped);
+}
+
+/// What is known about an update without a summary.
+fn plain_update(update: &PlexaEventUpdate) -> String {
+    let what = match update.kind {
+        PlexaEventKind::Finished if update.origin.stuck.is_some() => {
+            "has stopped, but still shows as working"
+        }
+        PlexaEventKind::Finished => "finished",
+        PlexaEventKind::NeedsYou => "needs an answer from you",
+        PlexaEventKind::Ended => "stopped unexpectedly",
+    };
+    format!(
+        "{}, {} (session {}) {what}. I couldn't get a summary, so have a look yourself.",
+        update.project_name.replace(['_', '-'], " "),
+        update.title,
+        update.session_number,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7505,6 +7603,7 @@ mod tests {
                 title: "t".into(),
                 detail: String::new(),
                 is_subagent: false,
+                origin: Default::default(),
             }),
             PlaudMsg::Event {
                 event: ServerEvent::SpeechEnd { turn: 1 },
@@ -7599,6 +7698,7 @@ mod tests {
             title: "T".into(),
             detail: detail.into(),
             is_subagent: false,
+            origin: Default::default(),
         };
 
         // 1. Deduplicates while preserving FIFO order.
@@ -7870,6 +7970,85 @@ mod tests {
     }
 
     #[test]
+    fn confirmations_about_one_session_are_said_together_and_once() {
+        let mut st = TaskResultDeliveryState::default();
+        let topic = || Some("demo session 5".to_owned());
+        st.enqueue("Sent that to demo, session 5.".into(), topic(), false);
+        st.enqueue("Sent that to session 5.".into(), topic(), false);
+        st.enqueue("It picked it up.".into(), topic(), false);
+        st.enqueue("Sent that to session 6.".into(), Some("demo session 6".into()), false);
+        let first = st.pop_next().unwrap();
+        assert_eq!(first.progress.full_text, "Sent that to demo, session 5. It picked it up.");
+        st.mark_speaking(first);
+        st.enqueue("Sent that to session 5.".into(), topic(), false);
+        st.mark_delivered();
+        st.enqueue("Sent that to session 5!".into(), topic(), false);
+        assert_eq!(st.pending.len(), 1, "only session 6 is left");
+
+        assert!(repeats("Sent it.", "Sent it to session 5."));
+        assert!(!repeats("It picked it up.", "It hasn't picked it up yet."));
+
+        // News and questions are never swallowed.
+        st.enqueue("Session 5 failed 3 tests.".into(), topic(), false);
+        st.enqueue("Should session 5 go on?".into(), topic(), true);
+        assert_eq!(st.pending.len(), 3);
+        assert!(st.pending.back().unwrap().needs_user);
+    }
+
+    #[test]
+    fn the_same_words_about_another_question_are_told_again() {
+        let now = Instant::now();
+        let mk = |kind, id: &str| PlexaEventUpdate {
+            kind,
+            session_number: 5,
+            project: "/srv/demo".into(),
+            project_name: "demo".into(),
+            title: "Task 5".into(),
+            detail: "Allow Bash: cargo test?".into(),
+            is_subagent: false,
+            origin: jimmy_plaud::UpdateOrigin {
+                session_key: "key-5".into(),
+                subject: Some(id.into()),
+                ..Default::default()
+            },
+        };
+        for kind in [PlexaEventKind::NeedsYou, PlexaEventKind::Finished] {
+            let mut st = UpdateDeliveryState::default();
+            assert!(st.enqueue(mk(kind, "1"), now));
+            let item = st.pop_next().unwrap();
+            st.record_silent_skip(&item.update, now);
+            assert!(!st.enqueue(mk(kind, "1"), now), "{kind:?}: told already");
+            assert!(st.enqueue(mk(kind, "2"), now), "{kind:?}: a new one");
+        }
+    }
+
+    #[test]
+    fn updates_that_were_given_up_on_are_kept_for_the_log() {
+        let t0 = Instant::now();
+        let mut st = UpdateDeliveryState::default();
+        for n in 0..17 {
+            st.enqueue(
+                PlexaEventUpdate {
+                    kind: PlexaEventKind::Finished,
+                    session_number: n,
+                    project: "/srv/demo".into(),
+                    project_name: "demo".into(),
+                    title: "Task".into(),
+                    detail: "Done".into(),
+                    is_subagent: false,
+                    origin: Default::default(),
+                },
+                t0,
+            );
+        }
+        assert_eq!(st.dropped.len(), 1);
+        assert_eq!(st.prune_stale(t0 + MAX_QUEUED_UPDATE_AGE), 16);
+        assert_eq!(st.dropped.len(), 17);
+        let plain = plain_update(&st.dropped[0].0.update);
+        assert!(plain.contains("demo, Task (session 0) finished"), "{plain}");
+    }
+
+    #[test]
     fn proactive_update_dedup_hashes_session_and_text_across_time_truncation_and_restarts() {
         let dir = tempfile::tempdir().unwrap();
         let persist = dir.path().join("announced-updates.json");
@@ -7882,6 +8061,7 @@ mod tests {
             title: "Direct3D".into(),
             detail: detail.into(),
             is_subagent: false,
+            origin: Default::default(),
         };
 
         let mut st = UpdateDeliveryState::with_persistence(persist.clone());

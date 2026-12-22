@@ -15,9 +15,10 @@ use crate::{
     approvals::{ApprovalOrigin, ApprovalStore, HeldAction, PendingApproval, VoiceApproval},
     autopilot::{AutoPilot, AutoPilotOutcome, AutoPilotStep},
     delivery::{DEFAULT_PICKUP_WAIT, Delivery, DeliveryState, Dispatch},
+    events::{LiveUpdate, PlexaEventKind, PlexaEventUpdate, verify_update},
     guard::GuardContext,
     operator::{
-        OperatorBackend, OperatorConfig, PlexaEventKind, PlexaEventUpdate, StreamCallbacks,
+        OperatorBackend, OperatorConfig, StreamCallbacks,
         extract_touched_sessions, first_line_short, format_operator_sessions, is_cancel_phrase,
         is_mutating_plexa_action,
     },
@@ -1712,56 +1713,28 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
             let _ = self
                 .unresolved
                 .sync_with_sessions_and_stale_hours(&sessions, self.config.stale_hours);
-            let Some(live) = sessions.iter().find(|s| s.number == update.session_number) else {
-                return Ok(ProactiveSummaryOutcome::skip("the session is closed"));
+            if update.kind == PlexaEventKind::NeedsYou
+                && self.unresolved.is_dismissed_active(update.session_number)
+            {
+                return Ok(ProactiveSummaryOutcome::skip("the user dismissed it"));
+            }
+            let LiveUpdate {
+                session: live,
+                detail: live_detail,
+                prompt,
+            } = match verify_update(
+                &self.plexa,
+                &sessions,
+                update,
+                self.config.stale_hours,
+            ) {
+                Ok(live) => live,
+                Err(why) => return Ok(ProactiveSummaryOutcome::skip(&why)),
             };
             if !live.display_title().trim().is_empty() {
                 live_title = live.display_title().to_owned();
             }
-            let now_utc = chrono::Utc::now();
-            let mut prompt = None;
-            match update.kind {
-                PlexaEventKind::NeedsYou => {
-                    let fresh_hours = live_window_hours(self.config.stale_hours);
-                    if !live.needs_attention() {
-                        return Ok(ProactiveSummaryOutcome::skip("it isn't asking anymore"));
-                    }
-                    if !live.is_fresh_in_snapshot(&sessions, now_utc, fresh_hours) {
-                        return Ok(ProactiveSummaryOutcome::skip("it asked too long ago"));
-                    }
-                    if self.unresolved.is_dismissed_active(update.session_number) {
-                        return Ok(ProactiveSummaryOutcome::skip("the user dismissed it"));
-                    }
-                    match self.plexa.pending_prompt(update.session_number, proj_opt) {
-                        Ok(PendingPrompt::Asking(asked)) => {
-                            detail = asked.full_text();
-                            prompt = Some(asked);
-                        }
-                        Ok(PendingPrompt::None) => {
-                            return Ok(ProactiveSummaryOutcome::skip("it isn't asking anymore"));
-                        }
-                        Ok(PendingPrompt::Unknown(_)) | Err(_) => {
-                            if let Some(ask) = live.asking_text() {
-                                detail = ask;
-                            }
-                        }
-                    }
-                }
-                PlexaEventKind::Finished => {
-                    if live.is_working() {
-                        return Ok(ProactiveSummaryOutcome::skip("it is working again"));
-                    }
-                    if !live.is_active_within_secs(15 * 60) {
-                        return Ok(ProactiveSummaryOutcome::skip("it finished too long ago"));
-                    }
-                    if let Ok(Some(fresh_last)) =
-                        self.plexa.last_message(update.session_number, proj_opt)
-                    {
-                        detail = fresh_last;
-                    }
-                }
-                PlexaEventKind::Ended => {}
-            }
+            detail = live_detail;
             judged = Some(JudgedSession {
                 session: live.clone(),
                 last_reply: detail.clone(),
@@ -2111,7 +2084,7 @@ fn build_voice_turn_prompt(
                         s.is_routable()
                             && s.needs_attention()
                             && !dismissed_sessions.contains(&s.number)
-                            && s.is_fresh_in_snapshot(sessions, now, stale_hours)
+                            && s.is_fresh_in_snapshot(sessions, now, live_window_hours(stale_hours))
                     })
                     .map(|s| {
                         format!(
@@ -2865,6 +2838,7 @@ mod tests {
             title: "Oathproof map redesign".into(),
             detail: "Your pick is the default for new sessions. Options: Opus 5.6".into(),
             is_subagent: false,
+            origin: Default::default(),
         };
         let (spoken, go_ahead) = dual
             .summarize_event_update_detailed(&stale_picker, &cancel)
@@ -2886,6 +2860,7 @@ mod tests {
             title: "Oathproof map overhaul".into(),
             detail: "Old finished turn".into(),
             is_subagent: false,
+            origin: Default::default(),
         };
         let (spoken2, _) = dual
             .summarize_event_update_detailed(&stale_finished, &cancel)
@@ -3009,6 +2984,7 @@ mod tests {
             title: "Oathproof map overhaul".into(),
             detail: "Allow Bash: take map screenshot?".into(),
             is_subagent: false,
+            origin: Default::default(),
         };
         let cancel = AtomicBool::new(false);
         let outcome = dual.summarize_event_update_outcome(&upd, &cancel).unwrap();

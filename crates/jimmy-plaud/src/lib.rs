@@ -5,6 +5,7 @@ pub mod autopilot;
 pub mod backends;
 pub mod delivery;
 pub mod dual_agent;
+pub mod events;
 pub mod guard;
 pub mod meeting;
 pub mod operator;
@@ -40,6 +41,10 @@ pub use dual_agent::{
     STANDALONE_ACTION_INSTRUCTIONS, STANDALONE_VOICE_INSTRUCTIONS, TaskQueueSnapshot,
     VOICE_AGENT_INSTRUCTIONS, VoiceTurnOutcome, parse_voice_response,
 };
+pub use events::{
+    LiveUpdate, MAX_FINISHED_AGE_SECS, PlexaEventKind, PlexaEventUpdate, PlexaEventWatcher, Settler,
+    UpdateOrigin, parse_plexa_event, spawn_plexa_event_watcher, verify_update,
+};
 pub use guard::{ActionGuard, GuardContext};
 pub use meeting::{
     MEETING_SAMPLE_RATE, MEETING_SUMMARIZER_INSTRUCTIONS, MeetingActionItem, MeetingRecord,
@@ -48,9 +53,9 @@ pub use meeting::{
 };
 pub use operator::{
     AgyOperatorBackend, BackendTurn, CHAT_OPERATOR_INSTRUCTIONS, DEFAULT_OPERATOR_MODEL,
-    DEFAULT_STALE_HOURS, OperatorBackend, OperatorConfig, OperatorTurnOutcome, PlexaEventKind,
-    PlexaEventUpdate, PlexaEventWatcher, PlexaOperator, STANDALONE_CHAT_INSTRUCTIONS,
-    StreamCallbacks, extract_touched_sessions, parse_plexa_event, spawn_plexa_event_watcher,
+    DEFAULT_STALE_HOURS, OperatorBackend, OperatorConfig, OperatorTurnOutcome, PlexaOperator,
+    STANDALONE_CHAT_INSTRUCTIONS,
+    StreamCallbacks, extract_touched_sessions,
 };
 pub use plexa::{
     CliPlexaClient, DEFAULT_INTERRUPT_POLL, DEFAULT_INTERRUPT_WAIT, InterruptOutcome,

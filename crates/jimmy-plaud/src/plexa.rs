@@ -1,7 +1,7 @@
 //! Plexa CLI adapter for discovering live agent sessions, reading recent
 //! context, delivering voice notes, and deriving Parakeet hotwords.
 use crate::{
-    delivery::{DEFAULT_PICKUP_WAIT, Delivery, DeliveryState, Dispatch, LastTurn, PromptWatch, SendReceipt},
+    delivery::{DEFAULT_PICKUP_WAIT, Delivery, DeliveryState, Dispatch, LastTurn, PromptWatch, SendReceipt, stuck_on_screen},
     prompt::PendingPrompt,
 };
 use anyhow::{Context, Result, bail};
@@ -899,6 +899,9 @@ pub fn fetch_live_session_dossier_filtered<P: PlexaClient + Sync>(
         );
         if let Some(p) = prompt {
             block.push_str(&format!("  LIVE prompt waiting now: {p}\n"));
+        }
+        if let Some(why) = screen.as_deref().and_then(|sc| stuck_on_screen(s, sc, now)) {
+            block.push_str(&format!("  NOT REALLY WORKING: {why}\n"));
         }
         if let Some(sc) = screen {
             block.push_str(&format!("  LIVE screen now: {sc}\n"));

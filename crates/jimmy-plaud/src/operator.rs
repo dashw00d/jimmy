@@ -9,12 +9,12 @@ use crate::{
     action_log::{ActionLog, ActionLogEntry, ActionStatus},
     approvals::ApprovalStore,
     backends::BackendRole,
+    events::{PlexaEventKind, PlexaEventUpdate, verify_update},
     guard::{self, ActionGuard, GuardContext},
     plexa::{
         PlexaClient, PlexaSession, extract_hotwords, fetch_live_session_dossier_filtered,
-        format_filtered_session_index,
+        format_filtered_session_index, live_window_hours,
     },
-    prompt::PendingPrompt,
     risk::{self, TurnTrust},
     unresolved::UnresolvedTracker,
     vault::{NoteRecord, NoteStatus, Vault},
@@ -31,7 +31,6 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
@@ -1036,45 +1035,20 @@ impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
             let _ = self
                 .unresolved
                 .sync_with_sessions_and_stale_hours(&sessions, self.config.stale_hours);
-            let Some(live) = sessions.iter().find(|s| s.number == update.session_number) else {
+            if update.kind == PlexaEventKind::NeedsYou
+                && self.unresolved.is_dismissed_active(update.session_number)
+            {
+                return Ok(None);
+            }
+            let Ok(live) =
+                verify_update(&self.plexa, &sessions, update, self.config.stale_hours)
+            else {
                 return Ok(None);
             };
-            if !live.display_title().trim().is_empty() {
-                live_title = live.display_title().to_owned();
+            if !live.session.display_title().trim().is_empty() {
+                live_title = live.session.display_title().to_owned();
             }
-            let effective_stale = if self.config.stale_hours == 0 {
-                24
-            } else {
-                self.config.stale_hours
-            };
-            match update.kind {
-                PlexaEventKind::NeedsYou => {
-                    if !live.needs_attention()
-                        || !live.is_fresh_in_snapshot(&sessions, Utc::now(), effective_stale)
-                        || self.unresolved.is_dismissed_active(update.session_number)
-                    {
-                        return Ok(None);
-                    }
-                    if let Ok(PendingPrompt::Asking(prompt)) =
-                        self.plexa.pending_prompt(update.session_number, proj_opt)
-                    {
-                        detail = prompt.full_text();
-                    } else if let Some(ask) = live.asking_text() {
-                        detail = ask;
-                    }
-                }
-                PlexaEventKind::Finished => {
-                    if live.is_working() || !live.is_active_within_secs(15 * 60) {
-                        return Ok(None);
-                    }
-                    if let Ok(Some(fresh_last)) =
-                        self.plexa.last_message(update.session_number, proj_opt)
-                    {
-                        detail = fresh_last;
-                    }
-                }
-                PlexaEventKind::Ended => {}
-            }
+            detail = live.detail;
             live_screen = self
                 .plexa
                 .screen_tail(update.session_number, proj_opt, 14)
@@ -1238,7 +1212,7 @@ fn build_operator_turn_prompt(
                         s.is_routable()
                             && s.needs_attention()
                             && !dismissed_sessions.contains(&s.number)
-                            && s.is_fresh_in_snapshot(sessions, now, stale_hours)
+                            && s.is_fresh_in_snapshot(sessions, now, live_window_hours(stale_hours))
                     })
                     .map(|s| format!("#{} {} ({})", s.number, s.display_title(), s.project_name()))
                     .collect();
@@ -1348,390 +1322,7 @@ pub(crate) fn first_line_short(text: &str, max_chars: usize) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PlexaEventKind {
-    Finished,
-    NeedsYou,
-    Ended,
-}
-
-#[derive(Debug, Clone)]
-pub struct PlexaEventUpdate {
-    pub kind: PlexaEventKind,
-    pub session_number: u32,
-    pub project: String,
-    pub project_name: String,
-    pub title: String,
-    pub detail: String,
-    pub is_subagent: bool,
-}
-
-/// Handle for a background `plexa events --all` watcher + periodic safety-net
-/// reconciliation poller that terminates cleanly on drop.
-pub struct PlexaEventWatcher {
-    stop: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
-    events_thread: Option<thread::JoinHandle<()>>,
-    poll_thread: Option<thread::JoinHandle<()>>,
-}
-
-impl Drop for PlexaEventWatcher {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            let _ = child.kill();
-        }
-        if let Some(handle) = self.events_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.poll_thread.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ObservedSession {
-    status: String,
-    active_at: Option<String>,
-    asking: Option<String>,
-}
-
-/// Watches `plexa events --all` for `session.finished`, `session.needs_you`,
-/// and unexpected `session.ended` events, backed by a 30s `plexa list --all`
-/// reconciliation poller so Jimmy never misses a completed task or question
-/// even across reconnects or hook hiccups.
-pub fn spawn_plexa_event_watcher(
-    plexa_bin: String,
-    watch_finished: bool,
-    watch_needs_you: bool,
-    include_subagents: bool,
-    stop: Arc<AtomicBool>,
-    on_event: impl Fn(PlexaEventUpdate) + Send + Sync + 'static,
-) -> PlexaEventWatcher {
-    let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-    let callback: Arc<dyn Fn(PlexaEventUpdate) + Send + Sync> = Arc::new(on_event);
-
-    let thread_stop = stop.clone();
-    let thread_child = child_slot.clone();
-    let events_bin = plexa_bin.clone();
-    let events_cb = callback.clone();
-    // Shared restart/reconnect settle gate: when Plexa restarts or `plexa events`
-    // reconnects, Plexa replays `session.finished` and transient startup `needs_you`
-    // ("sign in") states for dozens of old idle sessions. Suppress replays for 30s
-    // so only genuinely new live work gets announced.
-    let suppress_replay_until = Arc::new(Mutex::new(Instant::now()));
-    let events_suppress = suppress_replay_until.clone();
-    let events_thread = thread::spawn(move || {
-        if !watch_finished && !watch_needs_you {
-            return;
-        }
-        let mut reconnects = 0u32;
-        while !thread_stop.load(Ordering::Acquire) {
-            if reconnects > 0
-                && let Ok(mut until) = events_suppress.lock()
-            {
-                *until = Instant::now() + Duration::from_secs(30);
-            }
-            let mut cmd = Command::new(&events_bin);
-            cmd.args(["events", "--all", "--type", "plexa.restarted"]);
-            if watch_finished {
-                cmd.args(["--type", "session.finished"]);
-                cmd.args(["--type", "session.ended"]);
-            }
-            if watch_needs_you {
-                cmd.args(["--type", "session.needs_you"]);
-            }
-            cmd.arg("--json")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            let mut child = match cmd.spawn() {
-                Ok(child) => child,
-                Err(_) => {
-                    reconnects = reconnects.saturating_add(1);
-                    sleep_until(&thread_stop, Duration::from_secs(10));
-                    continue;
-                }
-            };
-            let stdout = child.stdout.take();
-            *thread_child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
-            if let Some(stdout) = stdout {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines() {
-                    if thread_stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let Ok(line) = line else { break };
-                    if let Ok(event) = serde_json::from_str::<Value>(&line) {
-                        if event["type"].as_str() == Some("plexa.restarted") {
-                            if let Ok(mut until) = events_suppress.lock() {
-                                *until = Instant::now() + Duration::from_secs(30);
-                            }
-                            continue;
-                        }
-                        if events_suppress
-                            .lock()
-                            .is_ok_and(|until| Instant::now() < *until)
-                        {
-                            continue;
-                        }
-                        if let Some(update) = parse_plexa_event(&event)
-                            && (include_subagents || !update.is_subagent)
-                        {
-                            (events_cb)(update);
-                        }
-                    }
-                }
-            }
-            if let Some(mut child) = thread_child
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-            {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            reconnects = reconnects.saturating_add(1);
-            if !thread_stop.load(Ordering::Acquire) {
-                sleep_until(&thread_stop, Duration::from_secs(5));
-            }
-        }
-    });
-
-    let poll_stop = stop.clone();
-    let poll_cb = callback;
-    let poll_suppress = suppress_replay_until;
-    let poll_thread = thread::spawn(move || {
-        if !watch_finished && !watch_needs_you {
-            return;
-        }
-        let client = crate::plexa::CliPlexaClient::new(plexa_bin);
-        let mut observed: std::collections::HashMap<u32, ObservedSession> =
-            std::collections::HashMap::new();
-        let mut seeded = false;
-        while !poll_stop.load(Ordering::Acquire) {
-            if let Ok(sessions) = client.list_sessions() {
-                let now_utc = Utc::now();
-                let mut next_seen = std::collections::HashMap::with_capacity(sessions.len());
-                let mut tick_updates = Vec::new();
-                for s in &sessions {
-                    if !s.is_routable() {
-                        continue;
-                    }
-                    // When subagent updates are muted to keep swarms concise, still
-                    // track child sessions whose parent coordinator is already idle
-                    // or gone (e.g. session #53 handing off work to #54 and going idle).
-                    if !include_subagents
-                        && let Some(parent_num) = s.parent
-                        && sessions
-                            .iter()
-                            .any(|p| p.number == parent_num && p.is_working())
-                    {
-                        continue;
-                    }
-                    let asking = s.asking_text();
-                    let now_state = ObservedSession {
-                        status: s.status.clone(),
-                        active_at: s.active_at.clone(),
-                        asking: asking.clone(),
-                    };
-                    if seeded {
-                        let prev = observed.get(&s.number);
-                        if watch_needs_you
-                            && s.needs_attention()
-                            && s.is_fresh_in_snapshot(&sessions, now_utc, DEFAULT_STALE_HOURS)
-                            && prev.is_none_or(|p| {
-                                p.status != "needs_you" || p.asking != now_state.asking
-                            })
-                        {
-                            tick_updates.push(PlexaEventUpdate {
-                                kind: PlexaEventKind::NeedsYou,
-                                session_number: s.number,
-                                project: s.project_path().to_owned(),
-                                project_name: s.project_name().to_owned(),
-                                title: s.display_title().to_owned(),
-                                detail: asking.unwrap_or_else(|| "Needs your input".to_owned()),
-                                is_subagent: s.parent.is_some(),
-                            });
-                        } else if watch_finished && s.status == "idle" {
-                            // Never emit stale `Finished` events for sessions idle > 5 min.
-                            let is_recent = s.active_utc().is_none_or(|dt| {
-                                now_utc.signed_duration_since(dt).num_seconds() <= 300
-                            });
-                            let finished_transition =
-                                is_recent && prev.is_some_and(|p| p.status == "working");
-                            let unread_update = is_recent
-                                && prev.is_some_and(|p| {
-                                    s.unread
-                                        && s.active_at.is_some()
-                                        && s.active_at != p.active_at
-                                });
-                            if finished_transition || unread_update {
-                                tick_updates.push(PlexaEventUpdate {
-                                    kind: PlexaEventKind::Finished,
-                                    session_number: s.number,
-                                    project: s.project_path().to_owned(),
-                                    project_name: s.project_name().to_owned(),
-                                    title: s.display_title().to_owned(),
-                                    detail: String::new(),
-                                    is_subagent: s.parent.is_some(),
-                                });
-                            }
-                        }
-                    }
-                    next_seen.insert(s.number, now_state);
-                }
-                let in_restart_settle = poll_suppress
-                    .lock()
-                    .is_ok_and(|until| Instant::now() < *until);
-                // If Plexa just restarted OR >4 sessions flipped simultaneously in
-                // a single poll tick, treat it as a reconnect/reseed rather than
-                // flooding Ryan with a dozen stale catch-up alerts.
-                if seeded && !in_restart_settle && tick_updates.len() <= 4 {
-                    for upd in tick_updates {
-                        (poll_cb)(upd);
-                    }
-                }
-                observed = next_seen;
-                seeded = true;
-            }
-            sleep_until(&poll_stop, Duration::from_secs(30));
-        }
-    });
-
-    PlexaEventWatcher {
-        stop,
-        child: child_slot,
-        events_thread: Some(events_thread),
-        poll_thread: Some(poll_thread),
-    }
-}
-
-pub fn parse_plexa_event(event: &Value) -> Option<PlexaEventUpdate> {
-    let kind = match event["type"].as_str()? {
-        "session.finished" => PlexaEventKind::Finished,
-        "session.needs_you" => PlexaEventKind::NeedsYou,
-        "session.ended" => {
-            // Only alert on unexpected exits / crashes (skip clean exit_code 0).
-            if event["exit_code"].as_i64() == Some(0) {
-                return None;
-            }
-            PlexaEventKind::Ended
-        }
-        _ => return None,
-    };
-    let session = &event["session"];
-    let agent = session["agent"].as_str().unwrap_or("");
-    if agent.eq_ignore_ascii_case("shell") {
-        return None;
-    }
-    let session_number = u32::try_from(session["number"].as_u64()?).ok()?;
-    let project = session["project"]
-        .as_str()
-        .or_else(|| session["folder"].as_str())
-        .or_else(|| event["project"].as_str())
-        .unwrap_or("")
-        .to_owned();
-    let project_name = Path::new(&project)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(if project.is_empty() { "Plexa" } else { &project })
-        .to_owned();
-    let title = session["title"]
-        .as_str()
-        .or_else(|| session["heading"].as_str())
-        .or_else(|| session["name"].as_str())
-        .unwrap_or("")
-        .to_owned();
-    let is_subagent = !session["parent"].is_null();
-    let raw_detail = match kind {
-        PlexaEventKind::Finished => event["turn"]["answer"].as_str().unwrap_or("").to_owned(),
-        PlexaEventKind::NeedsYou => format_prompt_detail(&event["prompt"]),
-        PlexaEventKind::Ended => {
-            let code = event["exit_code"]
-                .as_i64()
-                .map(|c| format!("exit code {c}"))
-                .unwrap_or_else(|| "unexpected exit".to_owned());
-            let resumable = event["resumable"].as_bool().unwrap_or(false);
-            if resumable {
-                format!("Session stopped ({code}; resumable).")
-            } else {
-                format!("Session stopped ({code}).")
-            }
-        }
-    };
-    let detail = truncate_chars(raw_detail.trim(), 2_500);
-    Some(PlexaEventUpdate {
-        kind,
-        session_number,
-        project,
-        project_name,
-        title,
-        detail,
-        is_subagent,
-    })
-}
-
-fn format_prompt_detail(prompt: &Value) -> String {
-    let mut parts = Vec::new();
-    if let Some(kind) = prompt["kind"].as_str().filter(|s| !s.trim().is_empty()) {
-        parts.push(format!("Kind: {}", kind.trim()));
-    }
-    if let Some(title) = prompt["title"].as_str().filter(|s| !s.trim().is_empty()) {
-        parts.push(title.trim().to_owned());
-    }
-    if let Some(subject) = prompt.get("subject").filter(|v| v.is_object()) {
-        if let Some(cmd) = subject["command"].as_str().filter(|s| !s.trim().is_empty()) {
-            parts.push(format!("Command: {}", first_line_short(cmd, 180)));
-        }
-        if let Some(reason) = subject["reason"].as_str().filter(|s| !s.trim().is_empty()) {
-            parts.push(format!("Reason: {}", reason.trim()));
-        }
-        if let Some(paths) = subject["paths"].as_array() {
-            let list: Vec<&str> = paths.iter().filter_map(|p| p.as_str()).take(6).collect();
-            if !list.is_empty() {
-                parts.push(format!("Files: {}", list.join(", ")));
-            }
-        }
-        if let Some(text) = subject["text"].as_str().filter(|s| !s.trim().is_empty()) {
-            parts.push(truncate_chars(text.trim(), 1_200));
-        }
-    }
-    if let Some(opts) = prompt["options"].as_array() {
-        let labels: Vec<&str> = opts
-            .iter()
-            .filter_map(|o| o.as_str().or_else(|| o["label"].as_str()))
-            .collect();
-        if !labels.is_empty() {
-            parts.push(format!("Options: {}", labels.join(" | ")));
-        }
-    }
-    if let Some(questions) = prompt["questions"].as_array() {
-        for q in questions {
-            if let Some(text) = q["question"]
-                .as_str()
-                .or_else(|| q["text"].as_str())
-                .filter(|s| !s.trim().is_empty())
-            {
-                parts.push(text.trim().to_owned());
-            }
-            if let Some(opts) = q["options"].as_array() {
-                let labels: Vec<&str> = opts
-                    .iter()
-                    .filter_map(|o| o.as_str().or_else(|| o["label"].as_str()))
-                    .collect();
-                if !labels.is_empty() {
-                    parts.push(format!("Options: {}", labels.join(" | ")));
-                }
-            }
-        }
-    }
-    parts.join("\n")
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_owned();
     }
@@ -1772,7 +1363,7 @@ pub fn extract_touched_sessions(actions: &[String]) -> Vec<u32> {
     out
 }
 
-fn sleep_until(stop: &AtomicBool, total: Duration) {
+pub(crate) fn sleep_until(stop: &AtomicBool, total: Duration) {
     let end = Instant::now() + total;
     while !stop.load(Ordering::Acquire) && Instant::now() < end {
         thread::sleep(Duration::from_millis(200));
@@ -1782,7 +1373,7 @@ fn sleep_until(stop: &AtomicBool, total: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     struct StaticPlexa(Vec<PlexaSession>);
     impl PlexaClient for StaticPlexa {
@@ -1891,94 +1482,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_finished_and_needs_you_events_and_skips_shells() {
-        let finished = json!({
-            "type": "session.finished",
-            "session": {
-                "number": 78,
-                "agent": "agy",
-                "project": "/hq/projects/dev/games/oathproof",
-                "title": "Diagnosing High VRAM Usage",
-                "parent": null
-            },
-            "turn": { "answer": "Fixed the shadow atlas leak and all 42 render tests passed." }
-        });
-        let u = parse_plexa_event(&finished).unwrap();
-        assert_eq!(u.kind, PlexaEventKind::Finished);
-        assert_eq!(u.session_number, 78);
-        assert_eq!(u.project_name, "oathproof");
-        assert!(!u.is_subagent);
-        assert!(u.detail.contains("shadow atlas"));
-
-        let needs_you = json!({
-            "type": "session.needs_you",
-            "session": {
-                "number": 2,
-                "agent": "agy",
-                "project": "/hq/projects/dsh-workspace/_inbox/venueoutlook",
-                "title": "Brainstorming Unique Project Details",
-                "parent": null
-            },
-            "prompt": {
-                "title": "Choose deployment target",
-                "questions": [{"question": "Where to deploy?", "options": ["Fly", "Hetzner"]}]
-            }
-        });
-        let u2 = parse_plexa_event(&needs_you).unwrap();
-        assert_eq!(u2.kind, PlexaEventKind::NeedsYou);
-        assert!(u2.detail.contains("Fly | Hetzner"));
-
-        let shell = json!({
-            "type": "session.finished",
-            "session": { "number": 17, "agent": "shell" }
-        });
-        assert!(parse_plexa_event(&shell).is_none());
-
+    fn finds_the_sessions_a_command_touched() {
         let touched = extract_touched_sessions(&[
             "run_command: plexa send 76 -".into(),
-            "run_command: plexa last -C /hq/oathproof 78 --json".into(),
+            "run_command: plexa last -C /srv/demo 78 --json".into(),
         ]);
         assert_eq!(touched, vec![76, 78]);
-
-        // Plexa's actual `session.needs_you` schema puts kind, subject, and options at top level.
-        let plexa_prompt = json!({
-            "type": "session.needs_you",
-            "session": {
-                "number": 12,
-                "agent": "agy",
-                "project": "/hq/projects/production/plexa",
-                "title": "Deploy",
-                "parent": null
-            },
-            "prompt": {
-                "id": 7,
-                "kind": "permission",
-                "title": "Run release build?",
-                "subject": { "command": "cargo build --release", "reason": "Build binaries" },
-                "options": ["Approve", "Deny"]
-            }
-        });
-        let u3 = parse_plexa_event(&plexa_prompt).unwrap();
-        assert_eq!(u3.kind, PlexaEventKind::NeedsYou);
-        assert!(u3.detail.contains("cargo build --release"));
-        assert!(u3.detail.contains("Approve | Deny"));
-
-        // Clean session.ended (exit_code 0) is ignored; non-zero crash alerts.
-        let clean_end = json!({
-            "type": "session.ended",
-            "session": { "number": 9, "agent": "agy", "project": "/hq/p" },
-            "exit_code": 0,
-            "resumable": true
-        });
-        assert!(parse_plexa_event(&clean_end).is_none());
-        let crash_end = json!({
-            "type": "session.ended",
-            "session": { "number": 9, "agent": "agy", "project": "/hq/p" },
-            "exit_code": 1,
-            "resumable": true
-        });
-        let u4 = parse_plexa_event(&crash_end).unwrap();
-        assert_eq!(u4.kind, PlexaEventKind::Ended);
-        assert!(u4.detail.contains("exit code 1"));
     }
 }

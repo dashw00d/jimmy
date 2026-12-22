@@ -8,6 +8,7 @@
 //! them (or the session resumes working / closes) or explicitly dismisses them.
 
 use crate::{
+    events::{PlexaEventKind, PlexaEventUpdate},
     plexa::{PlexaSession, live_window_hours},
     store,
 };
@@ -259,6 +260,27 @@ impl UnresolvedTracker {
             session.display_title(),
             summary,
             kind,
+        )
+    }
+
+    /// Records what an update is waiting for. A question counts as one only
+    /// after it was read from the session (see [`crate::events::UpdateOrigin`]).
+    pub fn record_update(
+        &self,
+        update: &PlexaEventUpdate,
+        summary: &str,
+    ) -> Result<UnresolvedItem> {
+        self.open_item(
+            &update.origin.session_key,
+            update.session_number,
+            &update.project_name,
+            &update.title,
+            summary,
+            if update.kind == PlexaEventKind::NeedsYou {
+                OpenKind::NeedsYou
+            } else {
+                OpenKind::Finished
+            },
         )
     }
 

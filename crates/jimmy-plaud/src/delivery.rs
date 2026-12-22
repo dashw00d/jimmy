@@ -431,7 +431,19 @@ pub fn stuck_reason<P: PlexaClient + ?Sized>(
     }
     let project = Some(session.project_path()).filter(|p| !p.is_empty());
     let screen = plexa.screen_tail(session.number, project, 24).ok().flatten()?;
-    if !looks_finished_at_idle_prompt(&screen) {
+    stuck_on_screen(session, &screen, now)
+}
+
+/// [`stuck_reason`] for a screen that was already read.
+pub(crate) fn stuck_on_screen(
+    session: &PlexaSession,
+    screen: &str,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    if !session.is_working()
+        || session.is_active_within_secs_at(now, STUCK_QUIET_SECS)
+        || !looks_finished_at_idle_prompt(screen)
+    {
         return None;
     }
     let quiet = session.human_age(now).unwrap_or_else(|| "a while ago".into());
