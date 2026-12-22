@@ -3,7 +3,8 @@
 //! `plexa send` succeeds as soon as the message is in Plexa's inbox. That can be
 //! a long way from the agent reading it: it may be mid-turn, stopped at a
 //! prompt, or marked `working` forever because a background shell is still open.
-//! "Sent" is only said once the session is seen taking the message.
+//! "Sent" is only said once the session is seen taking the message, and "working
+//! on it" only when that began a turn.
 use crate::{
     action_log::ActionStatus,
     plexa::{PlexaClient, PlexaSession},
@@ -130,17 +131,45 @@ impl LastTurn {
     }
 }
 
-/// A running `plexa events N --type session.prompted`, started before sending
-/// so the pickup can't slip past.
+/// What a session does after a message was sent to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionNews {
+    /// It took a message. `busy` when it was in the middle of a turn.
+    Prompted { text: String, busy: bool },
+    /// Its turn ended.
+    Finished,
+}
+
+impl SessionNews {
+    fn from_event(event: &Value) -> Option<Self> {
+        match event["type"].as_str()? {
+            "session.prompted" => Some(Self::Prompted {
+                text: event["text"].as_str().unwrap_or("").to_owned(),
+                busy: event["session"]["status"] == "working",
+            }),
+            "session.finished" => Some(Self::Finished),
+            _ => None,
+        }
+    }
+}
+
+/// A running `plexa events N`, started before sending so the pickup can't slip
+/// past.
 pub struct PromptWatch {
-    rx: mpsc::Receiver<String>,
+    rx: mpsc::Receiver<SessionNews>,
     child: Option<Child>,
+    /// Whether the turn that was running has ended since.
+    turn_ended: bool,
 }
 
 impl PromptWatch {
     /// For tests and for sources other than the CLI.
-    pub fn from_receiver(rx: mpsc::Receiver<String>) -> Self {
-        Self { rx, child: None }
+    pub fn from_receiver(rx: mpsc::Receiver<SessionNews>) -> Self {
+        Self {
+            rx,
+            child: None,
+            turn_ended: false,
+        }
     }
 
     pub(crate) fn spawn(program: &str, session: u32) -> Option<Self> {
@@ -149,7 +178,7 @@ impl PromptWatch {
                 "events",
                 &session.to_string(),
                 "--type",
-                "session.prompted",
+                "session.prompted,session.finished",
                 "--snapshot",
                 "--timeout",
                 "35m",
@@ -171,8 +200,8 @@ impl PromptWatch {
                 };
                 // The snapshot line says the stream is attached.
                 let _ = ready_tx.send(());
-                if event["type"] == "session.prompted"
-                    && tx.send(event["text"].as_str().unwrap_or("").to_owned()).is_err()
+                if let Some(news) = SessionNews::from_event(&event)
+                    && tx.send(news).is_err()
                 {
                     return;
                 }
@@ -182,22 +211,34 @@ impl PromptWatch {
         Some(Self {
             rx,
             child: Some(child),
+            turn_ended: false,
         })
     }
 
-    /// Waits for a prompt containing our message. `None` means the stream ended.
-    fn saw(&self, message: &str, wait: Duration) -> Option<bool> {
+    /// Waits for a prompt containing our message.
+    fn saw(&mut self, message: &str, wait: Duration) -> Saw {
         let deadline = Instant::now() + wait;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(left) {
-                Ok(text) if is_our_message(&text, message) => return Some(true),
-                Ok(_) => {}
-                Err(RecvTimeoutError::Timeout) => return Some(false),
-                Err(RecvTimeoutError::Disconnected) => return None,
+                Ok(SessionNews::Prompted { text, busy }) if is_our_message(&text, message) => {
+                    return Saw::Message {
+                        mid_turn: busy && !self.turn_ended,
+                    };
+                }
+                Ok(SessionNews::Prompted { .. }) => {}
+                Ok(SessionNews::Finished) => self.turn_ended = true,
+                Err(RecvTimeoutError::Timeout) => return Saw::Nothing,
+                Err(RecvTimeoutError::Disconnected) => return Saw::StreamEnded,
             }
         }
     }
+}
+
+enum Saw {
+    Message { mid_turn: bool },
+    Nothing,
+    StreamEnded,
 }
 
 impl Drop for PromptWatch {
@@ -233,8 +274,11 @@ fn is_our_message(seen: &str, message: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryState {
-    /// The session took the message.
+    /// The session began a turn with the message.
     PickedUp,
+    /// The session read the message during a turn that was already running, and
+    /// may finish that work first.
+    HeardMidTurn,
     /// In Plexa's inbox behind a turn that is still running.
     Queued,
     WaitingOnPrompt,
@@ -255,14 +299,20 @@ pub struct Delivery {
 }
 
 impl Delivery {
+    /// Whether the agent has the message, even if it does something else first.
     pub fn is_picked_up(&self) -> bool {
-        self.state == DeliveryState::PickedUp
+        matches!(self.state, DeliveryState::PickedUp | DeliveryState::HeardMidTurn)
+    }
+
+    /// Whether it may still be picked up later.
+    pub fn is_waiting(&self) -> bool {
+        !self.is_picked_up() && self.state != DeliveryState::NotPickedUp
     }
 
     /// The honest status for the action log.
     pub fn action_status(&self) -> ActionStatus {
         match self.state {
-            DeliveryState::PickedUp => ActionStatus::Sent,
+            DeliveryState::PickedUp | DeliveryState::HeardMidTurn => ActionStatus::Sent,
             DeliveryState::NotPickedUp => ActionStatus::Failed,
             _ => ActionStatus::Queued,
         }
@@ -271,9 +321,12 @@ impl Delivery {
     /// One sentence about where the message is.
     pub fn spoken(&self, session: u32) -> String {
         match self.state {
-            DeliveryState::PickedUp => format!("Session {session} has your message."),
+            DeliveryState::PickedUp => format!("Session {session} is working on it."),
+            DeliveryState::HeardMidTurn => format!(
+                "Session {session} has your message, but it's still busy with what it was doing before."
+            ),
             DeliveryState::Queued => format!(
-                "Your message is queued for session {session}; it's still working and hasn't picked it up yet."
+                "Session {session} is still busy, so your message is waiting in its inbox."
             ),
             DeliveryState::WaitingOnPrompt => format!(
                 "Session {session} is stopped at a question, so it won't see your message until that's answered."
@@ -291,6 +344,9 @@ impl Delivery {
         }
     }
 }
+
+/// Added when a message has to wait and [`Dispatch::follow_up`] keeps an eye on it.
+pub const WILL_TELL: &str = "I'll tell you when it starts.";
 
 /// One message on its way to a session.
 pub struct Dispatch {
@@ -344,8 +400,8 @@ impl Dispatch {
         };
         let deadline = Instant::now() + wait;
         loop {
-            if self.seen(plexa, Duration::from_millis(400).min(wait)) {
-                return self.outcome(DeliveryState::PickedUp, None);
+            if let Some(state) = self.seen(plexa, Duration::from_millis(400).min(wait)) {
+                return self.outcome(state, None);
             }
             if Instant::now() >= deadline {
                 break;
@@ -367,8 +423,8 @@ impl Dispatch {
     ) -> Option<Delivery> {
         let deadline = Instant::now() + max;
         while Instant::now() < deadline {
-            if self.seen(plexa, poll) {
-                return Some(self.outcome(DeliveryState::PickedUp, None));
+            if let Some(state) = self.seen(plexa, poll) {
+                return Some(self.outcome(state, None));
             }
             if let Some(reason) = self.stuck(plexa) {
                 return Some(self.outcome(DeliveryState::NotPickedUp, Some(reason)));
@@ -394,21 +450,27 @@ impl Dispatch {
         }
     }
 
-    fn seen<P: PlexaClient + ?Sized>(&mut self, plexa: &P, wait: Duration) -> bool {
-        match &self.watch {
+    fn seen<P: PlexaClient + ?Sized>(&mut self, plexa: &P, wait: Duration) -> Option<DeliveryState> {
+        match &mut self.watch {
             Some(watch) => match watch.saw(&self.message, wait) {
-                Some(true) => return true,
-                Some(false) => {}
-                None => self.watch = None,
+                // Plexa hands a message over only when the session is free.
+                Saw::Message { mid_turn: true } if self.receipt.state != ReceiptState::Delivered => {
+                    return Some(DeliveryState::HeardMidTurn);
+                }
+                Saw::Message { .. } => return Some(DeliveryState::PickedUp),
+                Saw::Nothing => {}
+                Saw::StreamEnded => self.watch = None,
             },
             None => thread::sleep(wait),
         }
+        // A message in the history has a turn of its own.
         plexa
             .last_turn(self.session, self.project.as_deref())
             .ok()
             .flatten()
             .and_then(|t| t.prompt)
             .is_some_and(|p| is_our_message(&p, &self.message))
+            .then_some(DeliveryState::PickedUp)
     }
 
     fn stuck<P: PlexaClient + ?Sized>(&self, plexa: &P) -> Option<String> {
@@ -496,7 +558,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         receipt: String,
-        prompts: Mutex<Option<mpsc::Receiver<String>>>,
+        prompts: Mutex<Option<mpsc::Receiver<SessionNews>>>,
         turn_prompt: Option<String>,
         session: Option<PlexaSession>,
         screen: Option<String>,
@@ -538,6 +600,16 @@ mod tests {
         serde_json::json!({"session": 54, "message": text}).to_string()
     }
 
+    const NEXT_STEP: &str = "Queued for Agy 54: it's working, and gets your message at its next step.";
+    const WHEN_DONE: &str = "Queued for Agy 54: it's working, and gets your message when it finishes.";
+
+    fn prompted(text: &str, busy: bool) -> SessionNews {
+        SessionNews::Prompted {
+            text: text.to_owned(),
+            busy,
+        }
+    }
+
     fn deliver(fake: &Fake) -> Delivery {
         Dispatch::send(fake, 54, None, MESSAGE)
             .unwrap()
@@ -565,8 +637,8 @@ mod tests {
     fn picked_up_needs_evidence() {
         // Seen in the event stream.
         let (tx, rx) = mpsc::channel();
-        tx.send("[Voice note via Jimmy] something else entirely".to_owned()).unwrap();
-        tx.send(MESSAGE.to_owned()).unwrap();
+        tx.send(prompted("[Voice note via Jimmy] something else entirely", true)).unwrap();
+        tx.send(prompted(MESSAGE, true)).unwrap();
         let fake = Fake {
             receipt: receipt("Queued for Agy 54: it's working, and gets your message at its next step."),
             prompts: Mutex::new(Some(rx)),
@@ -645,10 +717,59 @@ mod tests {
             dispatch.settle(&fake, Duration::from_millis(10)).state,
             DeliveryState::Queued
         );
-        tx.send(MESSAGE.to_owned()).unwrap();
+        tx.send(SessionNews::Finished).unwrap();
+        tx.send(prompted(MESSAGE, false)).unwrap();
         let landed = dispatch
             .follow_up(&fake, Duration::from_secs(5), Duration::from_millis(10))
             .unwrap();
-        assert!(landed.is_picked_up());
+        assert_eq!(landed.state, DeliveryState::PickedUp);
+    }
+
+    #[test]
+    fn starting_on_a_message_differs_from_hearing_it_mid_turn() {
+        use SessionNews::Finished;
+        let state = |said: &str, news: Vec<SessionNews>| {
+            let (tx, rx) = mpsc::channel();
+            news.into_iter().for_each(|n| tx.send(n).unwrap());
+            let fake = Fake {
+                receipt: receipt(said),
+                prompts: Mutex::new(Some(rx)),
+                ..Fake::default()
+            };
+            let delivery = deliver(&fake);
+            (delivery.state, delivery.spoken(54))
+        };
+        // It was free, and is already shown as working when the event arrives.
+        for busy in [false, true] {
+            let (started, spoken) = state("Delivered to Agy 54.", vec![prompted(MESSAGE, busy)]);
+            assert_eq!(started, DeliveryState::PickedUp);
+            assert_eq!(spoken, "Session 54 is working on it.");
+        }
+        // Read in between, while the old work goes on.
+        let (heard, spoken) = state(NEXT_STEP, vec![prompted(MESSAGE, true)]);
+        assert_eq!(heard, DeliveryState::HeardMidTurn);
+        assert!(spoken.contains("still busy"), "{spoken}");
+        // The old turn ended first, so this one is about the message.
+        for news in [vec![Finished, prompted(MESSAGE, true)], vec![prompted(MESSAGE, false)]] {
+            assert_eq!(state(NEXT_STEP, news).0, DeliveryState::PickedUp);
+        }
+        for said in [NEXT_STEP, WHEN_DONE] {
+            let (waiting, spoken) = state(said, vec![]);
+            assert_eq!(waiting, DeliveryState::Queued);
+            assert!(spoken.contains("waiting in its inbox"), "{spoken}");
+        }
+    }
+
+    #[test]
+    fn plexas_events_tell_whether_the_session_was_busy() {
+        let event = |kind: &str, status: &str| {
+            SessionNews::from_event(&serde_json::json!({
+                "type": kind, "session": {"number": 54, "status": status}, "text": "Hi", "from": "person",
+            }))
+        };
+        assert_eq!(event("session.prompted", "idle"), Some(prompted("Hi", false)));
+        assert_eq!(event("session.prompted", "working"), Some(prompted("Hi", true)));
+        assert_eq!(event("session.finished", "idle"), Some(SessionNews::Finished));
+        assert_eq!(event("session.state", "working"), None);
     }
 }

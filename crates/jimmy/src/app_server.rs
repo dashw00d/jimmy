@@ -935,7 +935,7 @@ async fn send(State(app): Shared, UrlPath(id): UrlPath<String>, body: Body<SendB
         };
         app.hub.change(entry, |e| {
             // Its arrival may have been reported already.
-            if e.delivery != Some(Delivery::Delivered) {
+            if e.delivery.is_none() {
                 e.delivery = Some(receipt.delivery);
                 e.detail = Some(receipt.detail.clone());
             }

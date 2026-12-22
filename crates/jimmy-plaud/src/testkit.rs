@@ -1,6 +1,6 @@
 //! A pretend Plexa for tests: remembers what was sent, answered and stopped.
 use crate::{
-    delivery::{LastTurn, SendReceipt},
+    delivery::{LastTurn, PromptWatch, SendReceipt, SessionNews},
     plexa::{InterruptOutcome, PlexaClient, PlexaSession},
     prompt::PendingPrompt,
 };
@@ -8,7 +8,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, mpsc},
 };
 
 pub type Answer = (u32, Option<u32>, Option<String>);
@@ -26,6 +26,8 @@ pub struct FakeState {
     pub receipt: String,
     /// Sessions take a message as soon as it is sent.
     pub picks_up: bool,
+    /// What the session does after the next message.
+    pub news: Option<mpsc::Receiver<SessionNews>>,
 }
 
 #[derive(Clone, Default)]
@@ -111,6 +113,9 @@ impl PlexaClient for FakePlexa {
     }
     fn reports_turns(&self) -> bool {
         true
+    }
+    fn watch_prompts(&self, _: u32) -> Option<PromptWatch> {
+        self.state().news.take().map(PromptWatch::from_receiver)
     }
     fn last_turn(&self, n: u32, _: Option<&str>) -> Result<Option<LastTurn>> {
         Ok(self.state().turns.get(&n).cloned())

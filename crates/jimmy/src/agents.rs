@@ -151,6 +151,8 @@ pub enum Answer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
+    /// The agent began a turn with it.
+    Started,
     /// The agent has it.
     Delivered,
     /// The agent is busy and gets it later.

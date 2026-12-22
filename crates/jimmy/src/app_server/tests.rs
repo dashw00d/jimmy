@@ -565,9 +565,28 @@ fn a_direct_message_skips_the_assistant_and_shows_its_real_state() {
             session: session("busy", 1, "working"),
             text: "use the staging key".into(),
         });
-    event(&mut window, |e| {
+    let heard = event(&mut window, |e| {
         is_it(e) && e["entry"]["delivery"] == "delivered"
     });
+    let detail = heard["entry"]["detail"].as_str().unwrap();
+    assert!(detail.contains("still busy"), "{detail}");
+}
+
+#[test]
+fn a_message_that_begins_a_turn_is_shown_as_started() {
+    let rig = rig();
+    let mut window = rig.window();
+    let (_, sent) = rig.post("/api/sessions/fake:busy/send", json!({"text": "use the staging key"}));
+    assert_eq!(sent["delivery"], "queued");
+    let taken = AgentEvent::Prompted {
+        session: session("busy", 1, "idle"),
+        text: "use the staging key".into(),
+    };
+    rig.source.events.lock().unwrap().push(taken);
+    let started = event(&mut window, |e| {
+        e["type"] == "entry" && e["entry"]["id"] == sent["entry"] && e["entry"]["delivery"] == "started"
+    });
+    assert_eq!(started["entry"]["detail"], "#1 is working on it.");
 }
 
 #[test]
