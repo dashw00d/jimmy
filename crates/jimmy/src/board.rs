@@ -180,6 +180,7 @@ struct Inner {
     state: Mutex<State>,
     jobs: mpsc::Sender<Job>,
     stop: AtomicBool,
+    followers: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
 /// Cheap to clone. Stops following when [`Board::stop`] is called.
@@ -203,22 +204,39 @@ impl Board {
             }),
             jobs,
             stop: AtomicBool::new(false),
+            followers: Mutex::default(),
         }));
         for source in &board.0.sources {
             let (board, source) = (board.clone(), source.clone());
-            thread::spawn(move || {
-                let sink = |event| board.on_event(source.id(), event);
-                source.follow(&board.0.stop, &sink);
-            });
+            let follower = {
+                let board = board.clone();
+                thread::spawn(move || {
+                    let sink = |event| board.on_event(source.id(), event);
+                    source.follow(&board.0.stop, &sink);
+                })
+            };
+            board.followers().push(follower);
         }
         let worker = board.clone();
         thread::spawn(move || worker.work(&queue));
         board
     }
 
+    /// Returns once nothing is being followed, so that no process a source
+    /// started is left running after Jimmy quits.
     pub fn stop(&self) {
         self.0.stop.store(true, Ordering::Release);
         let _ = self.0.jobs.send(Job::Stop);
+        let until = Instant::now() + Duration::from_secs(2);
+        for follower in std::mem::take(&mut *self.followers()) {
+            while !follower.is_finished() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    fn followers(&self) -> MutexGuard<'_, Vec<thread::JoinHandle<()>>> {
+        self.0.followers.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Asks for a fresh list, for when an event may have been missed.
@@ -646,5 +664,37 @@ mod tests {
         store.deny(&store.pending()[0].id).unwrap();
         assert!(store.pending().is_empty());
         assert!(plexa.sent.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_leaves_no_process_behind() {
+        use crate::agents::PlexaSource;
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let (program, pid) = (dir.path().join("plexa"), dir.path().join("pid"));
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" = events ] || {{ echo '[]'; exit; }}\necho $$ > {}\nexec sleep 60\n",
+            pid.display()
+        );
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let (held, _, _vault) = store("widgets", false);
+        let source = Arc::new(PlexaSource::new(program.to_str().unwrap()));
+        let board = Board::start(Hub::in_memory(), vec![source], Arc::new(held));
+        let until = Instant::now() + Duration::from_secs(8);
+        let follower: i32 = loop {
+            if let Some(id) = fs::read_to_string(&pid)
+                .ok()
+                .and_then(|p| p.trim().parse().ok())
+            {
+                break id;
+            }
+            assert!(Instant::now() < until, "nothing was followed");
+            thread::sleep(Duration::from_millis(10));
+        };
+        board.stop();
+        // Signal 0 only asks whether the process is still there.
+        assert_ne!(unsafe { libc::kill(follower, 0) }, 0);
     }
 }
