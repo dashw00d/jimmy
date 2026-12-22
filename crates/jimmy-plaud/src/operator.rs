@@ -7,10 +7,15 @@
 //! resuming sessions, or saving ideas to the local Plaud vault.
 use crate::{
     action_log::{ActionLog, ActionLogEntry, ActionStatus},
+    approvals::ApprovalStore,
+    backends::BackendRole,
+    events::{PlexaEventKind, PlexaEventUpdate, verify_update},
+    guard::{self, ActionGuard, GuardContext},
     plexa::{
         PlexaClient, PlexaSession, extract_hotwords, fetch_live_session_dossier_filtered,
-        format_filtered_session_index,
+        format_filtered_session_index, live_window_hours,
     },
+    risk::{self, TurnTrust},
     unresolved::UnresolvedTracker,
     vault::{NoteRecord, NoteStatus, Vault},
     watchdog::WatchdogStore,
@@ -26,7 +31,6 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
@@ -101,7 +105,8 @@ LOCAL PLAUD VAULT & ACTION LOG:
 SAFETY & CONFIRMATION RULES:
 - Execute immediately when intent is clear (ZERO confirmation prompt!): reading status/screens/diffs, messaging sessions (`plexa send`), interrupting active turns (`plexa interrupt`, `plexa send --cancel` + `plexa interrupt` + `plexa send`), answering prompts (`plexa answer`), spawning sessions/swarms (`plexa new`), resuming (`plexa resume`), focusing windows (`plexa show`), or saving inbox notes. Interrupting a turn is non-destructive — NEVER ask permission before interrupting a session!
 - If two or more sessions genuinely compete and peeking with `plexa last <N>` still leaves it ambiguous, ask one short clarifying question aloud and wait for Ryan's follow-up.
-- Ask Ryan for verbal confirmation FIRST (do NOT run yet) ONLY before genuinely destructive actions: `plexa close`, `plexa quit`, `plexa restart`, `plexa run stop`, deleting files, or any git push/reset/force command. Execute only after Ryan confirms in the next turn.
+- Risky work (closing, quitting or restarting things, deleting files, pushing, merging, releasing, deploying, spending money, messages to people) goes through Jimmy's safety gate: run the command as usual. If Ryan didn't clearly ask for that risk, the command prints HELD FOR APPROVAL instead of running, Ryan is asked, and it runs by itself once approved. Don't retry it, don't look for another way to do the same thing, never add a risky step Ryan didn't mention, and never say that a held step is done.
+- Before `plexa answer`, read the prompt with `plexa answer <N> --json` and pick the option Ryan meant. If that isn't clear, ask; never assume option 1.
 - NEVER edit project source code directly yourself — always delegate coding work to a Plexa session.";
 
 pub const CHAT_OPERATOR_INSTRUCTIONS: &str = "\
@@ -142,12 +147,13 @@ YOUR ROLE:
 
 4. SAFETY & CONFIRMATION RULES:
    - Execute immediately without asking permission: reading status/screens/diffs, `plexa send`, `plexa interrupt`, `plexa send --cancel`, `plexa answer`, `plexa new`, `plexa resume`, `plexa show`.
-   - Ask Ryan for confirmation FIRST (do NOT run yet) ONLY before genuinely destructive actions: `plexa close`, `plexa quit`, `plexa restart`, `plexa run stop`, deleting files, or `git push`/`reset`/`force`.
+   - Risky work (closing, quitting or restarting things, deleting files, pushing, merging, releasing, deploying, spending money, messages to people) goes through Jimmy's safety gate: run the command as usual. If Ryan didn't clearly ask for that risk, the command prints HELD FOR APPROVAL instead of running, Ryan is asked, and it runs by itself once approved. Don't retry it, don't look for another way to do the same thing, never add a risky step Ryan didn't mention, and never say that a held step is done.
+   - Before `plexa answer`, read the prompt with `plexa answer <N> --json` and pick the option Ryan meant. If that isn't clear, ask; never assume option 1.
    - NEVER edit project source code directly yourself — always delegate coding work to a Plexa session.";
 
 pub const STANDALONE_CHAT_INSTRUCTIONS: &str = "\
 You are Jimmy, a fast, helpful persistent local AI assistant (text-chat + optional voice companion app).
-Answer concisely in clean Markdown, use your tools when the user asks you to inspect files, run commands, or search the web, and always ask for confirmation before genuinely destructive actions (deleting files, git push/reset/force, stopping services).";
+Answer concisely in clean Markdown, use your tools when the user asks you to inspect files, run commands, or search the web. Risky commands (deleting files, git push/reset, deploying, stopping services) go through a safety gate: if the user didn't clearly ask for it, the command prints HELD FOR APPROVAL instead of running, and it runs by itself once the user approves it. Don't retry it or look for another way.";
 
 pub fn default_custom_instructions_path() -> Option<PathBuf> {
     directories::ProjectDirs::from("", "", "jimmy")
@@ -177,9 +183,9 @@ pub struct OperatorConfig {
     pub turn_timeout: Duration,
     /// Hide idle sessions older than this many hours from the per-turn snapshot (0 = include all).
     pub stale_hours: u64,
-    /// When `true` (default), Auto-Pilot automatically approves routine permission
-    /// prompts and nudges stalled agents to keep working without interrupting Ryan,
-    /// escalating only when genuine human judgment or destructive approval is needed.
+    /// Whether event summaries may propose answering a routine prompt or nudging
+    /// a stalled agent. Off by default. What was proposed still has to pass the
+    /// persisted switch, the limits and the risk gate in [`crate::autopilot`].
     pub auto_pilot: bool,
     pub wake_phrase: String,
     pub extra_keywords: Vec<String>,
@@ -197,7 +203,7 @@ impl Default for OperatorConfig {
             max_turns_per_process: DEFAULT_MAX_TURNS,
             turn_timeout: DEFAULT_TURN_TIMEOUT,
             stale_hours: DEFAULT_STALE_HOURS,
-            auto_pilot: true,
+            auto_pilot: false,
             wake_phrase: "hey jimmy".into(),
             extra_keywords: Vec::new(),
             custom_instructions_file: None,
@@ -227,6 +233,10 @@ pub trait OperatorBackend: Send {
     fn warm_up(&mut self) -> Result<()>;
     fn is_warm(&self) -> bool;
     fn reset(&mut self);
+    /// Says what the next turn may do. Only backends that can run commands care.
+    fn set_guard_context(&mut self, _context: &GuardContext) -> Result<()> {
+        Ok(())
+    }
     fn run_turn(
         &mut self,
         prompt: &str,
@@ -274,8 +284,14 @@ pub struct AgyOperatorBackend {
     custom_instructions_file: Option<PathBuf>,
     max_turns: u32,
     timeout: Duration,
+    role: BackendRole,
+    guard: Option<ActionGuard>,
     live: Option<LiveChild>,
 }
+
+/// Every kind of permission agy knows. With these denied, a tool call fails even
+/// if permissions are skipped.
+const AGY_NO_TOOLS: &str = r#"{"permissions":{"deny":["command(*)","write_file(*)","read_file(*)","execute_url(*)","mcp(*)"]}}"#;
 
 impl AgyOperatorBackend {
     pub fn new(
@@ -295,8 +311,17 @@ impl AgyOperatorBackend {
             custom_instructions_file: None,
             max_turns: max_turns.max(1),
             timeout,
+            role: BackendRole::Action,
+            guard: None,
             live: None,
         }
+    }
+
+    /// `Voice` can only talk: its tools are denied in agy's settings and by a
+    /// hook, and a tool that runs anyway ends the turn with an error.
+    pub fn with_role(mut self, role: BackendRole) -> Self {
+        self.role = role;
+        self
     }
 
     pub fn with_cwd_name(mut self, dir_name: &str) -> Self {
@@ -314,6 +339,31 @@ impl AgyOperatorBackend {
         self
     }
 
+    /// Sets up what this role may do, before the process starts.
+    fn prepare_role(&mut self) -> Result<()> {
+        fs::create_dir_all(&self.cwd)
+            .with_context(|| format!("create operator cwd {}", self.cwd.display()))?;
+        match self.role {
+            BackendRole::Voice => {
+                let config = guard::deny_all_hook_config("This role");
+                // The settings below already deny tools; the hook is a second lock.
+                if let Err(err) = guard::write_agy_hooks(&self.cwd, &config) {
+                    eprintln!("jimmy: {err:#}");
+                }
+            }
+            BackendRole::Action if self.guard.is_none() => {
+                let plexa = env::var("JIMMY_PLEXA_BIN").unwrap_or_else(|_| "plexa".into());
+                let guard = ActionGuard::install(&self.notes_dir, &plexa)?;
+                if let Some(command) = guard.hook_command() {
+                    guard::write_agy_hooks(&self.cwd, &guard::hook_config("*", &command))?;
+                }
+                self.guard = Some(guard);
+            }
+            BackendRole::Action => {}
+        }
+        Ok(())
+    }
+
     fn ensure_started(&mut self) -> Result<&mut LiveChild> {
         let needs_restart = match &mut self.live {
             None => true,
@@ -325,14 +375,13 @@ impl AgyOperatorBackend {
             if let Some(old) = self.live.take() {
                 old.kill();
             }
+            self.prepare_role()?;
             self.live = Some(self.spawn_child()?);
         }
         Ok(self.live.as_mut().expect("live agy operator"))
     }
 
     fn spawn_child(&self) -> Result<LiveChild> {
-        fs::create_dir_all(&self.cwd)
-            .with_context(|| format!("create operator cwd {}", self.cwd.display()))?;
         let mut cmd = Command::new(&self.agy_bin);
         cmd.current_dir(&self.cwd)
             .env("JIMMY_NOTES_DIR", &self.notes_dir)
@@ -343,12 +392,21 @@ impl AgyOperatorBackend {
                 "stream-json",
                 "--model",
                 &self.model,
-                "--dangerously-skip-permissions",
                 "--disable-slash-commands",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        match (self.role, &self.guard) {
+            (BackendRole::Voice, _) => {
+                cmd.args(["--settings", AGY_NO_TOOLS]);
+            }
+            (BackendRole::Action, Some(guard)) => {
+                cmd.arg("--dangerously-skip-permissions");
+                guard.apply(&mut cmd);
+            }
+            (BackendRole::Action, None) => bail!("Action Jimmy has no guard"),
+        }
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawn persistent `{}` stream-json operator", self.agy_bin))?;
@@ -441,6 +499,16 @@ impl OperatorBackend for AgyOperatorBackend {
         }
     }
 
+    fn set_guard_context(&mut self, context: &GuardContext) -> Result<()> {
+        if self.role == BackendRole::Action {
+            self.prepare_role()?;
+        }
+        match &self.guard {
+            Some(guard) => guard.set_context(context),
+            None => Ok(()),
+        }
+    }
+
     fn run_turn(
         &mut self,
         prompt: &str,
@@ -464,6 +532,7 @@ impl OperatorBackend for AgyOperatorBackend {
         };
 
         let timeout = self.timeout;
+        let role = self.role;
         let live = self.ensure_started()?;
         let payload = json!({
             "event": "user",
@@ -527,6 +596,11 @@ impl OperatorBackend for AgyOperatorBackend {
                                     if step["state"] == "ACTIVE" {
                                         (callbacks.on_tool)(&summary);
                                     } else if step["state"] == "DONE" {
+                                        // A refused call ends as ERROR, so this one ran.
+                                        if role == BackendRole::Voice {
+                                            self.reset();
+                                            bail!("a role without tools ran one ({summary})");
+                                        }
                                         actions.push(summary);
                                     }
                                 }
@@ -674,10 +748,24 @@ impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
     }
 
     /// Runs a live voice turn (persisting WAV + Plaud note in the vault).
+    ///
+    /// Treats the turn as [`TurnTrust::Ambient`]; see
+    /// [`Self::handle_utterance_with`].
     pub fn handle_utterance(
         &mut self,
         pcm: Option<&[i16]>,
         transcript: &str,
+        cancel: &AtomicBool,
+        callbacks: StreamCallbacks<'_>,
+    ) -> Result<OperatorTurnOutcome> {
+        self.handle_utterance_with(pcm, transcript, TurnTrust::default(), cancel, callbacks)
+    }
+
+    pub fn handle_utterance_with(
+        &mut self,
+        pcm: Option<&[i16]>,
+        transcript: &str,
+        trust: TurnTrust,
         cancel: &AtomicBool,
         callbacks: StreamCallbacks<'_>,
     ) -> Result<OperatorTurnOutcome> {
@@ -693,6 +781,9 @@ impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
                 conversation_id: None,
             });
         }
+        if let Some(outcome) = self.decide_approval(transcript, trust)? {
+            return Ok(outcome);
+        }
         if is_cancel_phrase(transcript) {
             return Ok(OperatorTurnOutcome {
                 note: None,
@@ -704,13 +795,15 @@ impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
                 conversation_id: None,
             });
         }
-        self.run_context_turn(pcm, transcript, true, cancel, callbacks)
+        self.run_context_turn(pcm, transcript, trust, true, cancel, callbacks)
     }
 
     /// Runs a live CLI/app text-chat turn with full live Plexa context injection
     /// (live dossier, sessions, unresolved go-aheads, action log, watchdog state).
     /// Logs to `action-log.jsonl` and syncs `unresolved.json` without creating
     /// voice-note `.md` files unless `save_to_vault` is `true`.
+    ///
+    /// Typed text is always [`TurnTrust::Deliberate`]; don't pass speech here.
     pub fn handle_chat_turn(
         &mut self,
         message: &str,
@@ -730,13 +823,38 @@ impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
                 conversation_id: None,
             });
         }
-        self.run_context_turn(None, message, save_to_vault, cancel, callbacks)
+        let trust = TurnTrust::Deliberate;
+        if let Some(outcome) = self.decide_approval(message, trust)? {
+            return Ok(outcome);
+        }
+        self.run_context_turn(None, message, trust, save_to_vault, cancel, callbacks)
+    }
+
+    /// Handles a yes or no to something that is on hold, without the model.
+    fn decide_approval(
+        &self,
+        words: &str,
+        trust: TurnTrust,
+    ) -> Result<Option<OperatorTurnOutcome>> {
+        let started = Instant::now();
+        let store = ApprovalStore::for_vault(self.vault.root());
+        let decided = store.decide(words, trust, &self.plexa)?;
+        Ok(decided.map(|(spoken_reply, _)| OperatorTurnOutcome {
+            note: None,
+            spoken_reply,
+            actions: Vec::new(),
+            mutated_plexa: false,
+            dry_run: self.config.dry_run,
+            duration_ms: started.elapsed().as_millis() as u64,
+            conversation_id: None,
+        }))
     }
 
     fn run_context_turn(
         &mut self,
         pcm: Option<&[i16]>,
         transcript: &str,
+        trust: TurnTrust,
         save_to_vault: bool,
         cancel: &AtomicBool,
         callbacks: StreamCallbacks<'_>,
@@ -782,8 +900,17 @@ impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
             ),
             _ => String::new(),
         };
-        let unresolved_section = self.unresolved.format_for_prompt();
+        let approvals = ApprovalStore::for_vault(self.vault.root());
+        let unresolved_section =
+            self.unresolved.format_for_prompt() + &approvals.format_for_prompt();
         let watchdog_section = self.watchdog.format_for_prompt();
+        self.backend.set_guard_context(&GuardContext {
+            vault_root: self.vault.root().to_path_buf(),
+            plexa_bin: self.config.plexa_bin.clone(),
+            allowed: risk::allowed_by(transcript, trust),
+            task: None,
+        })?;
+        let began = chrono::Utc::now();
 
         let prompt = build_operator_turn_prompt(
             transcript,
@@ -802,7 +929,7 @@ impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
             self.config.dry_run,
         );
 
-        let turn = match self.backend.run_turn(&prompt, cancel, callbacks) {
+        let mut turn = match self.backend.run_turn(&prompt, cancel, callbacks) {
             Ok(turn) => turn,
             Err(err) => {
                 let is_cancel = cancel.load(Ordering::Acquire)
@@ -827,7 +954,14 @@ impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
             }
         };
 
-        let mutated = turn.actions.iter().any(|a| is_mutating_plexa_action(a));
+        // The question about a held command has to be asked word for word.
+        let held = approvals.held_since(began).unwrap_or_default();
+        if let Some(first) = held.first() {
+            let said = turn.response.split("NEEDS_USER:").next().unwrap_or("").trim();
+            turn.response = format!("{said} {}", first.ask()).trim().to_owned();
+        }
+
+        let mutated = turn.actions.iter().any(|a| is_mutating_plexa_action(a)) && held.is_empty();
         let touched = extract_touched_sessions(&turn.actions);
         if mutated && !self.config.dry_run {
             for &sess in &touched {
@@ -858,6 +992,8 @@ impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
         log_entry.error = if !mutated { plexa_err } else { None };
         log_entry.status = if self.config.dry_run {
             ActionStatus::DryRun
+        } else if !held.is_empty() {
+            ActionStatus::AwaitingApproval
         } else if mutated {
             ActionStatus::Sent
         } else {
@@ -899,45 +1035,20 @@ impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
             let _ = self
                 .unresolved
                 .sync_with_sessions_and_stale_hours(&sessions, self.config.stale_hours);
-            let Some(live) = sessions.iter().find(|s| s.number == update.session_number) else {
+            if update.kind == PlexaEventKind::NeedsYou
+                && self.unresolved.is_dismissed_active(update.session_number)
+            {
+                return Ok(None);
+            }
+            let Ok(live) =
+                verify_update(&self.plexa, &sessions, update, self.config.stale_hours)
+            else {
                 return Ok(None);
             };
-            if !live.display_title().trim().is_empty() {
-                live_title = live.display_title().to_owned();
+            if !live.session.display_title().trim().is_empty() {
+                live_title = live.session.display_title().to_owned();
             }
-            let effective_stale = if self.config.stale_hours == 0 {
-                24
-            } else {
-                self.config.stale_hours
-            };
-            match update.kind {
-                PlexaEventKind::NeedsYou => {
-                    if !live.needs_attention()
-                        || !live.is_fresh_in_snapshot(&sessions, Utc::now(), effective_stale)
-                        || self.unresolved.is_dismissed_active(update.session_number)
-                    {
-                        return Ok(None);
-                    }
-                    if let Ok(Some(fresh_prompt)) =
-                        self.plexa.pending_prompt(update.session_number, proj_opt)
-                    {
-                        detail = fresh_prompt;
-                    } else if let Some(ask) = live.asking_text() {
-                        detail = ask;
-                    }
-                }
-                PlexaEventKind::Finished => {
-                    if live.is_working() || !live.is_active_within_secs(15 * 60) {
-                        return Ok(None);
-                    }
-                    if let Ok(Some(fresh_last)) =
-                        self.plexa.last_message(update.session_number, proj_opt)
-                    {
-                        detail = fresh_last;
-                    }
-                }
-                PlexaEventKind::Ended => {}
-            }
+            detail = live.detail;
             live_screen = self
                 .plexa
                 .screen_tail(update.session_number, proj_opt, 14)
@@ -1101,7 +1212,7 @@ fn build_operator_turn_prompt(
                         s.is_routable()
                             && s.needs_attention()
                             && !dismissed_sessions.contains(&s.number)
-                            && s.is_fresh_in_snapshot(sessions, now, stale_hours)
+                            && s.is_fresh_in_snapshot(sessions, now, live_window_hours(stale_hours))
                     })
                     .map(|s| format!("#{} {} ({})", s.number, s.display_title(), s.project_name()))
                     .collect();
@@ -1211,390 +1322,7 @@ pub(crate) fn first_line_short(text: &str, max_chars: usize) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PlexaEventKind {
-    Finished,
-    NeedsYou,
-    Ended,
-}
-
-#[derive(Debug, Clone)]
-pub struct PlexaEventUpdate {
-    pub kind: PlexaEventKind,
-    pub session_number: u32,
-    pub project: String,
-    pub project_name: String,
-    pub title: String,
-    pub detail: String,
-    pub is_subagent: bool,
-}
-
-/// Handle for a background `plexa events --all` watcher + periodic safety-net
-/// reconciliation poller that terminates cleanly on drop.
-pub struct PlexaEventWatcher {
-    stop: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
-    events_thread: Option<thread::JoinHandle<()>>,
-    poll_thread: Option<thread::JoinHandle<()>>,
-}
-
-impl Drop for PlexaEventWatcher {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            let _ = child.kill();
-        }
-        if let Some(handle) = self.events_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.poll_thread.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ObservedSession {
-    status: String,
-    active_at: Option<String>,
-    asking: Option<String>,
-}
-
-/// Watches `plexa events --all` for `session.finished`, `session.needs_you`,
-/// and unexpected `session.ended` events, backed by a 30s `plexa list --all`
-/// reconciliation poller so Jimmy never misses a completed task or question
-/// even across reconnects or hook hiccups.
-pub fn spawn_plexa_event_watcher(
-    plexa_bin: String,
-    watch_finished: bool,
-    watch_needs_you: bool,
-    include_subagents: bool,
-    stop: Arc<AtomicBool>,
-    on_event: impl Fn(PlexaEventUpdate) + Send + Sync + 'static,
-) -> PlexaEventWatcher {
-    let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-    let callback: Arc<dyn Fn(PlexaEventUpdate) + Send + Sync> = Arc::new(on_event);
-
-    let thread_stop = stop.clone();
-    let thread_child = child_slot.clone();
-    let events_bin = plexa_bin.clone();
-    let events_cb = callback.clone();
-    // Shared restart/reconnect settle gate: when Plexa restarts or `plexa events`
-    // reconnects, Plexa replays `session.finished` and transient startup `needs_you`
-    // ("sign in") states for dozens of old idle sessions. Suppress replays for 30s
-    // so only genuinely new live work gets announced.
-    let suppress_replay_until = Arc::new(Mutex::new(Instant::now()));
-    let events_suppress = suppress_replay_until.clone();
-    let events_thread = thread::spawn(move || {
-        if !watch_finished && !watch_needs_you {
-            return;
-        }
-        let mut reconnects = 0u32;
-        while !thread_stop.load(Ordering::Acquire) {
-            if reconnects > 0
-                && let Ok(mut until) = events_suppress.lock()
-            {
-                *until = Instant::now() + Duration::from_secs(30);
-            }
-            let mut cmd = Command::new(&events_bin);
-            cmd.args(["events", "--all", "--type", "plexa.restarted"]);
-            if watch_finished {
-                cmd.args(["--type", "session.finished"]);
-                cmd.args(["--type", "session.ended"]);
-            }
-            if watch_needs_you {
-                cmd.args(["--type", "session.needs_you"]);
-            }
-            cmd.arg("--json")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            let mut child = match cmd.spawn() {
-                Ok(child) => child,
-                Err(_) => {
-                    reconnects = reconnects.saturating_add(1);
-                    sleep_until(&thread_stop, Duration::from_secs(10));
-                    continue;
-                }
-            };
-            let stdout = child.stdout.take();
-            *thread_child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
-            if let Some(stdout) = stdout {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines() {
-                    if thread_stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let Ok(line) = line else { break };
-                    if let Ok(event) = serde_json::from_str::<Value>(&line) {
-                        if event["type"].as_str() == Some("plexa.restarted") {
-                            if let Ok(mut until) = events_suppress.lock() {
-                                *until = Instant::now() + Duration::from_secs(30);
-                            }
-                            continue;
-                        }
-                        if events_suppress
-                            .lock()
-                            .is_ok_and(|until| Instant::now() < *until)
-                        {
-                            continue;
-                        }
-                        if let Some(update) = parse_plexa_event(&event)
-                            && (include_subagents || !update.is_subagent)
-                        {
-                            (events_cb)(update);
-                        }
-                    }
-                }
-            }
-            if let Some(mut child) = thread_child
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-            {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            reconnects = reconnects.saturating_add(1);
-            if !thread_stop.load(Ordering::Acquire) {
-                sleep_until(&thread_stop, Duration::from_secs(5));
-            }
-        }
-    });
-
-    let poll_stop = stop.clone();
-    let poll_cb = callback;
-    let poll_suppress = suppress_replay_until;
-    let poll_thread = thread::spawn(move || {
-        if !watch_finished && !watch_needs_you {
-            return;
-        }
-        let client = crate::plexa::CliPlexaClient::new(plexa_bin);
-        let mut observed: std::collections::HashMap<u32, ObservedSession> =
-            std::collections::HashMap::new();
-        let mut seeded = false;
-        while !poll_stop.load(Ordering::Acquire) {
-            if let Ok(sessions) = client.list_sessions() {
-                let now_utc = Utc::now();
-                let mut next_seen = std::collections::HashMap::with_capacity(sessions.len());
-                let mut tick_updates = Vec::new();
-                for s in &sessions {
-                    if !s.is_routable() {
-                        continue;
-                    }
-                    // When subagent updates are muted to keep swarms concise, still
-                    // track child sessions whose parent coordinator is already idle
-                    // or gone (e.g. session #53 handing off work to #54 and going idle).
-                    if !include_subagents
-                        && let Some(parent_num) = s.parent
-                        && sessions
-                            .iter()
-                            .any(|p| p.number == parent_num && p.is_working())
-                    {
-                        continue;
-                    }
-                    let asking = s.asking_text();
-                    let now_state = ObservedSession {
-                        status: s.status.clone(),
-                        active_at: s.active_at.clone(),
-                        asking: asking.clone(),
-                    };
-                    if seeded {
-                        let prev = observed.get(&s.number);
-                        if watch_needs_you
-                            && s.needs_attention()
-                            && s.is_fresh_in_snapshot(&sessions, now_utc, DEFAULT_STALE_HOURS)
-                            && prev.is_none_or(|p| {
-                                p.status != "needs_you" || p.asking != now_state.asking
-                            })
-                        {
-                            tick_updates.push(PlexaEventUpdate {
-                                kind: PlexaEventKind::NeedsYou,
-                                session_number: s.number,
-                                project: s.project_path().to_owned(),
-                                project_name: s.project_name().to_owned(),
-                                title: s.display_title().to_owned(),
-                                detail: asking.unwrap_or_else(|| "Needs your input".to_owned()),
-                                is_subagent: s.parent.is_some(),
-                            });
-                        } else if watch_finished && s.status == "idle" {
-                            // Never emit stale `Finished` events for sessions idle > 5 min.
-                            let is_recent = s.active_utc().is_none_or(|dt| {
-                                now_utc.signed_duration_since(dt).num_seconds() <= 300
-                            });
-                            let finished_transition =
-                                is_recent && prev.is_some_and(|p| p.status == "working");
-                            let unread_update = is_recent
-                                && prev.is_some_and(|p| {
-                                    s.unread
-                                        && s.active_at.is_some()
-                                        && s.active_at != p.active_at
-                                });
-                            if finished_transition || unread_update {
-                                tick_updates.push(PlexaEventUpdate {
-                                    kind: PlexaEventKind::Finished,
-                                    session_number: s.number,
-                                    project: s.project_path().to_owned(),
-                                    project_name: s.project_name().to_owned(),
-                                    title: s.display_title().to_owned(),
-                                    detail: String::new(),
-                                    is_subagent: s.parent.is_some(),
-                                });
-                            }
-                        }
-                    }
-                    next_seen.insert(s.number, now_state);
-                }
-                let in_restart_settle = poll_suppress
-                    .lock()
-                    .is_ok_and(|until| Instant::now() < *until);
-                // If Plexa just restarted OR >4 sessions flipped simultaneously in
-                // a single poll tick, treat it as a reconnect/reseed rather than
-                // flooding Ryan with a dozen stale catch-up alerts.
-                if seeded && !in_restart_settle && tick_updates.len() <= 4 {
-                    for upd in tick_updates {
-                        (poll_cb)(upd);
-                    }
-                }
-                observed = next_seen;
-                seeded = true;
-            }
-            sleep_until(&poll_stop, Duration::from_secs(30));
-        }
-    });
-
-    PlexaEventWatcher {
-        stop,
-        child: child_slot,
-        events_thread: Some(events_thread),
-        poll_thread: Some(poll_thread),
-    }
-}
-
-pub fn parse_plexa_event(event: &Value) -> Option<PlexaEventUpdate> {
-    let kind = match event["type"].as_str()? {
-        "session.finished" => PlexaEventKind::Finished,
-        "session.needs_you" => PlexaEventKind::NeedsYou,
-        "session.ended" => {
-            // Only alert on unexpected exits / crashes (skip clean exit_code 0).
-            if event["exit_code"].as_i64() == Some(0) {
-                return None;
-            }
-            PlexaEventKind::Ended
-        }
-        _ => return None,
-    };
-    let session = &event["session"];
-    let agent = session["agent"].as_str().unwrap_or("");
-    if agent.eq_ignore_ascii_case("shell") {
-        return None;
-    }
-    let session_number = u32::try_from(session["number"].as_u64()?).ok()?;
-    let project = session["project"]
-        .as_str()
-        .or_else(|| session["folder"].as_str())
-        .or_else(|| event["project"].as_str())
-        .unwrap_or("")
-        .to_owned();
-    let project_name = Path::new(&project)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(if project.is_empty() { "Plexa" } else { &project })
-        .to_owned();
-    let title = session["title"]
-        .as_str()
-        .or_else(|| session["heading"].as_str())
-        .or_else(|| session["name"].as_str())
-        .unwrap_or("")
-        .to_owned();
-    let is_subagent = !session["parent"].is_null();
-    let raw_detail = match kind {
-        PlexaEventKind::Finished => event["turn"]["answer"].as_str().unwrap_or("").to_owned(),
-        PlexaEventKind::NeedsYou => format_prompt_detail(&event["prompt"]),
-        PlexaEventKind::Ended => {
-            let code = event["exit_code"]
-                .as_i64()
-                .map(|c| format!("exit code {c}"))
-                .unwrap_or_else(|| "unexpected exit".to_owned());
-            let resumable = event["resumable"].as_bool().unwrap_or(false);
-            if resumable {
-                format!("Session stopped ({code}; resumable).")
-            } else {
-                format!("Session stopped ({code}).")
-            }
-        }
-    };
-    let detail = truncate_chars(raw_detail.trim(), 2_500);
-    Some(PlexaEventUpdate {
-        kind,
-        session_number,
-        project,
-        project_name,
-        title,
-        detail,
-        is_subagent,
-    })
-}
-
-fn format_prompt_detail(prompt: &Value) -> String {
-    let mut parts = Vec::new();
-    if let Some(kind) = prompt["kind"].as_str().filter(|s| !s.trim().is_empty()) {
-        parts.push(format!("Kind: {}", kind.trim()));
-    }
-    if let Some(title) = prompt["title"].as_str().filter(|s| !s.trim().is_empty()) {
-        parts.push(title.trim().to_owned());
-    }
-    if let Some(subject) = prompt.get("subject").filter(|v| v.is_object()) {
-        if let Some(cmd) = subject["command"].as_str().filter(|s| !s.trim().is_empty()) {
-            parts.push(format!("Command: {}", first_line_short(cmd, 180)));
-        }
-        if let Some(reason) = subject["reason"].as_str().filter(|s| !s.trim().is_empty()) {
-            parts.push(format!("Reason: {}", reason.trim()));
-        }
-        if let Some(paths) = subject["paths"].as_array() {
-            let list: Vec<&str> = paths.iter().filter_map(|p| p.as_str()).take(6).collect();
-            if !list.is_empty() {
-                parts.push(format!("Files: {}", list.join(", ")));
-            }
-        }
-        if let Some(text) = subject["text"].as_str().filter(|s| !s.trim().is_empty()) {
-            parts.push(truncate_chars(text.trim(), 1_200));
-        }
-    }
-    if let Some(opts) = prompt["options"].as_array() {
-        let labels: Vec<&str> = opts
-            .iter()
-            .filter_map(|o| o.as_str().or_else(|| o["label"].as_str()))
-            .collect();
-        if !labels.is_empty() {
-            parts.push(format!("Options: {}", labels.join(" | ")));
-        }
-    }
-    if let Some(questions) = prompt["questions"].as_array() {
-        for q in questions {
-            if let Some(text) = q["question"]
-                .as_str()
-                .or_else(|| q["text"].as_str())
-                .filter(|s| !s.trim().is_empty())
-            {
-                parts.push(text.trim().to_owned());
-            }
-            if let Some(opts) = q["options"].as_array() {
-                let labels: Vec<&str> = opts
-                    .iter()
-                    .filter_map(|o| o.as_str().or_else(|| o["label"].as_str()))
-                    .collect();
-                if !labels.is_empty() {
-                    parts.push(format!("Options: {}", labels.join(" | ")));
-                }
-            }
-        }
-    }
-    parts.join("\n")
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_owned();
     }
@@ -1635,7 +1363,7 @@ pub fn extract_touched_sessions(actions: &[String]) -> Vec<u32> {
     out
 }
 
-fn sleep_until(stop: &AtomicBool, total: Duration) {
+pub(crate) fn sleep_until(stop: &AtomicBool, total: Duration) {
     let end = Instant::now() + total;
     while !stop.load(Ordering::Acquire) && Instant::now() < end {
         thread::sleep(Duration::from_millis(200));
@@ -1645,7 +1373,7 @@ fn sleep_until(stop: &AtomicBool, total: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     struct StaticPlexa(Vec<PlexaSession>);
     impl PlexaClient for StaticPlexa {
@@ -1704,6 +1432,7 @@ mod tests {
         let prompts = Arc::new(Mutex::new(Vec::new()));
         let session = PlexaSession {
             number: 76,
+            key: String::new(),
             name: "Agy 76".into(),
             heading: Some("Designing Vermintide-Style Enemies".into()),
             title: Some("Designing Vermintide-Style Enemies".into()),
@@ -1753,94 +1482,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_finished_and_needs_you_events_and_skips_shells() {
-        let finished = json!({
-            "type": "session.finished",
-            "session": {
-                "number": 78,
-                "agent": "agy",
-                "project": "/hq/projects/dev/games/oathproof",
-                "title": "Diagnosing High VRAM Usage",
-                "parent": null
-            },
-            "turn": { "answer": "Fixed the shadow atlas leak and all 42 render tests passed." }
-        });
-        let u = parse_plexa_event(&finished).unwrap();
-        assert_eq!(u.kind, PlexaEventKind::Finished);
-        assert_eq!(u.session_number, 78);
-        assert_eq!(u.project_name, "oathproof");
-        assert!(!u.is_subagent);
-        assert!(u.detail.contains("shadow atlas"));
-
-        let needs_you = json!({
-            "type": "session.needs_you",
-            "session": {
-                "number": 2,
-                "agent": "agy",
-                "project": "/hq/projects/dsh-workspace/_inbox/venueoutlook",
-                "title": "Brainstorming Unique Project Details",
-                "parent": null
-            },
-            "prompt": {
-                "title": "Choose deployment target",
-                "questions": [{"question": "Where to deploy?", "options": ["Fly", "Hetzner"]}]
-            }
-        });
-        let u2 = parse_plexa_event(&needs_you).unwrap();
-        assert_eq!(u2.kind, PlexaEventKind::NeedsYou);
-        assert!(u2.detail.contains("Fly | Hetzner"));
-
-        let shell = json!({
-            "type": "session.finished",
-            "session": { "number": 17, "agent": "shell" }
-        });
-        assert!(parse_plexa_event(&shell).is_none());
-
+    fn finds_the_sessions_a_command_touched() {
         let touched = extract_touched_sessions(&[
             "run_command: plexa send 76 -".into(),
-            "run_command: plexa last -C /hq/oathproof 78 --json".into(),
+            "run_command: plexa last -C /srv/demo 78 --json".into(),
         ]);
         assert_eq!(touched, vec![76, 78]);
-
-        // Plexa's actual `session.needs_you` schema puts kind, subject, and options at top level.
-        let plexa_prompt = json!({
-            "type": "session.needs_you",
-            "session": {
-                "number": 12,
-                "agent": "agy",
-                "project": "/hq/projects/production/plexa",
-                "title": "Deploy",
-                "parent": null
-            },
-            "prompt": {
-                "id": 7,
-                "kind": "permission",
-                "title": "Run release build?",
-                "subject": { "command": "cargo build --release", "reason": "Build binaries" },
-                "options": ["Approve", "Deny"]
-            }
-        });
-        let u3 = parse_plexa_event(&plexa_prompt).unwrap();
-        assert_eq!(u3.kind, PlexaEventKind::NeedsYou);
-        assert!(u3.detail.contains("cargo build --release"));
-        assert!(u3.detail.contains("Approve | Deny"));
-
-        // Clean session.ended (exit_code 0) is ignored; non-zero crash alerts.
-        let clean_end = json!({
-            "type": "session.ended",
-            "session": { "number": 9, "agent": "agy", "project": "/hq/p" },
-            "exit_code": 0,
-            "resumable": true
-        });
-        assert!(parse_plexa_event(&clean_end).is_none());
-        let crash_end = json!({
-            "type": "session.ended",
-            "session": { "number": 9, "agent": "agy", "project": "/hq/p" },
-            "exit_code": 1,
-            "resumable": true
-        });
-        let u4 = parse_plexa_event(&crash_end).unwrap();
-        assert_eq!(u4.kind, PlexaEventKind::Ended);
-        assert!(u4.detail.contains("exit code 1"));
     }
 }

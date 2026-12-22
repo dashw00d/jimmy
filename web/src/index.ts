@@ -133,6 +133,8 @@ export class Jimmy {
   listenStop(): void { this.send({ type: 'listen.stop' }); }
   speakAppend(text: string, turn: Turn | null = null): void { this.send({ type: 'speak.append', text, turn }); }
   speakFlush(turn: Turn | null = null): void { this.send({ type: 'speak.flush', turn }); }
+  /** Speaks something the user did not ask for. No follow-up window opens. */
+  speakAnnounce(text: string): void { this.send({ type: 'speak.announce', text }); }
   speakStop(turn: Turn | null = null): void { this.send({ type: 'speak.stop', turn }); }
   playCue(id: string, turn: Turn | null = null): void { this.send({ type: 'cue.play', id, turn }); }
   cancel(turn: Turn | null = null): void { this.send({ type: 'cancel', turn }); }

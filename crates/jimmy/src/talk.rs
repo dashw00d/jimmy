@@ -1463,10 +1463,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn codex_app_server_streams_deltas_and_skips_commentary() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fake-codex");
-        std::fs::write(
+        crate::testing::write_program(
             &script,
             r#"#!/usr/bin/env python3
 import json, sys, time
@@ -1490,9 +1489,7 @@ for line in sys.stdin:
         print(json.dumps({"method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"id": "turn-1", "status": "completed"}}}), flush=True)
         break
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let agent = Agent {
             name: "Codex".into(),
@@ -1523,10 +1520,9 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[test]
     fn claude_stream_json_streams_text_deltas() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fake-claude");
-        std::fs::write(
+        crate::testing::write_program(
             &script,
             r#"#!/usr/bin/env python3
 import json, sys
@@ -1535,9 +1531,7 @@ print(json.dumps({"type": "stream_event", "event": {"type": "content_block_delta
 print(json.dumps({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "second."}}}), flush=True)
 print(json.dumps({"type": "result", "is_error": False, "result": "First second."}), flush=True)
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let agent = Agent {
             name: "Claude".into(),

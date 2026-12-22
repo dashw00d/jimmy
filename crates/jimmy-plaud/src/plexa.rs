@@ -1,5 +1,9 @@
 //! Plexa CLI adapter for discovering live agent sessions, reading recent
 //! context, delivering voice notes, and deriving Parakeet hotwords.
+use crate::{
+    delivery::{DEFAULT_PICKUP_WAIT, Delivery, DeliveryState, Dispatch, LastTurn, PromptWatch, SendReceipt, stuck_on_screen},
+    prompt::PendingPrompt,
+};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
@@ -14,7 +18,12 @@ use std::{
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlexaSession {
+    /// For display and speech only. Plexa hands numbers out again, so anything
+    /// remembered about a session is filed under [`Self::stable_key`].
     pub number: u32,
+    /// Plexa's permanent ID for the session.
+    #[serde(default)]
+    pub key: String,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -45,7 +54,28 @@ pub struct PlexaSession {
     pub you: bool,
 }
 
+/// How far back "live" reaches for a `stale_hours` setting. The setting's 0 means
+/// "list every open session", but a prompt from days ago still isn't news, so
+/// everything that alerts, reminds or acts uses this window.
+pub fn live_window_hours(stale_hours: u64) -> u64 {
+    if stale_hours == 0 { 24 } else { stale_hours }
+}
+
 impl PlexaSession {
+    /// Plexa's permanent key, or `#<number>` for a Plexa too old to have one.
+    pub fn stable_key(&self) -> String {
+        if self.key.trim().is_empty() {
+            format!("#{}", self.number)
+        } else {
+            self.key.trim().to_owned()
+        }
+    }
+
+    /// The project directory to hand to Plexa, if the session has one.
+    pub fn project_dir(&self) -> Option<&str> {
+        Some(self.project_path()).filter(|p| !p.is_empty())
+    }
+
     pub fn display_title(&self) -> &str {
         self.title
             .as_deref()
@@ -229,6 +259,8 @@ pub struct InterruptSendReport {
     pub attempts: u32,
     pub cleared_queue: bool,
     pub sent_message: bool,
+    /// Where the message ended up, when there was one.
+    pub delivery: Option<Delivery>,
     pub commands: Vec<String>,
     pub spoken_summary: String,
 }
@@ -237,6 +269,33 @@ pub trait PlexaClient: Send + Sync {
     fn list_sessions(&self) -> Result<Vec<PlexaSession>>;
     fn last_message(&self, session: u32, project: Option<&str>) -> Result<Option<String>>;
     fn send_message(&self, session: u32, project: Option<&str>, message: &str) -> Result<()>;
+
+    /// Sends and returns what Plexa said about it. Accepted is not the same as
+    /// picked up; see [`crate::delivery`].
+    fn send_with_receipt(
+        &self,
+        session: u32,
+        project: Option<&str>,
+        message: &str,
+    ) -> Result<SendReceipt> {
+        self.send_message(session, project, message)?;
+        Ok(SendReceipt::unknown())
+    }
+
+    /// Whether [`Self::last_turn`] means anything for this client.
+    fn reports_turns(&self) -> bool {
+        false
+    }
+
+    /// The latest turn in the session's history.
+    fn last_turn(&self, _session: u32, _project: Option<&str>) -> Result<Option<LastTurn>> {
+        Ok(None)
+    }
+
+    /// Watches the session for messages it takes, from now on.
+    fn watch_prompts(&self, _session: u32) -> Option<PromptWatch> {
+        None
+    }
 
     fn interrupt_session(&self, _session: u32, _project: Option<&str>) -> Result<InterruptOutcome> {
         Ok(InterruptOutcome::Interrupted)
@@ -261,12 +320,13 @@ pub trait PlexaClient: Send + Sync {
     }
 
     /// Reads the currently active live `needs_you` prompt for `session` (`plexa answer <N> --json`).
-    /// Returns `Ok(None)` when the session has no active pending prompt right now.
-    fn pending_prompt(&self, _session: u32, _project: Option<&str>) -> Result<Option<String>> {
-        Ok(None)
+    /// A client that can't tell says [`PendingPrompt::Unknown`], never `None`.
+    fn pending_prompt(&self, _session: u32, _project: Option<&str>) -> Result<PendingPrompt> {
+        Ok(PendingPrompt::Unknown("this client can't read prompts".into()))
     }
 
     /// Answers an active `needs_you` prompt (`plexa answer <N> <option>` or `--text <text>`).
+    /// One of `option` and `text` is required; there is no default answer.
     fn answer_session(
         &self,
         _session: u32,
@@ -283,6 +343,12 @@ pub struct CliPlexaClient {
     program: String,
 }
 
+/// Longest wait for `plexa answer N --json`. Plexa itself waits up to 30 s when
+/// no view of the session is open.
+const PROMPT_READ_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// Longest wait for `plexa send`, which only has to reach Plexa's inbox.
+const SEND_TIMEOUT: Duration = Duration::from_secs(20);
+
 impl Default for CliPlexaClient {
     fn default() -> Self {
         Self {
@@ -296,6 +362,16 @@ impl CliPlexaClient {
         Self {
             program: program.into(),
         }
+    }
+
+    /// `plexa [-C dir] <args>`
+    fn command(&self, project: Option<&str>, args: &[&str]) -> Command {
+        let mut cmd = Command::new(&self.program);
+        if let Some(dir) = valid_project_dir(project) {
+            cmd.args(["-C", dir]);
+        }
+        cmd.args(args);
+        cmd
     }
 }
 
@@ -312,17 +388,38 @@ fn valid_project_dir(project: Option<&str>) -> Option<&str> {
 /// while draining stdout/stderr concurrently (preventing 64 KB pipe-buffer
 /// deadlocks on large `plexa list --all --json` responses!).
 fn run_output_with_timeout(
+    cmd: Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<Option<std::process::Output>> {
+    run_with_input(cmd, None, timeout, label)
+}
+
+/// Same, writing `input` to the command's stdin.
+pub(crate) fn run_with_input(
     mut cmd: Command,
+    input: Option<&str>,
     timeout: Duration,
     label: &str,
 ) -> Result<Option<std::process::Output>> {
     use std::io::Read;
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("spawn `{label}`"))?;
+    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+        let input = input.to_owned();
+        // A command that exits early closes the pipe; its own error says why.
+        thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
+    }
     let out_pipe = child.stdout.take();
     let err_pipe = child.stderr.take();
     let out_handle = thread::spawn(move || {
@@ -413,35 +510,47 @@ impl PlexaClient for CliPlexaClient {
     }
 
     fn send_message(&self, session: u32, project: Option<&str>, message: &str) -> Result<()> {
-        let mut cmd = Command::new(&self.program);
-        if let Some(dir) = valid_project_dir(project) {
-            cmd.args(["-C", dir]);
-        }
-        let mut child = cmd
-            .args(["send", &session.to_string(), "-", "--json"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("spawn `{} send {session} -`", self.program))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(message.as_bytes())?;
-        }
-        let output = child.wait_with_output()?;
+        self.send_with_receipt(session, project, message).map(|_| ())
+    }
+
+    fn send_with_receipt(
+        &self,
+        session: u32,
+        project: Option<&str>,
+        message: &str,
+    ) -> Result<SendReceipt> {
+        let cmd = self.command(project, &["send", &session.to_string(), "-", "--json"]);
+        let label = format!("{} send {session} -", self.program);
+        let Some(output) = run_with_input(cmd, Some(message), SEND_TIMEOUT, &label)? else {
+            bail!("plexa send #{session} timed out, so the message may or may not have gone through");
+        };
         if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            let out = String::from_utf8_lossy(&output.stdout);
-            bail!(
-                "plexa send #{session} failed: {}{}",
-                err.trim(),
-                if out.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", out.trim())
-                }
-            );
+            bail!("plexa send #{session} failed: {}", failure_text(&output));
         }
-        Ok(())
+        Ok(SendReceipt::parse(&String::from_utf8_lossy(&output.stdout)))
+    }
+
+    fn reports_turns(&self) -> bool {
+        true
+    }
+
+    fn last_turn(&self, session: u32, project: Option<&str>) -> Result<Option<LastTurn>> {
+        let cmd = self.command(project, &["last", &session.to_string(), "--json"]);
+        let label = format!("{} last {session} --json", self.program);
+        let Some(output) = run_output_with_timeout(cmd, Duration::from_millis(2_500), &label)?
+        else {
+            bail!("plexa last #{session} timed out");
+        };
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(&output.stdout).context("parse `plexa last --json`")?;
+        Ok(LastTurn::from_json(&value["turn"]))
+    }
+
+    fn watch_prompts(&self, session: u32) -> Option<PromptWatch> {
+        PromptWatch::spawn(&self.program, session)
     }
 
     fn interrupt_session(&self, session: u32, project: Option<&str>) -> Result<InterruptOutcome> {
@@ -493,11 +602,7 @@ impl PlexaClient for CliPlexaClient {
             return Ok(false);
         }
         let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
-        let nothing = text.contains("nothing")
-            || text.contains("no message")
-            || text.contains("no queued")
-            || text.contains("none");
-        Ok(!nothing)
+        Ok(text.contains("cancelled") && !text.contains("cancelled 0 "))
     }
 
     fn send_escape_key(&self, session: u32, project: Option<&str>) -> Result<()> {
@@ -546,66 +651,17 @@ impl PlexaClient for CliPlexaClient {
         Ok((!cleaned.is_empty()).then_some(cleaned))
     }
 
-    fn pending_prompt(&self, session: u32, project: Option<&str>) -> Result<Option<String>> {
-        let mut cmd = Command::new(&self.program);
-        if let Some(dir) = valid_project_dir(project) {
-            cmd.args(["-C", dir]);
-        }
-        cmd.args(["answer", &session.to_string(), "--json"]);
-        // Hard 1.5s cap: Plexa's `local.view(Prompt)` otherwise waits 30s (`PATIENCE`)
-        // when no live prompt view is mounted for that session!
-        let Some(output) = run_output_with_timeout(
-            cmd,
-            Duration::from_millis(1_500),
-            &format!("{} answer {session} --json", self.program),
-        )?
-        else {
-            return Ok(None);
+    fn pending_prompt(&self, session: u32, project: Option<&str>) -> Result<PendingPrompt> {
+        let cmd = self.command(project, &["answer", &session.to_string(), "--json"]);
+        let label = format!("{} answer {session} --json", self.program);
+        let Some(output) = run_output_with_timeout(cmd, PROMPT_READ_TIMEOUT, &label)? else {
+            return Ok(PendingPrompt::Unknown("Plexa didn't answer in time".into()));
         };
-        if !output.status.success() {
-            return Ok(None);
-        }
-        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-            return Ok(None);
-        };
-        if v.get("error").is_some() {
-            return Ok(None);
-        }
-        let mut parts = Vec::new();
-        if let Some(kind) = v["kind"].as_str().filter(|s| !s.trim().is_empty()) {
-            parts.push(format!("Kind: {}", kind.trim()));
-        }
-        if let Some(title) = v["title"].as_str().filter(|s| !s.trim().is_empty()) {
-            parts.push(title.trim().to_owned());
-        }
-        if let Some(questions) = v["questions"].as_array() {
-            for q in questions.iter().take(2) {
-                if let Some(text) = q["text"].as_str().filter(|s| !s.trim().is_empty())
-                    && !parts.iter().any(|p| p == text.trim())
-                {
-                    parts.push(text.trim().to_owned());
-                }
-                if let Some(opts) = q["options"].as_array() {
-                    let labels: Vec<String> = opts
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, o)| {
-                            o["label"]
-                                .as_str()
-                                .or_else(|| o.as_str())
-                                .map(|lbl| format!("{}. {}", i + 1, lbl.trim()))
-                        })
-                        .take(8)
-                        .collect();
-                    if !labels.is_empty() {
-                        parts.push(format!("Options: {}", labels.join(" | ")));
-                    }
-                }
-            }
-        }
-        let joined = parts.join(" — ");
-        let trimmed = joined.trim();
-        Ok((!trimmed.is_empty()).then(|| truncate_chars(trimmed, 500)))
+        Ok(PendingPrompt::parse(
+            output.status.success(),
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+        ))
     }
 
     fn answer_session(
@@ -615,40 +671,33 @@ impl PlexaClient for CliPlexaClient {
         option: Option<u32>,
         text: Option<&str>,
     ) -> Result<()> {
-        let mut cmd = Command::new(&self.program);
-        if let Some(dir) = valid_project_dir(project) {
-            cmd.args(["-C", dir]);
-        }
-        cmd.args(["answer", &session.to_string()]);
-        if let Some(txt) = text.filter(|t| !t.trim().is_empty()) {
-            cmd.args(["--text", txt.trim()]);
-        } else {
-            let opt = option.unwrap_or(1).max(1);
-            cmd.arg(opt.to_string());
-        }
-        cmd.arg("--json");
-        let Some(output) = run_output_with_timeout(
-            cmd,
-            Duration::from_secs(5),
-            &format!("{} answer {session}", self.program),
-        )?
-        else {
+        let number = session.to_string();
+        let choice = option.map(|o| o.to_string());
+        let args: Vec<&str> = match (text.map(str::trim).filter(|t| !t.is_empty()), &choice) {
+            (Some(text), _) => vec!["answer", &number, "--text", text, "--json"],
+            (None, Some(choice)) if choice != "0" => vec!["answer", &number, choice, "--json"],
+            _ => bail!("no answer was chosen for session {session}"),
+        };
+        let cmd = self.command(project, &args);
+        let label = format!("{} answer {session}", self.program);
+        let Some(output) = run_output_with_timeout(cmd, Duration::from_secs(5), &label)? else {
             bail!("plexa answer #{session} timed out");
         };
         if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            let out = String::from_utf8_lossy(&output.stdout);
-            bail!(
-                "plexa answer #{session} failed: {}{}",
-                err.trim(),
-                if out.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", out.trim())
-                }
-            );
+            bail!("plexa answer #{session} failed: {}", failure_text(&output));
         }
         Ok(())
+    }
+}
+
+/// What a failed command printed, for an error message.
+fn failure_text(output: &std::process::Output) -> String {
+    let err = String::from_utf8_lossy(&output.stderr);
+    let out = String::from_utf8_lossy(&output.stdout);
+    match (err.trim(), out.trim()) {
+        (err, "") => err.to_owned(),
+        ("", out) => out.to_owned(),
+        (err, out) => format!("{err} ({out})"),
     }
 }
 
@@ -751,10 +800,7 @@ pub fn fetch_live_session_dossier_filtered<P: PlexaClient + Sync>(
         return String::new();
     }
     let now = Utc::now();
-    // Even if the user picked `stale_hours == 0` ("Show All Open Sessions") for
-    // the index table, keep the live dossier bounded to genuinely fresh (<=24h)
-    // non-ghost sessions so ancient `needs_you` tabs never crowd out live work.
-    let live_stale_hours = if stale_hours == 0 { 24 } else { stale_hours };
+    let live_stale_hours = live_window_hours(stale_hours);
     let mut candidates: Vec<&PlexaSession> = sessions
         .iter()
         .filter(|s| {
@@ -854,6 +900,9 @@ pub fn fetch_live_session_dossier_filtered<P: PlexaClient + Sync>(
         if let Some(p) = prompt {
             block.push_str(&format!("  LIVE prompt waiting now: {p}\n"));
         }
+        if let Some(why) = screen.as_deref().and_then(|sc| stuck_on_screen(s, sc, now)) {
+            block.push_str(&format!("  NOT REALLY WORKING: {why}\n"));
+        }
         if let Some(sc) = screen {
             block.push_str(&format!("  LIVE screen now: {sc}\n"));
         }
@@ -886,11 +935,11 @@ fn extract_parenthetical(text: &str) -> Option<String> {
 pub const DEFAULT_INTERRUPT_POLL: Duration = Duration::from_millis(250);
 pub const DEFAULT_INTERRUPT_WAIT: Duration = Duration::from_millis(3_500);
 
-/// Atomically interrupts a Plexa agent session (retrying if it doesn't settle
-/// right away), optionally clears stale unbundled queued personal notes, and
-/// immediately delivers an urgent message once idle (or reports honestly if
-/// blocked on a `needs_you` prompt).
-pub fn interrupt_and_send_with_retry<P: PlexaClient>(
+/// Stops the session's turn (retrying if it doesn't settle right away),
+/// optionally clears older queued notes, sends `message`, and waits a few
+/// seconds to see whether the session took it. The report says what happened,
+/// including when it didn't.
+pub fn interrupt_and_send_with_retry<P: PlexaClient + ?Sized>(
     plexa: &P,
     session: u32,
     project_hint: Option<&str>,
@@ -899,6 +948,29 @@ pub fn interrupt_and_send_with_retry<P: PlexaClient>(
     poll_interval: Duration,
     max_wait: Duration,
 ) -> Result<InterruptSendReport> {
+    interrupt_and_dispatch(
+        plexa,
+        session,
+        project_hint,
+        message,
+        replace_queued,
+        poll_interval,
+        max_wait,
+    )
+    .map(|(report, _)| report)
+}
+
+/// Like [`interrupt_and_send_with_retry`], and hands back the message on its way
+/// so the caller can keep following it.
+pub fn interrupt_and_dispatch<P: PlexaClient + ?Sized>(
+    plexa: &P,
+    session: u32,
+    project_hint: Option<&str>,
+    message: Option<&str>,
+    replace_queued: bool,
+    poll_interval: Duration,
+    max_wait: Duration,
+) -> Result<(InterruptSendReport, Option<Dispatch>)> {
     let sessions = plexa.list_sessions()?;
     let target = sessions
         .iter()
@@ -1007,72 +1079,83 @@ pub fn interrupt_and_send_with_retry<P: PlexaClient>(
         }
     }
 
-    let sent_message = if let Some(body) = message.filter(|m| !m.trim().is_empty()) {
-        plexa.send_message(session, proj_ref, body)?;
+    let mut dispatch = None;
+    let mut delivery = None;
+    if let Some(body) = message.filter(|m| !m.trim().is_empty()) {
+        let mut sent = Dispatch::send(plexa, session, proj_ref, body)?;
         commands.push(format!("plexa send {session} -"));
-        true
-    } else {
-        false
-    };
+        delivery = Some(sent.settle(plexa, DEFAULT_PICKUP_WAIT));
+        dispatch = Some(sent);
+    }
 
-    let cleared_clause = if cleared_queue {
-        ", cleared older queued notes,"
-    } else {
-        ""
-    };
-    let spoken_summary = match (&outcome, became_idle, sent_message) {
-        (InterruptOutcome::Interrupted, true, true) => {
-            format!("Interrupted session {session}{cleared_clause} and delivered your update right now.")
-        }
-        (InterruptOutcome::Interrupted, false, true) => {
-            format!(
-                "Sent interrupt to session {session}{cleared_clause} and placed your update right behind it, though it is still finishing a subprocess."
-            )
-        }
-        (InterruptOutcome::AlreadyIdle, _, true) => {
-            format!("Session {session} was already idle — delivered your update right now.")
-        }
-        (InterruptOutcome::NeedsUserPrompt(ask), _, true) => {
-            format!(
-                "Session {session} is paused waiting on a prompt ({ask}) — I placed your update right behind it, or tell me to answer session {session}."
-            )
-        }
-        (InterruptOutcome::Interrupted, true, false) => {
-            if cleared_queue {
-                format!("Interrupted session {session} and cleared its queued notes — it's stopped and ready.")
-            } else {
-                format!("Interrupted session {session} — it's stopped and ready.")
-            }
-        }
-        (InterruptOutcome::Interrupted, false, false) => {
-            format!(
-                "Sent interrupt to session {session}, though it's still finishing a subprocess."
-            )
-        }
-        (InterruptOutcome::AlreadyIdle, _, false) => {
-            if cleared_queue {
-                format!("Session {session} is already idle and I cleared its queued notes.")
-            } else {
-                format!("Session {session} is already idle.")
-            }
-        }
-        (InterruptOutcome::NeedsUserPrompt(ask), _, false) => {
-            format!(
-                "Session {session} isn't mid-turn — it's paused waiting on a prompt ({ask}). Tell me how you want to answer it."
-            )
-        }
-    };
-
-    Ok(InterruptSendReport {
+    let report = InterruptSendReport {
         session,
+        spoken_summary: describe_interrupt(
+            session,
+            &outcome,
+            became_idle,
+            cleared_queue,
+            delivery.as_ref(),
+        ),
         outcome,
         became_idle,
         attempts,
         cleared_queue,
-        sent_message,
+        sent_message: delivery.is_some(),
+        delivery,
         commands,
-        spoken_summary,
-    })
+    };
+    Ok((report, dispatch))
+}
+
+fn describe_interrupt(
+    session: u32,
+    outcome: &InterruptOutcome,
+    became_idle: bool,
+    cleared_queue: bool,
+    delivery: Option<&Delivery>,
+) -> String {
+    let cleared = if cleared_queue {
+        " and cleared its older queued notes"
+    } else {
+        ""
+    };
+    if let InterruptOutcome::NeedsUserPrompt(ask) = outcome {
+        return if delivery.is_some() {
+            format!(
+                "Session {session} is stopped at a question ({ask}), so it won't see your message until that's answered."
+            )
+        } else {
+            format!(
+                "Session {session} isn't working; it's stopped at a question ({ask}). How do you want to answer it?"
+            )
+        };
+    }
+    let Some(delivery) = delivery else {
+        return match (outcome, became_idle) {
+            (InterruptOutcome::Interrupted, true) => format!("Stopped session {session}{cleared}."),
+            (InterruptOutcome::Interrupted, false) => format!(
+                "I told session {session} to stop{cleared}, but it hasn't stopped yet."
+            ),
+            _ if cleared_queue => {
+                format!("Session {session} was already idle. I cleared its queued notes.")
+            }
+            _ => format!("Session {session} was already idle."),
+        };
+    };
+    match (outcome, became_idle, delivery.state) {
+        (InterruptOutcome::Interrupted, true, DeliveryState::PickedUp) => {
+            format!("Stopped session {session}{cleared}, and it has your message.")
+        }
+        (InterruptOutcome::Interrupted, true, _) => {
+            format!("Stopped session {session}{cleared}. {}", delivery.spoken(session))
+        }
+        (InterruptOutcome::Interrupted, false, _) => format!(
+            "I told session {session} to stop{cleared}, but it hasn't stopped yet. {}",
+            delivery.spoken(session)
+        ),
+        _ => delivery.spoken(session),
+    }
 }
 
 /// Compact token-efficient listing of all routable Plexa sessions for the LLM router.
@@ -1252,12 +1335,13 @@ pub(crate) fn truncate_head_tail(text: &str, head_chars: usize, tail_chars: usiz
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn sample_session(number: u32, project: &str, title: &str, agent: &str) -> PlexaSession {
+    pub(crate) fn sample_session(number: u32, project: &str, title: &str, agent: &str) -> PlexaSession {
         PlexaSession {
             number,
+            key: String::new(),
             name: format!("Agy {number}"),
             heading: Some(title.into()),
             title: Some(title.into()),
@@ -1469,8 +1553,9 @@ mod tests {
         assert!(rep.sent_message);
         assert_eq!(*working.cancels.lock().unwrap(), 1);
         assert_eq!(working.sent.lock().unwrap().len(), 1);
-        assert!(rep.spoken_summary.contains("Interrupted session 50"));
-        assert!(rep.spoken_summary.contains("delivered your update right now"));
+        assert!(rep.spoken_summary.contains("Stopped session 50"));
+        // Nothing showed the message being picked up, so it isn't claimed.
+        assert!(!rep.spoken_summary.contains("has your message"), "{}", rep.spoken_summary);
 
         // 2. Already idle -> zero error, delivers immediately!
         let idle = FakeInterruptPlexa {
@@ -1548,5 +1633,74 @@ mod tests {
         let timed_out =
             run_output_with_timeout(slow, Duration::from_millis(80), "slow cmd").unwrap();
         assert!(timed_out.is_none());
+    }
+
+    /// A `plexa` in `dir` that answers from the files beside it.
+    #[cfg(unix)]
+    pub(crate) fn fake_plexa(dir: &Path, files: &[(&str, &str)]) -> CliPlexaClient {
+        let link = dir.join("plexa");
+        if !link.exists() {
+            let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-plexa.sh");
+            std::os::unix::fs::symlink(script, &link).unwrap();
+        }
+        for (name, content) in files {
+            std::fs::write(dir.join(name), content).unwrap();
+        }
+        CliPlexaClient::new(link.to_str().unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_send_confirms_the_pickup_from_plexas_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let receipt = r#"{"session":54,"message":"Queued for Agy 54: it's working, and gets your message at its next step."}"#;
+        let plexa = fake_plexa(
+            dir.path(),
+            &[
+                ("send.out", receipt),
+                ("last.out", r#"{"session":{"number":54},"turn":{"id":"step-1","state":"working","prompt":"Older request","answer":null,"started_at":"2026-01-01T00:00:00Z"},"working":true}"#),
+                ("events.out", "{\"type\":\"session.state\",\"session\":{\"number\":54}}\n"),
+                ("prompted.out", "{\"type\":\"session.prompted\",\"text\":\"[Voice note via Jimmy]\\nMake the lane brighter\",\"from\":\"session\"}\n"),
+            ],
+        );
+        let mut sent =
+            Dispatch::send(&plexa, 54, None, "[Voice note via Jimmy]\nMake the lane brighter").unwrap();
+        assert!(sent.settle(&plexa, Duration::from_secs(5)).is_picked_up());
+        let turn = plexa.last_turn(54, None).unwrap().unwrap();
+        assert_eq!(turn.stamp().as_deref(), Some("2026-01-01T00:00:00Z"));
+
+        // The same send with nothing taking it stays "queued".
+        let quiet = tempfile::tempdir().unwrap();
+        let plexa = fake_plexa(quiet.path(), &[("send.out", receipt), ("events.out", "{}\n")]);
+        let mut sent = Dispatch::send(&plexa, 54, None, "[Voice note via Jimmy]\nMake it brighter").unwrap();
+        assert_eq!(
+            sent.settle(&plexa, Duration::from_millis(300)).state,
+            DeliveryState::Queued
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_prompt_timeouts_are_unknown_and_answers_have_no_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let plexa = fake_plexa(dir.path(), &[("answer.sleep", "3")]);
+        assert!(matches!(plexa.pending_prompt(7, None).unwrap(), PendingPrompt::Unknown(_)));
+
+        std::fs::remove_file(dir.path().join("answer.sleep")).unwrap();
+        fake_plexa(
+            dir.path(),
+            &[
+                ("answer.err", r#"{"error":{"code":"impossible","message":"This session isn't asking for input."}}"#),
+                ("answer.code", "5"),
+            ],
+        );
+        assert!(plexa.pending_prompt(7, None).unwrap().is_none());
+
+        assert!(plexa.answer_session(7, None, None, None).is_err());
+        assert!(plexa.answer_session(7, None, Some(0), Some("  ")).is_err());
+        plexa.answer_session(7, None, Some(2), None).unwrap();
+        let calls = std::fs::read_to_string(dir.path().join("calls.log")).unwrap();
+        assert!(calls.contains("answer 7 2 --json"), "{calls}");
+        assert!(!calls.contains("answer 7 1"), "{calls}");
     }
 }

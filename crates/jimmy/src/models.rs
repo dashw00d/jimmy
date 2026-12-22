@@ -230,6 +230,18 @@ impl Models {
         Ok(path)
     }
 
+    /// The model that tells voices apart. It is optional, so it is fetched only
+    /// when something asks for it.
+    pub fn voice_match(&self) -> Result<PathBuf> {
+        let path = self.root.join("voice").join(jimmy_voiceprint::MODEL);
+        self.ensure(
+            &path,
+            jimmy_voiceprint::MODEL_BASE,
+            jimmy_voiceprint::MODEL_SHA256,
+        )?;
+        Ok(path)
+    }
+
     fn ensure_phonon(&self) -> Result<PathBuf> {
         let dir = self.root.join("phonon");
         if self.local {

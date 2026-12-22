@@ -13,18 +13,22 @@
 //! persistent state (`watchdog-state.json`) and strict anti-loop + destructive
 //! action safety guards.
 use crate::{
-    action_log::{ActionLog, ActionLogEntry, ActionStatus},
+    action_log::ActionLog,
+    autopilot::{
+        AutoPilot, AutoPilotOutcome, AutoPilotStep, StepKind, limit_reached, prompt_fingerprint,
+        reply_fingerprint,
+    },
     operator::{OperatorBackend, StreamCallbacks, first_line_short},
-    plexa::{PlexaClient, PlexaSession},
+    plexa::{PlexaClient, PlexaSession, live_window_hours},
+    prompt::PendingPrompt,
+    risk, store,
     unresolved::UnresolvedTracker,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
-    fs,
-    io::Write,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
@@ -74,13 +78,10 @@ pub struct WatchdogConfig {
     pub max_candidates_per_sweep: usize,
     /// Minimum seconds between pokes to the same session.
     pub per_session_cooldown_secs: i64,
-    /// Hard cap on watchdog pokes/answers per session within 1 hour.
-    pub max_pokes_per_hour: usize,
-    /// Hard cap on watchdog pokes/answers per session within 8 hours (overnight safety cap).
-    pub max_pokes_per_8h: usize,
     /// Preview decisions without mutating Plexa or writing watchdog state.
     pub dry_run: bool,
     /// Ignore same-`active_at` skip cache (useful for manual CLI verification).
+    /// Doesn't override the auto-pilot switch or its limits.
     pub force: bool,
 }
 
@@ -93,8 +94,6 @@ impl Default for WatchdogConfig {
             stale_working_check_secs: 600,
             max_candidates_per_sweep: 4,
             per_session_cooldown_secs: 300,
-            max_pokes_per_hour: 4,
-            max_pokes_per_8h: 12,
             dry_run: false,
             force: false,
         }
@@ -151,20 +150,96 @@ pub struct SessionWatchdogRecord {
     pub last_poked_at: Option<String>,
     #[serde(default)]
     pub retry_after: Option<String>,
+    /// What auto-pilot last reacted to, and how many times in a row.
     #[serde(default)]
-    pub consecutive_same_fingerprint_pokes: u32,
+    pub last_acted_on: String,
+    #[serde(default)]
+    pub same_acted_count: u32,
     #[serde(default)]
     pub recent_pokes: Vec<String>,
+    #[serde(default)]
+    pub recent_answers: Vec<String>,
     #[serde(default)]
     pub last_reason: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WatchdogState {
+    /// 0 while `sessions` still goes by session number, which Plexa reuses.
+    #[serde(default)]
+    pub version: u32,
     #[serde(default)]
     pub last_sweep_at: Option<String>,
+    /// By [`PlexaSession::stable_key`].
     #[serde(default)]
-    pub sessions: BTreeMap<u32, SessionWatchdogRecord>,
+    pub sessions: BTreeMap<String, SessionWatchdogRecord>,
+}
+
+const STATE_VERSION: u32 = 2;
+
+impl WatchdogState {
+    pub(crate) fn record_mut(
+        &mut self,
+        s: &PlexaSession,
+        now: DateTime<Utc>,
+    ) -> &mut SessionWatchdogRecord {
+        let record = self
+            .sessions
+            .entry(s.stable_key())
+            .or_insert_with(|| SessionWatchdogRecord {
+                session_number: s.number,
+                project: String::new(),
+                title: String::new(),
+                last_status: String::new(),
+                last_active_at: None,
+                last_fingerprint: String::new(),
+                last_decision: WatchdogDecisionKind::Deferred,
+                last_checked_at: now.to_rfc3339(),
+                last_poked_at: None,
+                retry_after: None,
+                last_acted_on: String::new(),
+                same_acted_count: 0,
+                recent_pokes: Vec::new(),
+                recent_answers: Vec::new(),
+                last_reason: String::new(),
+            });
+        record.session_number = s.number;
+        record.project = s.project_name().to_owned();
+        record.title = s.display_title().to_owned();
+        prune_old_pokes(&mut record.recent_pokes, now);
+        prune_old_pokes(&mut record.recent_answers, now);
+        record
+    }
+
+    /// Moves records kept by number to the session they were about. One whose
+    /// number now belongs to something else is dropped.
+    fn adopt_keys(&mut self, sessions: &[PlexaSession]) {
+        for (_, record) in std::mem::take(&mut self.sessions) {
+            let owner = sessions.iter().find(|s| {
+                s.number == record.session_number
+                    && s.project_name() == record.project
+                    && s.display_title() == record.title
+            });
+            if let Some(owner) = owner {
+                self.sessions.insert(owner.stable_key(), record);
+            }
+        }
+        self.version = STATE_VERSION;
+    }
+
+    fn drop_oldest(&mut self) {
+        while self.sessions.len() > MAX_STATE_ENTRIES {
+            let oldest = self
+                .sessions
+                .iter()
+                .min_by(|a, b| a.1.last_checked_at.cmp(&b.1.last_checked_at))
+                .map(|(key, _)| key.clone());
+            match oldest {
+                Some(key) => self.sessions.remove(&key),
+                None => break,
+            };
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -184,38 +259,36 @@ impl WatchdogStore {
     }
 
     pub fn load(&self) -> Result<WatchdogState> {
-        if !self.path.is_file() {
-            return Ok(WatchdogState::default());
-        }
-        let raw = fs::read_to_string(&self.path)
-            .with_context(|| format!("read watchdog state {}", self.path.display()))?;
-        Ok(serde_json::from_str(&raw).unwrap_or_default())
+        store::read_json(&self.path)
     }
 
-    pub fn save(&self, state: &mut WatchdogState) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create watchdog dir {}", parent.display()))?;
-        }
-        if state.sessions.len() > MAX_STATE_ENTRIES {
-            let mut by_age: Vec<(u32, String)> = state
-                .sessions
-                .iter()
-                .map(|(&n, r)| (n, r.last_checked_at.clone()))
-                .collect();
-            by_age.sort_by(|a, b| a.1.cmp(&b.1));
-            let drop_count = state.sessions.len() - MAX_STATE_ENTRIES;
-            for (n, _) in by_age.into_iter().take(drop_count) {
-                state.sessions.remove(&n);
+    /// Changes the state under its lock, one short step at a time. A sweep takes
+    /// minutes, and must not write back what it read at the start.
+    pub(crate) fn update<R>(&self, change: impl FnOnce(&mut WatchdogState) -> R) -> Result<R> {
+        store::update_json(&self.path, |state: &mut WatchdogState| {
+            let result = change(state);
+            if state.sessions.is_empty() {
+                state.version = STATE_VERSION;
             }
+            state.drop_oldest();
+            Ok((true, result))
+        })
+    }
+
+    pub(crate) fn migrate(&self, sessions: &[PlexaSession]) -> Result<()> {
+        let Ok(state) = self.load() else {
+            // Sets the unreadable file aside and starts over.
+            return self.update(|_| ());
+        };
+        if state.version >= STATE_VERSION || state.sessions.is_empty() {
+            return Ok(());
         }
-        let bytes = serde_json::to_vec_pretty(state)?;
-        let dir = self.path.parent().context("watchdog path has no parent")?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        tmp.write_all(&bytes)?;
-        tmp.flush()?;
-        tmp.persist(&self.path)?;
-        Ok(())
+        store::backup_once(&self.path, "before-keys")?;
+        self.update(|state| {
+            if state.version < STATE_VERSION {
+                state.adopt_keys(sessions);
+            }
+        })
     }
 
     /// Formats recent Auto-Pilot Watchdog activity (last 2 hours) into a compact
@@ -289,6 +362,9 @@ pub struct WatchdogSessionOutcome {
     pub action_text: Option<String>,
     pub executed: bool,
     pub safety_blocked: bool,
+    /// What to tell the user, when this is news to them.
+    #[serde(default)]
+    pub spoken: Option<String>,
     /// True when Plexa reported `working` (e.g. lingering background shell) but
     /// live terminal screen inspection proved the agent finished at an idle prompt.
     #[serde(default)]
@@ -307,6 +383,9 @@ pub struct WatchdogSweepReport {
     pub escalated: usize,
     pub rate_limited: usize,
     pub dry_run: bool,
+    /// Nothing was looked at, because auto-pilot is off.
+    #[serde(default)]
+    pub auto_pilot_off: bool,
     pub outcomes: Vec<WatchdogSessionOutcome>,
 }
 
@@ -316,6 +395,9 @@ impl WatchdogSweepReport {
     }
 
     pub fn summary_line(&self) -> String {
+        if self.auto_pilot_off {
+            return "Auto-pilot is off, so nothing was checked. Preview with --dry-run.".into();
+        }
         let mode = if self.dry_run { " [dry-run]" } else { "" };
         format!(
             "Watchdog sweep{mode}: {} checked ({} cached/skipped) -> {} poked, {} answered, {} deferred, {} done, {} escalated, {} rate-limited",
@@ -370,13 +452,14 @@ pub fn parse_watchdog_decision(raw: &str) -> ParsedWatchdogDecision {
             reason: parsed.reason.trim().to_owned(),
         };
     }
+    // Not "done": that would settle this turn for good.
     ParsedWatchdogDecision {
-        decision: "skip_done".into(),
+        decision: "defer".into(),
         option: None,
         text: None,
         defer_minutes: None,
         reason: format!(
-            "Unparseable watchdog response (defaulting to safe skip): {}",
+            "Unreadable decision, trying again later: {}",
             first_line_short(trimmed, 80)
         ),
     }
@@ -491,40 +574,6 @@ pub fn detect_open_issues_or_unfinished_work(text: &str) -> Option<&'static str>
     None
 }
 
-/// Deterministic safety guard blocking Auto-Pilot Watchdog from ever
-/// auto-approving destructive, irreversible, auth, billing, or external prompts.
-pub fn is_destructive_or_sensitive(text: &str) -> Option<&'static str> {
-    let lower = text.to_ascii_lowercase();
-    const BLOCKED: &[(&str, &str)] = &[
-        ("git push --force", "force git push"),
-        ("git push -f", "force git push"),
-        ("git reset --hard", "hard git reset"),
-        ("rm -rf /", "destructive root delete"),
-        ("drop database", "drop database"),
-        ("drop table", "drop table"),
-        ("delete repository", "repository deletion"),
-        ("delete this repo", "repository deletion"),
-        ("log in required", "authentication / sign-in"),
-        ("sign in to", "authentication / sign-in"),
-        ("needs you to sign in", "authentication / sign-in"),
-        ("authenticate", "authentication / sign-in"),
-        ("credit card", "billing / payment"),
-        ("billing", "billing / payment"),
-        ("cargo publish", "public package publish"),
-        ("npm publish", "public package publish"),
-        ("deploy to prod", "production deployment"),
-        ("deploy to production", "production deployment"),
-        ("send email", "external email"),
-        ("send this email", "external email"),
-    ];
-    for (needle, label) in BLOCKED {
-        if lower.contains(needle) {
-            return Some(label);
-        }
-    }
-    None
-}
-
 /// Selects fresh, non-dismissed, non-working sessions eligible for watchdog inspection.
 ///
 /// Returns `(selected_candidates, skipped_cached_count)`.
@@ -547,10 +596,12 @@ pub fn select_watchdog_candidates<'a>(
             // Normally skip actively working sessions, EXCEPT probe `working`
             // sessions whose `active_at` has been completely quiet for >= 10m
             // (e.g. Claude Code done at `❯` with `1 shell still running`).
+            // A session stuck like that stays stuck, so this looks back further
+            // than for idle ones.
             s.active_utc().is_some_and(|active| {
                 let age = now.signed_duration_since(active).num_seconds();
                 (config.force || age >= config.stale_working_check_secs)
-                    && age <= (window_hours as i64) * 3_600
+                    && age <= (live_window_hours(0) as i64) * 3_600
             })
         } else {
             false
@@ -595,7 +646,7 @@ pub fn select_watchdog_candidates<'a>(
         }
         // Zero-token cache & cooldown checks against persistent watchdog state.
         if !config.force
-            && let Some(rec) = state.sessions.get(&s.number)
+            && let Some(rec) = state.sessions.get(&s.stable_key())
         {
             let same_turn = rec.last_active_at == s.active_at && rec.last_status == s.status;
             if same_turn
@@ -647,11 +698,7 @@ fn count_recent_pokes(rec: &SessionWatchdogRecord, now: DateTime<Utc>, secs: i64
     rec.recent_pokes
         .iter()
         .filter_map(|t| DateTime::parse_from_rfc3339(t).ok())
-        .filter(|dt| {
-            now.signed_duration_since(dt.with_timezone(&Utc))
-                .num_seconds()
-                < secs
-        })
+        .filter(|t| (now - t.with_timezone(&Utc)).num_seconds() < secs)
         .count()
 }
 
@@ -665,7 +712,7 @@ fn prune_old_pokes(pokes: &mut Vec<String>, now: DateTime<Utc>) {
     });
 }
 
-fn fingerprint_parts(parts: &[&str]) -> String {
+pub(crate) fn fingerprint_parts(parts: &[&str]) -> String {
     // 128-bit double FNV-1a hex fingerprint (deterministic, zero extra deps).
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
@@ -682,7 +729,7 @@ fn fingerprint_parts(parts: &[&str]) -> String {
     format!("{h1:016x}{h2:016x}")
 }
 
-fn tail_chars(text: &str, max_chars: usize) -> String {
+pub(crate) fn tail_chars(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
     if count <= max_chars {
         text.to_owned()
@@ -691,200 +738,207 @@ fn tail_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// Collects what a sweep did, and remembers it per session.
+struct Sweep<'a> {
+    store: &'a WatchdogStore,
+    report: WatchdogSweepReport,
+    now: DateTime<Utc>,
+}
+
+struct Verdict<'a> {
+    session: &'a PlexaSession,
+    fingerprint: &'a str,
+    decision: WatchdogDecisionKind,
+    reason: String,
+    retry_minutes: Option<i64>,
+    shell_stuck: bool,
+}
+
+impl Sweep<'_> {
+    fn note(&mut self, v: Verdict<'_>) -> &mut WatchdogSessionOutcome {
+        let s = v.session;
+        if !self.report.dry_run {
+            let _ = self.store.update(|state| {
+                let record = state.record_mut(s, self.now);
+                record.last_status = s.status.clone();
+                record.last_active_at = s.active_at.clone();
+                record.last_fingerprint = v.fingerprint.to_owned();
+                record.last_decision = v.decision;
+                record.last_checked_at = self.now.to_rfc3339();
+                record.retry_after = v
+                    .retry_minutes
+                    .map(|m| (self.now + ChronoDuration::minutes(m)).to_rfc3339());
+                record.last_reason = first_line_short(&v.reason, 200);
+            });
+        }
+        *match v.decision {
+            WatchdogDecisionKind::Poked => &mut self.report.poked,
+            WatchdogDecisionKind::Answered => &mut self.report.answered,
+            WatchdogDecisionKind::DoneNoNextStep => &mut self.report.skipped_done,
+            WatchdogDecisionKind::Escalated => &mut self.report.escalated,
+            WatchdogDecisionKind::Deferred => &mut self.report.deferred,
+            WatchdogDecisionKind::RateLimited => &mut self.report.rate_limited,
+        } += 1;
+        self.report.outcomes.push(WatchdogSessionOutcome {
+            session_number: s.number,
+            project: s.project_name().to_owned(),
+            title: s.display_title().to_owned(),
+            status: s.status.clone(),
+            decision: v.decision,
+            reason: v.reason,
+            action_text: None,
+            executed: false,
+            safety_blocked: false,
+            spoken: None,
+            was_shell_stuck_working: v.shell_stuck,
+        });
+        self.report.outcomes.last_mut().expect("just added")
+    }
+}
+
 /// Runs a complete Auto-Pilot Watchdog sweep against live Plexa sessions.
 ///
 /// Costs **zero LLM calls** when all fresh sessions are actively working or
-/// already settled/cached.
+/// already settled/cached. Does nothing while auto-pilot is off, whoever asks;
+/// a dry run may look, but changes nothing.
 #[allow(clippy::too_many_arguments)]
 pub fn run_watchdog_sweep<P: PlexaClient, B: OperatorBackend + ?Sized>(
     plexa: &P,
     backend: &mut B,
     vault_root: &Path,
-    action_log: &ActionLog,
+    _action_log: &ActionLog,
     unresolved: &UnresolvedTracker,
     config: &WatchdogConfig,
     cancel: &AtomicBool,
 ) -> Result<WatchdogSweepReport> {
+    let pilot = AutoPilot::for_vault(vault_root);
+    if !config.dry_run && !pilot.is_on() {
+        return Ok(WatchdogSweepReport {
+            auto_pilot_off: true,
+            ..WatchdogSweepReport::default()
+        });
+    }
     let now = Utc::now();
     let sessions = plexa.list_sessions()?;
     let _ = unresolved.sync_with_sessions_and_stale_hours(&sessions, config.effective_window_hours());
     let dismissed = unresolved.active_dismissed_sessions();
 
     let store = WatchdogStore::for_vault(vault_root);
-    let mut state = store.load().unwrap_or_default();
+    if !config.dry_run {
+        store.migrate(&sessions)?;
+    }
+    let state = store.load()?;
     let (candidates, skipped_cached) =
         select_watchdog_candidates(&sessions, &dismissed, &state, now, config);
 
-    let mut report = WatchdogSweepReport {
-        total_sessions: sessions.len(),
-        candidates_selected: candidates.len(),
-        skipped_cached,
-        dry_run: config.dry_run,
-        ..WatchdogSweepReport::default()
+    let mut sweep = Sweep {
+        store: &store,
+        report: WatchdogSweepReport {
+            total_sessions: sessions.len(),
+            candidates_selected: candidates.len(),
+            skipped_cached,
+            dry_run: config.dry_run,
+            ..WatchdogSweepReport::default()
+        },
+        now,
     };
 
     for s in candidates {
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             break;
         }
-        let proj = {
-            let p = s.project_path();
-            (!p.is_empty()).then_some(p)
-        };
+        let proj = s.project_dir();
         let screen = plexa.screen_tail(s.number, proj, 24).ok().flatten();
         let last = plexa.last_message(s.number, proj).ok().flatten();
-        let live_prompt = if s.needs_attention() {
-            plexa
-                .pending_prompt(s.number, proj)
-                .ok()
-                .flatten()
-                .or_else(|| s.asking_text())
-        } else {
-            None
-        };
+        let previous = state.sessions.get(&s.stable_key());
 
         // 0. If Plexa reports `working` (probed because `active_at` went quiet >= 10m),
         //    verify via live terminal screen whether it actually finished at an idle
         //    prompt (e.g. Claude Code `1 shell still running`) vs genuinely still running.
-        let mut was_shell_stuck_working = false;
-        if s.is_working() {
-            let screen_finished = screen
-                .as_deref()
-                .is_some_and(looks_finished_at_idle_prompt);
-            if !screen_finished {
-                let reason = "Session still actively working on live screen; deferring 10m".to_owned();
-                let retry = (now + ChronoDuration::minutes(10)).to_rfc3339();
-                upsert_watchdog_record(
-                    &mut state,
-                    s,
-                    &fingerprint_parts(&[&s.status, screen.as_deref().unwrap_or("")]),
-                    WatchdogDecisionKind::Deferred,
-                    now,
-                    None,
-                    Some(retry),
-                    &reason,
-                    false,
-                );
-                report.deferred += 1;
-                report.outcomes.push(WatchdogSessionOutcome {
-                    session_number: s.number,
-                    project: s.project_name().to_owned(),
-                    title: s.display_title().to_owned(),
-                    status: s.status.clone(),
-                    decision: WatchdogDecisionKind::Deferred,
-                    reason,
-                    action_text: None,
-                    executed: false,
-                    safety_blocked: false,
-                    was_shell_stuck_working: false,
-                });
-                continue;
-            }
-            was_shell_stuck_working = true;
-        }
-
+        let shell_stuck = s.is_working()
+            && screen.as_deref().is_some_and(looks_finished_at_idle_prompt);
         // 1. Live terminal busy check (catches Claude/Agy sessions still actively
         //    thinking/running workflows while Plexa reports `idle`).
-        if !s.needs_attention()
-            && !was_shell_stuck_working
-            && let Some(ref sc) = screen
-            && looks_busy_on_screen(sc)
-        {
-            let reason = "Terminal screen shows active work still in progress; deferring 5m".to_owned();
-            let retry = (now + ChronoDuration::minutes(5)).to_rfc3339();
-            upsert_watchdog_record(
-                &mut state,
-                s,
-                &fingerprint_parts(&[&s.status, sc]),
-                WatchdogDecisionKind::Deferred,
-                now,
-                None,
-                Some(retry),
-                &reason,
-                false,
-            );
-            report.deferred += 1;
-            report.outcomes.push(WatchdogSessionOutcome {
-                session_number: s.number,
-                project: s.project_name().to_owned(),
-                title: s.display_title().to_owned(),
-                status: s.status.clone(),
+        let busy = !s.needs_attention() && screen.as_deref().is_some_and(looks_busy_on_screen);
+        if s.is_working() && !shell_stuck || busy {
+            let (minutes, reason) = if s.is_working() {
+                (10, "Session still actively working on live screen; deferring 10m")
+            } else {
+                (5, "Terminal screen shows active work still in progress; deferring 5m")
+            };
+            sweep.note(Verdict {
+                session: s,
+                fingerprint: "",
                 decision: WatchdogDecisionKind::Deferred,
-                reason,
-                action_text: None,
-                executed: false,
-                safety_blocked: false,
-                was_shell_stuck_working: false,
+                reason: reason.into(),
+                retry_minutes: Some(minutes),
+                shell_stuck: false,
             });
             continue;
         }
 
-        let fp = fingerprint_parts(&[
-            &s.status,
-            live_prompt.as_deref().unwrap_or(""),
-            last.as_deref().unwrap_or(""),
-            screen.as_deref().unwrap_or(""),
-        ]);
-
-        // 2. Hard per-session rate-limit and no-progress loop guard.
-        if let Some(existing) = state.sessions.get(&s.number) {
-            let pokes_1h = count_recent_pokes(existing, now, 3_600);
-            let pokes_8h = count_recent_pokes(existing, now, 8 * 3_600);
-            let stuck_loop =
-                existing.last_fingerprint == fp && existing.consecutive_same_fingerprint_pokes >= 2;
-            if pokes_1h >= config.max_pokes_per_hour
-                || pokes_8h >= config.max_pokes_per_8h
-                || stuck_loop
-            {
-                let reason = if stuck_loop {
-                    "Loop guard: session output unchanged after 2 consecutive pokes — escalating to Ryan".to_owned()
-                } else {
-                    format!(
-                        "Rate limit guard: {pokes_1h}/{} pokes in 1h ({pokes_8h}/{} in 8h) — pausing auto-poke",
-                        config.max_pokes_per_hour, config.max_pokes_per_8h
-                    )
-                };
-                upsert_watchdog_record(
-                    &mut state,
-                    s,
-                    &fp,
-                    WatchdogDecisionKind::RateLimited,
-                    now,
-                    None,
-                    Some((now + ChronoDuration::minutes(30)).to_rfc3339()),
-                    &reason,
-                    false,
-                );
-                if !config.dry_run && stuck_loop {
-                    let _ = unresolved.record_open(
-                        s.number,
-                        s.project_name(),
-                        s.display_title(),
-                        &reason,
-                    );
+        let prompt = if s.needs_attention() {
+            match plexa.pending_prompt(s.number, proj) {
+                Ok(PendingPrompt::Asking(prompt)) => Some(prompt),
+                // Nobody may judge, let alone answer, a question that can't be read.
+                unreadable => {
+                    let why = match unreadable {
+                        Ok(PendingPrompt::None) => "it isn't asking anymore".into(),
+                        Ok(PendingPrompt::Unknown(why)) => why,
+                        Err(err) => format!("{err:#}"),
+                        Ok(PendingPrompt::Asking(_)) => unreachable!(),
+                    };
+                    sweep.note(Verdict {
+                        session: s,
+                        fingerprint: "",
+                        decision: WatchdogDecisionKind::Deferred,
+                        reason: format!("Its question can't be read ({why}); trying again later"),
+                        retry_minutes: Some(5),
+                        shell_stuck: false,
+                    });
+                    continue;
                 }
-                report.rate_limited += 1;
-                report.outcomes.push(WatchdogSessionOutcome {
-                    session_number: s.number,
-                    project: s.project_name().to_owned(),
-                    title: s.display_title().to_owned(),
-                    status: s.status.clone(),
-                    decision: WatchdogDecisionKind::RateLimited,
-                    reason,
-                    action_text: None,
-                    executed: false,
-                    safety_blocked: true,
-                    was_shell_stuck_working,
-                });
-                continue;
             }
+        } else {
+            None
+        };
+        let live_prompt = prompt.as_ref().map(|p| p.full_text());
+        let last_reply = last.as_deref().unwrap_or("");
+        let (kind, fp) = match &prompt {
+            Some(prompt) => (StepKind::Answer, prompt_fingerprint(prompt)),
+            None => (StepKind::Nudge, reply_fingerprint(last_reply)),
+        };
+
+        // 2. When the limits are used up, don't spend a model call to find out.
+        if let Some(why) = previous.and_then(|r| limit_reached(r, kind, &fp, now)) {
+            let told = previous.is_some_and(|r| {
+                r.last_decision == WatchdogDecisionKind::RateLimited && r.last_fingerprint == fp
+            });
+            let spoken = match (config.dry_run || told).then_some(()) {
+                None => match pilot.escalate(s, &why) {
+                    AutoPilotOutcome::Escalated { spoken, .. } => Some(spoken),
+                    _ => None,
+                },
+                Some(()) => None,
+            };
+            let outcome = sweep.note(Verdict {
+                session: s,
+                fingerprint: &fp,
+                decision: WatchdogDecisionKind::RateLimited,
+                reason: why,
+                retry_minutes: Some(30),
+                shell_stuck,
+            });
+            outcome.safety_blocked = true;
+            outcome.spoken = spoken;
+            continue;
         }
 
         // 3. Build concise live evaluation prompt for the Watchdog LLM,
         //    including same-project sibling session status so handoff deadlocks
         //    (e.g. #57 handing a bug to #54 while #54 is idle/stuck) are visible.
         let age_label = s.human_age(now).unwrap_or_else(|| "unknown".into());
-        let effective_status = if was_shell_stuck_working {
+        let effective_status = if shell_stuck {
             "idle_at_prompt (Plexa shows working only because a background shell is open; turn finished!)"
         } else {
             s.status.as_str()
@@ -917,9 +971,7 @@ pub fn run_watchdog_sweep<P: PlexaClient, B: OperatorBackend + ?Sized>(
                 siblings.join("; ")
             )
         };
-        let recent_pokes_note = state
-            .sessions
-            .get(&s.number)
+        let recent_pokes_note = previous
             .map(|r| {
                 format!(
                     "Watchdog history for #{}: last_decision={:?}, pokes_last_1h={}, last_reason=\"{}\"\n",
@@ -974,416 +1026,162 @@ pub fn run_watchdog_sweep<P: PlexaClient, B: OperatorBackend + ?Sized>(
         ) {
             Ok(t) => t,
             Err(err) => {
-                let reason = format!("Watchdog backend error: {err:#}");
-                report.deferred += 1;
-                report.outcomes.push(WatchdogSessionOutcome {
-                    session_number: s.number,
-                    project: s.project_name().to_owned(),
-                    title: s.display_title().to_owned(),
-                    status: s.status.clone(),
+                sweep.note(Verdict {
+                    session: s,
+                    fingerprint: "",
                     decision: WatchdogDecisionKind::Deferred,
-                    reason,
-                    action_text: None,
-                    executed: false,
-                    safety_blocked: false,
-                    was_shell_stuck_working,
+                    reason: format!("Watchdog backend error: {err:#}"),
+                    retry_minutes: None,
+                    shell_stuck,
                 });
                 continue;
             }
         };
 
         let mut parsed = parse_watchdog_decision(&turn.response);
-        let mut safety_blocked = false;
 
         // 3b. Deterministic anti-premature-stop override: if the LLM tried to
         //     rubber-stamp `skip_done` even though the agent's reply or screen
         //     explicitly flags open bugs, failing tests, weak spots, or remaining
-        //     steps (and we haven't already poked this exact fingerprint), force
-        //     a direct foreman `poke` asking why it stopped!
-        let already_poked_this_fp = state
-            .sessions
-            .get(&s.number)
-            .is_some_and(|r| r.last_fingerprint == fp && r.consecutive_same_fingerprint_pokes > 0);
-        if parsed.decision == "skip_done" && !already_poked_this_fp {
-            let inspect_surface = format!(
-                "{}\n{}",
-                last.as_deref().unwrap_or(""),
-                screen.as_deref().unwrap_or("")
-            );
-            if let Some(open_signal) = detect_open_issues_or_unfinished_work(&inspect_surface)
-                && is_destructive_or_sensitive(&inspect_surface).is_none()
+        //     steps (and we haven't already poked this exact reply), nudge it.
+        let already_poked = previous.is_some_and(|r| r.last_acted_on == fp);
+        if parsed.decision == "skip_done" && !already_poked && prompt.is_none() {
+            let surface = format!("{last_reply}\n{}", screen.as_deref().unwrap_or(""));
+            if let Some(open_signal) = detect_open_issues_or_unfinished_work(&surface)
+                && !risk::assess(&tail_chars(last_reply, 500)).is_risky()
             {
                 parsed.decision = "poke".into();
                 parsed.reason = format!(
                     "Prodded agent because {open_signal} (prevented premature idle stop)"
                 );
                 parsed.text = Some(format!(
-                    "Hey — why did you stop here? You still flagged that {open_signal}. Don't pause for playtesting or partial handoffs while open bugs, failing checks, or remaining steps still exist: check whether any sibling session is idle/stuck (and apply or coordinate the fix directly if needed), resolve all remaining open issues you listed, verify builds and tests pass, and finish the job without stopping for routine check-ins."
+                    "Hey — why did you stop here? You still flagged that {open_signal}. Check whether a sibling session is idle or stuck, resolve the remaining open issues you listed, verify builds and tests pass, and finish the job without stopping for routine check-ins."
                 ));
             }
         }
 
-        // 4. Deterministic defense-in-depth safety check before any mutation.
-        if matches!(parsed.decision.as_str(), "answer" | "poke") {
-            let check_surface = if parsed.decision == "answer" {
-                format!(
-                    "{}\n{}",
-                    live_prompt.as_deref().unwrap_or(""),
-                    parsed.text.as_deref().unwrap_or("")
-                )
+        let reason_or = |fallback: String| {
+            if parsed.reason.is_empty() {
+                fallback
             } else {
-                // For `poke`, inspect the proposed poke text + tail of last reply.
-                let tail = last
-                    .as_deref()
-                    .map(|l| tail_chars(l, 320))
-                    .unwrap_or_default();
-                format!(
-                    "{}\n{}\n{}",
-                    live_prompt.as_deref().unwrap_or(""),
-                    parsed.text.as_deref().unwrap_or(""),
-                    tail
-                )
-            };
-            if let Some(hit) = is_destructive_or_sensitive(&check_surface) {
-                safety_blocked = true;
-                parsed.decision = "escalate".into();
-                parsed.reason = format!(
-                    "Safety guard blocked automatic {} ({hit}): {}",
-                    if s.needs_attention() { "answer" } else { "poke" },
-                    parsed.reason
-                );
+                parsed.reason.clone()
             }
-        }
-
-        // 5. Execute or record decision.
-        match parsed.decision.as_str() {
-            "answer" if s.needs_attention() => {
-                let reason = if parsed.reason.is_empty() {
-                    format!("Auto-approved routine prompt on session #{}", s.number)
-                } else {
-                    parsed.reason.clone()
-                };
-                let mut executed = false;
-                if !config.dry_run {
-                    // Re-verify live status didn't change while LLM evaluated.
-                    let still_needs = plexa
-                        .list_sessions()
-                        .ok()
-                        .and_then(|all| all.into_iter().find(|x| x.number == s.number))
-                        .is_none_or(|cur| cur.needs_attention());
-                    if still_needs {
-                        plexa.answer_session(
-                            s.number,
-                            proj,
-                            parsed.option,
-                            parsed.text.as_deref(),
-                        )?;
-                        executed = true;
-                        let cmd = match (parsed.option, parsed.text.as_deref()) {
-                            (_, Some(t)) => format!(
-                                "plexa answer {} --text \"{}\"",
-                                s.number,
-                                first_line_short(t, 60)
-                            ),
-                            (Some(o), _) => format!("plexa answer {} {o}", s.number),
-                            _ => format!("plexa answer {} 1", s.number),
-                        };
-                        log_watchdog_action(action_log, s, &reason, vec![cmd], ActionStatus::Sent);
-                        let _ = unresolved
-                            .mark_acted_on(s.number, &format!("Auto-Pilot Watchdog: {reason}"));
-                        upsert_watchdog_record(
-                            &mut state,
-                            s,
-                            &fp,
-                            WatchdogDecisionKind::Answered,
-                            now,
-                            Some(now),
-                            None,
-                            &reason,
-                            true,
-                        );
-                    }
+        };
+        // 4. A nudge or an answer goes through the one gate all of auto-pilot uses.
+        let step = match (parsed.decision.as_str(), &prompt) {
+            ("answer", Some(prompt)) => Some(AutoPilotStep::Answer {
+                prompt: prompt.clone(),
+                option: parsed.option,
+                text: parsed.text.clone(),
+            }),
+            // A question isn't answered by a nudge.
+            ("poke", None) => Some(AutoPilotStep::Nudge {
+                message: parsed.text.clone().unwrap_or_else(|| {
+                    "Hey — why did you stop here? Please finish the open issues and next steps you listed, and verify that builds and tests pass.".into()
+                }),
+                last_reply: last_reply.to_owned(),
+            }),
+            _ => None,
+        };
+        let Some(step) = step else {
+            let (decision, retry_minutes, reason) = match parsed.decision.as_str() {
+                "defer" => {
+                    let mins = parsed.defer_minutes.unwrap_or(10).clamp(5, 120) as i64;
+                    (
+                        WatchdogDecisionKind::Deferred,
+                        Some(mins),
+                        reason_or(format!("Deferred for {mins}m")),
+                    )
                 }
-                report.answered += 1;
-                report.outcomes.push(WatchdogSessionOutcome {
-                    session_number: s.number,
-                    project: s.project_name().to_owned(),
-                    title: s.display_title().to_owned(),
-                    status: s.status.clone(),
-                    decision: WatchdogDecisionKind::Answered,
-                    reason,
-                    action_text: parsed
-                        .text
-                        .or_else(|| Some(format!("option {}", parsed.option.unwrap_or(1)))),
-                    executed,
-                    safety_blocked: false,
-                    was_shell_stuck_working,
-                });
-            }
-            "poke" => {
-                let body = parsed
-                    .text
-                    .clone()
-                    .unwrap_or_else(|| {
-                        "Hey — why did you stop here? Standing approval from Ryan (via Jimmy Auto-Pilot Watchdog): go ahead and fix the remaining open issues and next steps you outlined, verify builds and tests pass, and finish the job without stopping for routine permission checks."
-                            .to_owned()
-                    });
-                let reason = if parsed.reason.is_empty() {
-                    format!("Prodded stopped session #{} to finish open work", s.number)
-                } else {
-                    parsed.reason.clone()
-                };
-                let mut executed = false;
-                if !config.dry_run {
-                    let can_send = if was_shell_stuck_working {
-                        // Live screen already proved this session finished at an
-                        // idle prompt; just double-check it didn't resume crunching.
-                        plexa
-                            .screen_tail(s.number, proj, 12)
-                            .ok()
-                            .flatten()
-                            .is_none_or(|sc| !looks_busy_on_screen(&sc))
-                    } else {
-                        plexa
-                            .list_sessions()
-                            .ok()
-                            .and_then(|all| all.into_iter().find(|x| x.number == s.number))
-                            .is_none_or(|cur| !cur.is_working())
-                    };
-                    if can_send {
-                        let msg = format!("[Jimmy Auto-Pilot Watchdog]\n{body}");
-                        plexa.send_message(s.number, proj, &msg)?;
-                        executed = true;
-                        log_watchdog_action(
-                            action_log,
-                            s,
-                            &reason,
-                            vec![format!("plexa send {} -", s.number)],
-                            ActionStatus::Sent,
-                        );
-                        let _ = unresolved
-                            .mark_acted_on(s.number, &format!("Auto-Pilot Watchdog: {reason}"));
-                        upsert_watchdog_record(
-                            &mut state,
-                            s,
-                            &fp,
-                            WatchdogDecisionKind::Poked,
-                            now,
-                            Some(now),
-                            None,
-                            &reason,
-                            true,
-                        );
-                    }
-                }
-                report.poked += 1;
-                report.outcomes.push(WatchdogSessionOutcome {
-                    session_number: s.number,
-                    project: s.project_name().to_owned(),
-                    title: s.display_title().to_owned(),
-                    status: s.status.clone(),
-                    decision: WatchdogDecisionKind::Poked,
-                    reason,
-                    action_text: Some(body),
-                    executed,
-                    safety_blocked: false,
-                    was_shell_stuck_working,
-                });
-            }
-            "defer" => {
-                let mins = parsed.defer_minutes.unwrap_or(10).clamp(5, 120) as i64;
-                let reason = if parsed.reason.is_empty() {
-                    format!("Deferred for {mins}m")
-                } else {
-                    parsed.reason.clone()
-                };
-                let retry = (now + ChronoDuration::minutes(mins)).to_rfc3339();
-                upsert_watchdog_record(
-                    &mut state,
-                    s,
-                    &fp,
-                    WatchdogDecisionKind::Deferred,
-                    now,
+                "escalate" | "answer" | "poke" => (
+                    WatchdogDecisionKind::Escalated,
                     None,
-                    Some(retry),
-                    &reason,
-                    false,
-                );
-                report.deferred += 1;
-                report.outcomes.push(WatchdogSessionOutcome {
-                    session_number: s.number,
-                    project: s.project_name().to_owned(),
-                    title: s.display_title().to_owned(),
-                    status: s.status.clone(),
-                    decision: WatchdogDecisionKind::Deferred,
-                    reason,
-                    action_text: None,
-                    executed: false,
-                    safety_blocked: false,
-                    was_shell_stuck_working,
-                });
-            }
-            "escalate" => {
-                let reason = if parsed.reason.is_empty() {
-                    format!("Session #{} requires Ryan's decision before proceeding", s.number)
-                } else {
-                    parsed.reason.clone()
-                };
-                if !config.dry_run {
-                    let _ = unresolved.record_open(
-                        s.number,
-                        s.project_name(),
-                        s.display_title(),
-                        &reason,
-                    );
-                    log_watchdog_action(action_log, s, &reason, Vec::new(), ActionStatus::Answered);
-                    upsert_watchdog_record(
-                        &mut state,
-                        s,
-                        &fp,
-                        WatchdogDecisionKind::Escalated,
-                        now,
-                        None,
-                        None,
-                        &reason,
-                        false,
-                    );
-                }
-                report.escalated += 1;
-                report.outcomes.push(WatchdogSessionOutcome {
-                    session_number: s.number,
-                    project: s.project_name().to_owned(),
-                    title: s.display_title().to_owned(),
-                    status: s.status.clone(),
-                    decision: WatchdogDecisionKind::Escalated,
-                    reason,
-                    action_text: None,
-                    executed: false,
-                    safety_blocked,
-                    was_shell_stuck_working,
-                });
-            }
-            _ => {
-                let reason = if parsed.reason.is_empty() {
-                    "Task complete / no obvious unfinished work to poke".to_owned()
-                } else {
-                    parsed.reason.clone()
-                };
-                upsert_watchdog_record(
-                    &mut state,
-                    s,
-                    &fp,
+                    reason_or("it needs a decision from you".into()),
+                ),
+                _ => (
                     WatchdogDecisionKind::DoneNoNextStep,
-                    now,
                     None,
-                    None,
-                    &reason,
-                    false,
-                );
-                report.skipped_done += 1;
-                report.outcomes.push(WatchdogSessionOutcome {
-                    session_number: s.number,
-                    project: s.project_name().to_owned(),
-                    title: s.display_title().to_owned(),
-                    status: s.status.clone(),
-                    decision: WatchdogDecisionKind::DoneNoNextStep,
+                    reason_or("Task complete / no obvious unfinished work to poke".into()),
+                ),
+            };
+            let spoken = if decision == WatchdogDecisionKind::Escalated && !config.dry_run {
+                match pilot.escalate(s, &reason) {
+                    AutoPilotOutcome::Escalated { spoken, .. } => Some(spoken),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            sweep
+                .note(Verdict {
+                    session: s,
+                    fingerprint: &fp,
+                    decision,
                     reason,
-                    action_text: None,
-                    executed: false,
-                    safety_blocked: false,
-                    was_shell_stuck_working,
-                });
+                    retry_minutes,
+                    shell_stuck,
+                })
+                .spoken = spoken;
+            continue;
+        };
+
+        // 5. Carry it out, or say what would have been done.
+        let (planned, action_text) = match &step {
+            AutoPilotStep::Answer { option, text, .. } => (
+                WatchdogDecisionKind::Answered,
+                text.clone().or_else(|| option.map(|n| format!("option {n}"))),
+            ),
+            AutoPilotStep::Nudge { message, .. } => {
+                (WatchdogDecisionKind::Poked, Some(message.clone()))
+            }
+        };
+        let reason = reason_or(format!("Kept session #{} going", s.number));
+        let verdict = |decision, reason, retry_minutes| Verdict {
+            session: s,
+            fingerprint: &fp,
+            decision,
+            reason,
+            retry_minutes,
+            shell_stuck,
+        };
+        if config.dry_run {
+            sweep.note(verdict(planned, reason, None)).action_text = action_text;
+            continue;
+        }
+        match pilot.act(plexa, s, step, &reason) {
+            AutoPilotOutcome::Acted { summary, delivered } => {
+                let outcome = sweep.note(verdict(planned, summary, None));
+                outcome.action_text = action_text;
+                outcome.executed = delivered;
+            }
+            AutoPilotOutcome::Held { spoken, .. } => {
+                let outcome = sweep.note(verdict(WatchdogDecisionKind::Escalated, reason, None));
+                outcome.action_text = action_text;
+                outcome.safety_blocked = true;
+                outcome.spoken = Some(spoken);
+            }
+            AutoPilotOutcome::Escalated { reason, spoken } => {
+                sweep.note(verdict(WatchdogDecisionKind::Escalated, reason, None)).spoken =
+                    Some(spoken);
+            }
+            AutoPilotOutcome::Skipped { reason } => {
+                sweep.note(verdict(WatchdogDecisionKind::Deferred, reason, None));
             }
         }
     }
 
     if !config.dry_run {
-        state.last_sweep_at = Some(now.to_rfc3339());
-        let _ = store.save(&mut state);
+        store.update(|state| state.last_sweep_at = Some(now.to_rfc3339()))?;
     }
-
-    Ok(report)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn upsert_watchdog_record(
-    state: &mut WatchdogState,
-    s: &PlexaSession,
-    fp: &str,
-    decision: WatchdogDecisionKind,
-    now: DateTime<Utc>,
-    poked_at: Option<DateTime<Utc>>,
-    retry_after: Option<String>,
-    reason: &str,
-    did_poke: bool,
-) {
-    let now_str = now.to_rfc3339();
-    let entry = state
-        .sessions
-        .entry(s.number)
-        .or_insert_with(|| SessionWatchdogRecord {
-            session_number: s.number,
-            project: s.project_name().to_owned(),
-            title: s.display_title().to_owned(),
-            last_status: s.status.clone(),
-            last_active_at: s.active_at.clone(),
-            last_fingerprint: fp.to_owned(),
-            last_decision: decision,
-            last_checked_at: now_str.clone(),
-            last_poked_at: None,
-            retry_after: None,
-            consecutive_same_fingerprint_pokes: 0,
-            recent_pokes: Vec::new(),
-            last_reason: String::new(),
-        });
-
-    let same_fp = entry.last_fingerprint == fp;
-    entry.project = s.project_name().to_owned();
-    entry.title = s.display_title().to_owned();
-    entry.last_status = s.status.clone();
-    entry.last_active_at = s.active_at.clone();
-    entry.last_fingerprint = fp.to_owned();
-    entry.last_decision = decision;
-    entry.last_checked_at = now_str.clone();
-    entry.retry_after = retry_after;
-    entry.last_reason = first_line_short(reason, 200);
-    prune_old_pokes(&mut entry.recent_pokes, now);
-    if did_poke {
-        let p_str = poked_at.unwrap_or(now).to_rfc3339();
-        entry.last_poked_at = Some(p_str.clone());
-        entry.recent_pokes.push(p_str);
-        entry.consecutive_same_fingerprint_pokes = if same_fp {
-            entry.consecutive_same_fingerprint_pokes.saturating_add(1)
-        } else {
-            1
-        };
-    } else if !same_fp {
-        entry.consecutive_same_fingerprint_pokes = 0;
-    }
-}
-
-fn log_watchdog_action(
-    action_log: &ActionLog,
-    s: &PlexaSession,
-    reason: &str,
-    commands: Vec<String>,
-    status: ActionStatus,
-) {
-    let id = ActionLogEntry::new_id("wdog");
-    let mut entry = ActionLogEntry::new_user_request(&id, &format!("[AUTO-PILOT WATCHDOG] {reason}"));
-    entry.id = id;
-    entry.status = status;
-    entry.target_sessions = vec![s.number];
-    entry.project = Some(s.project_name().to_owned());
-    entry.commands = commands;
-    entry.reply = Some(reason.to_owned());
-    let _ = action_log.upsert(entry);
+    Ok(sweep.report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::autopilot::AutoPilotSwitch;
     use crate::operator::BackendTurn;
+    use crate::testkit::{FakePlexa, command_prompt};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
@@ -1395,6 +1193,7 @@ mod tests {
     ) -> PlexaSession {
         PlexaSession {
             number,
+            key: String::new(),
             name: format!("Session {number}"),
             heading: Some(format!("Task {number}")),
             title: Some(format!("Task {number}")),
@@ -1412,43 +1211,17 @@ mod tests {
         }
     }
 
-    type AnswerCall = (u32, Option<u32>, Option<String>);
-
-    struct FakeWatchdogPlexa {
+    fn fake(
         sessions: Vec<PlexaSession>,
         screens: BTreeMap<u32, String>,
         lasts: BTreeMap<u32, String>,
-        sent: Mutex<Vec<(u32, String)>>,
-        answered: Mutex<Vec<AnswerCall>>,
-    }
-
-    impl PlexaClient for FakeWatchdogPlexa {
-        fn list_sessions(&self) -> Result<Vec<PlexaSession>> {
-            Ok(self.sessions.clone())
+    ) -> FakePlexa {
+        let plexa = FakePlexa::with(sessions);
+        plexa.state().screens = screens;
+        for (number, last) in lasts {
+            plexa.state().turns.entry(number).or_default().answer = Some(last);
         }
-        fn last_message(&self, n: u32, _: Option<&str>) -> Result<Option<String>> {
-            Ok(self.lasts.get(&n).cloned())
-        }
-        fn send_message(&self, n: u32, _: Option<&str>, msg: &str) -> Result<()> {
-            self.sent.lock().unwrap().push((n, msg.to_owned()));
-            Ok(())
-        }
-        fn screen_tail(&self, n: u32, _: Option<&str>, _: usize) -> Result<Option<String>> {
-            Ok(self.screens.get(&n).cloned())
-        }
-        fn answer_session(
-            &self,
-            n: u32,
-            _: Option<&str>,
-            opt: Option<u32>,
-            text: Option<&str>,
-        ) -> Result<()> {
-            self.answered
-                .lock()
-                .unwrap()
-                .push((n, opt, text.map(str::to_owned)));
-            Ok(())
-        }
+        plexa
     }
 
     struct FakeWatchdogBackend {
@@ -1492,6 +1265,7 @@ mod tests {
     #[test]
     fn watchdog_catches_idle_child_with_idle_parent_skips_stale_and_caches_done_at_zero_llm_cost() {
         let dir = tempfile::tempdir().unwrap();
+        AutoPilotSwitch::for_vault(dir.path()).set(true, "test").unwrap();
         let action_log = ActionLog::for_vault(dir.path());
         let unresolved = UnresolvedTracker::for_vault(dir.path());
         let now = Utc::now();
@@ -1520,13 +1294,7 @@ mod tests {
         );
         lasts.insert(53, "Handed off your note to session 54. Nothing else needed here.".into());
 
-        let plexa = FakeWatchdogPlexa {
-            sessions: vec![s53, s54, s56, s59, s57, s2],
-            screens,
-            lasts,
-            sent: Mutex::new(vec![]),
-            answered: Mutex::new(vec![]),
-        };
+        let plexa = fake(vec![s53, s54, s56, s59, s57, s2], screens, lasts);
 
         let calls = Arc::new(Mutex::new(0));
         let mut backend = FakeWatchdogBackend {
@@ -1559,12 +1327,11 @@ mod tests {
         assert_eq!(rep1.deferred, 1, "must defer busy-on-screen #57: {rep1:?}");
         assert_eq!(rep1.skipped_done, 1, "must mark #53 done: {rep1:?}");
         assert_eq!(*calls.lock().unwrap(), 2, "busy #57 and stale #2 must cost 0 LLM calls");
-        let sent = plexa.sent.lock().unwrap();
+        let sent = plexa.state().sent.clone();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, 54);
-        assert!(sent[0].1.contains("[Jimmy Auto-Pilot Watchdog]"));
+        assert!(sent[0].1.contains("[Jimmy Auto-Pilot]"));
         assert!(sent[0].1.contains("stairs and long views"));
-        drop(sent);
 
         // Second sweep immediately after: #54 in cooldown, #53 cached DoneNoNextStep, #57 deferred -> ZERO LLM calls!
         let rep2 = run_watchdog_sweep(
@@ -1588,6 +1355,7 @@ mod tests {
     #[test]
     fn watchdog_safety_guard_blocks_destructive_auto_approval_and_escalates() {
         let dir = tempfile::tempdir().unwrap();
+        AutoPilotSwitch::for_vault(dir.path()).set(true, "test").unwrap();
         let action_log = ActionLog::for_vault(dir.path());
         let unresolved = UnresolvedTracker::for_vault(dir.path());
         let now = Utc::now();
@@ -1595,13 +1363,8 @@ mod tests {
         let mut danger = mk_session(70, "needs_you", now - ChronoDuration::minutes(3), None);
         danger.asking = Some(serde_json::json!("Allow Bash: git push --force origin main?"));
 
-        let plexa = FakeWatchdogPlexa {
-            sessions: vec![danger],
-            screens: BTreeMap::new(),
-            lasts: BTreeMap::new(),
-            sent: Mutex::new(vec![]),
-            answered: Mutex::new(vec![]),
-        };
+        let plexa = fake(vec![danger], BTreeMap::new(), BTreeMap::new());
+        plexa.ask(70, command_prompt(7, "git push --force origin main"));
 
         // Even if a buggy LLM tried to emit `answer`, deterministic guard MUST block it!
         let mut backend = FakeWatchdogBackend {
@@ -1626,13 +1389,16 @@ mod tests {
         assert_eq!(rep.answered, 0);
         assert_eq!(rep.escalated, 1);
         assert!(rep.outcomes[0].safety_blocked);
-        assert!(plexa.answered.lock().unwrap().is_empty());
+        let spoken = rep.outcomes[0].spoken.as_deref().unwrap();
+        assert!(spoken.contains("push"), "{spoken}");
+        assert!(plexa.state().answered.is_empty());
         assert_eq!(unresolved.open_count(), 1);
     }
 
     #[test]
     fn watchdog_overrides_passive_skip_done_when_open_bugs_remain_and_catches_shell_stuck_working() {
         let dir = tempfile::tempdir().unwrap();
+        AutoPilotSwitch::for_vault(dir.path()).set(true, "test").unwrap();
         let action_log = ActionLog::for_vault(dir.path());
         let unresolved = UnresolvedTracker::for_vault(dir.path());
         let now = Utc::now();
@@ -1670,13 +1436,7 @@ mod tests {
                 .into(),
         );
 
-        let plexa = FakeWatchdogPlexa {
-            sessions: vec![s57, s54, s61],
-            screens,
-            lasts,
-            sent: Mutex::new(vec![]),
-            answered: Mutex::new(vec![]),
-        };
+        let plexa = fake(vec![s57, s54, s61], screens, lasts);
 
         // Even if the LLM lazily replies `skip_done` for both #57 and #54, the
         // deterministic open-issue guard MUST override both into assertive pokes!
@@ -1707,7 +1467,7 @@ mod tests {
         assert_eq!(rep.poked, 2, "must poke BOTH #57 (open bugs) and #54 (shell-stuck working): {rep:?}");
         assert_eq!(rep.deferred, 1, "genuinely working #61 must defer at 0 LLM cost");
         assert_eq!(*calls.lock().unwrap(), 2, "#61 must not invoke LLM");
-        let sent = plexa.sent.lock().unwrap();
+        let sent = plexa.state().sent.clone();
         assert_eq!(sent.len(), 2);
         assert!(sent.iter().any(|(n, msg)| *n == 57 && msg.contains("why did you stop here?")));
         assert!(sent.iter().any(|(n, msg)| *n == 54 && msg.contains("why did you stop here?")));
@@ -1717,5 +1477,91 @@ mod tests {
                 .any(|o| o.session_number == 54 && o.was_shell_stuck_working && o.executed),
             "must flag #54 as shell-stuck working and execute poke"
         );
+    }
+
+    fn sweep_with(
+        dir: &Path,
+        plexa: &FakePlexa,
+        replies: &[&str],
+        config: &WatchdogConfig,
+    ) -> (WatchdogSweepReport, usize) {
+        let calls = Arc::new(Mutex::new(0));
+        let mut backend = FakeWatchdogBackend {
+            replies: Mutex::new(replies.iter().map(|r| (*r).to_owned()).collect()),
+            calls: calls.clone(),
+        };
+        let report = run_watchdog_sweep(
+            plexa,
+            &mut backend,
+            dir,
+            &ActionLog::for_vault(dir),
+            &UnresolvedTracker::for_vault(dir),
+            config,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let calls = *calls.lock().unwrap();
+        (report, calls)
+    }
+
+    #[test]
+    fn a_sweep_does_nothing_while_auto_pilot_is_off_even_when_forced() {
+        let dir = tempfile::tempdir().unwrap();
+        let idle = mk_session(9, "idle", Utc::now() - ChronoDuration::minutes(20), None);
+        let plexa = fake(vec![idle], BTreeMap::new(), BTreeMap::new());
+        let forced = WatchdogConfig {
+            force: true,
+            ..WatchdogConfig::default()
+        };
+        let poke = r#"{"decision":"poke","text":"Keep going.","reason":"stopped early"}"#;
+        let (report, calls) = sweep_with(dir.path(), &plexa, &[poke], &forced);
+        assert!(report.auto_pilot_off);
+        assert_eq!(calls, 0);
+        assert!(plexa.state().sent.is_empty());
+    }
+
+    #[test]
+    fn running_out_of_nudges_is_told_to_the_user_once() {
+        let dir = tempfile::tempdir().unwrap();
+        AutoPilotSwitch::for_vault(dir.path()).set(true, "test").unwrap();
+        let now = Utc::now();
+        let idle = mk_session(9, "idle", now - ChronoDuration::minutes(20), None);
+        let store = WatchdogStore::for_vault(dir.path());
+        store
+            .update(|state| {
+                state.record_mut(&idle, now).recent_pokes =
+                    (1..=4).map(|m| (now - ChronoDuration::minutes(m * 8)).to_rfc3339()).collect();
+            })
+            .unwrap();
+        let plexa = fake(
+            vec![idle],
+            BTreeMap::new(),
+            BTreeMap::from([(9, "Two tests still fail.".to_owned())]),
+        );
+        let config = WatchdogConfig::default();
+
+        let (report, calls) = sweep_with(dir.path(), &plexa, &[], &config);
+        assert_eq!((report.rate_limited, calls), (1, 0), "{report:?}");
+        assert!(report.outcomes[0].spoken.is_some(), "{report:?}");
+        assert!(plexa.state().sent.is_empty());
+        assert_eq!(UnresolvedTracker::for_vault(dir.path()).open_count(), 1);
+
+        let forced = WatchdogConfig { force: true, ..config };
+        let (report, _) = sweep_with(dir.path(), &plexa, &[], &forced);
+        assert!(report.outcomes.iter().all(|o| o.spoken.is_none()), "{report:?}");
+    }
+
+    #[test]
+    fn an_answer_without_an_option_goes_to_the_user_not_to_option_one() {
+        let dir = tempfile::tempdir().unwrap();
+        AutoPilotSwitch::for_vault(dir.path()).set(true, "test").unwrap();
+        let asking = mk_session(9, "needs_you", Utc::now() - ChronoDuration::minutes(5), None);
+        let plexa = fake(vec![asking], BTreeMap::new(), BTreeMap::new());
+        plexa.ask(9, command_prompt(3, "cargo test"));
+        let answer = r#"{"decision":"answer","option":null,"reason":"routine"}"#;
+        let (report, _) = sweep_with(dir.path(), &plexa, &[answer], &WatchdogConfig::default());
+        assert_eq!((report.answered, report.escalated), (0, 1), "{report:?}");
+        assert!(report.outcomes[0].spoken.is_some());
+        assert!(plexa.state().answered.is_empty());
     }
 }

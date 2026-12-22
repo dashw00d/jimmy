@@ -31,7 +31,7 @@ jobs:
       - name: Rust toolchain
         shell: bash
         run: |
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.99.0 --profile minimal --component clippy
           rustup override set 1.99.0
           rustup target add "${{ matrix.target }}"
       - name: Linux system libraries
@@ -50,7 +50,12 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
-          cargo test --locked -p jimmy -p jimmy-audio -p jimmy-parakeet -p jimmy-core -p jimmy-plaud --target "${{ matrix.target }}"
+          cargo test --locked -p jimmy -p jimmy-audio -p jimmy-parakeet -p jimmy-core -p jimmy-plaud -p jimmy-proto -p jimmy-voiceprint --target "${{ matrix.target }}"
+      - name: Lint
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          cargo clippy --locked -p jimmy -p jimmy-audio -p jimmy-parakeet -p jimmy-core -p jimmy-plaud -p jimmy-proto -p jimmy-voiceprint --all-targets --target "${{ matrix.target }}" -- -D warnings
       - name: Package release archive, self-updater binary, and SBOM
         shell: bash
         run: |

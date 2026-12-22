@@ -8,6 +8,7 @@
 //!   `sonnet` in Standalone Assistant mode.
 //! - Also detects Codex and OpenCode automatically and supports live backend
 //!   switching from the tray menu or config file.
+use crate::guard::{ActionGuard, GuardContext};
 use crate::operator::{
     AgyOperatorBackend, BackendTurn, DEFAULT_OPERATOR_MODEL, OperatorBackend, StreamCallbacks,
     first_line_short, load_custom_instructions,
@@ -383,6 +384,7 @@ pub fn build_operator_backend(spec: BackendSpec) -> Box<dyn OperatorBackend> {
                 spec.max_turns,
                 spec.timeout,
             )
+            .with_role(spec.role)
             .with_cwd_name(&spec.cwd_name)
             .with_system_instructions(spec.system_instructions)
             .with_custom_instructions(spec.custom_instructions_file),
@@ -412,6 +414,10 @@ impl OperatorBackend for Box<dyn OperatorBackend> {
 
     fn reset(&mut self) {
         (**self).reset();
+    }
+
+    fn set_guard_context(&mut self, context: &GuardContext) -> Result<()> {
+        (**self).set_guard_context(context)
     }
 
     fn run_turn(
@@ -493,6 +499,39 @@ fn apply_no_window(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn apply_no_window(_cmd: &mut Command) {}
 
+/// The command guard of a CLI whose role can run commands, made on first use.
+struct RoleGuard {
+    role: BackendRole,
+    notes_dir: PathBuf,
+    guard: Option<ActionGuard>,
+}
+
+impl RoleGuard {
+    fn new(role: BackendRole, notes_dir: &Path) -> Self {
+        Self {
+            role,
+            notes_dir: notes_dir.to_path_buf(),
+            guard: None,
+        }
+    }
+
+    /// `None` for a role without tools.
+    fn get(&mut self) -> Result<Option<&ActionGuard>> {
+        if self.role == BackendRole::Action && self.guard.is_none() {
+            let plexa = std::env::var("JIMMY_PLEXA_BIN").unwrap_or_else(|_| "plexa".into());
+            self.guard = Some(ActionGuard::install(&self.notes_dir, &plexa)?);
+        }
+        Ok(self.guard.as_ref())
+    }
+
+    fn set_context(&mut self, context: &GuardContext) -> Result<()> {
+        match self.get()? {
+            Some(guard) => guard.set_context(context),
+            None => Ok(()),
+        }
+    }
+}
+
 enum StreamLine {
     Line(String),
     Eof,
@@ -512,6 +551,7 @@ pub struct ClaudeOperatorBackend {
     role: BackendRole,
     session_id: Option<String>,
     turns: u32,
+    guard: RoleGuard,
 }
 
 impl ClaudeOperatorBackend {
@@ -522,7 +562,9 @@ impl ClaudeOperatorBackend {
         } else {
             spec.model
         };
+        let guard = RoleGuard::new(spec.role, &spec.notes_dir);
         Self {
+            guard,
             program: spec.program,
             model,
             cwd,
@@ -570,6 +612,10 @@ impl OperatorBackend for ClaudeOperatorBackend {
         self.turns = 0;
     }
 
+    fn set_guard_context(&mut self, context: &GuardContext) -> Result<()> {
+        self.guard.set_context(context)
+    }
+
     fn run_turn(
         &mut self,
         prompt: &str,
@@ -605,6 +651,16 @@ impl OperatorBackend for ClaudeOperatorBackend {
             }
             BackendRole::Action => {
                 cmd.arg("--dangerously-skip-permissions");
+            }
+        }
+        if let Some(guard) = self.guard.get()? {
+            guard.apply(&mut cmd);
+            if let Some(command) = guard.hook_command() {
+                let settings = json!({"hooks": {"PreToolUse": [{
+                    "matcher": "*",
+                    "hooks": [{"type": "command", "command": command, "timeout": 20}],
+                }]}});
+                cmd.args(["--settings", &settings.to_string()]);
             }
         }
         if let Some(sid) = &self.session_id {
@@ -814,12 +870,15 @@ pub struct CodexOperatorBackend {
     timeout: Duration,
     role: BackendRole,
     live: Option<LiveCodex>,
+    guard: RoleGuard,
 }
 
 impl CodexOperatorBackend {
     pub fn new(spec: BackendSpec) -> Self {
         let cwd = spec.notes_dir.join(&spec.cwd_name);
+        let guard = RoleGuard::new(spec.role, &spec.notes_dir);
         Self {
+            guard,
             program: spec.program,
             model: spec.model,
             cwd,
@@ -849,7 +908,7 @@ impl CodexOperatorBackend {
         Ok(self.live.as_mut().expect("live codex"))
     }
 
-    fn spawn_child(&self) -> Result<LiveCodex> {
+    fn spawn_child(&mut self) -> Result<LiveCodex> {
         fs::create_dir_all(&self.cwd)
             .with_context(|| format!("create Codex operator cwd {}", self.cwd.display()))?;
         let mut cmd = Command::new(&self.program);
@@ -873,6 +932,9 @@ impl CodexOperatorBackend {
                 "-c",
                 "web_search=\"disabled\"",
             ]);
+        }
+        if let Some(guard) = self.guard.get()? {
+            guard.apply(&mut cmd);
         }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1006,6 +1068,10 @@ impl OperatorBackend for CodexOperatorBackend {
         if let Some(live) = self.live.take() {
             live.kill();
         }
+    }
+
+    fn set_guard_context(&mut self, context: &GuardContext) -> Result<()> {
+        self.guard.set_context(context)
     }
 
     fn run_turn(
@@ -1236,12 +1302,15 @@ pub struct OpenCodeOperatorBackend {
     timeout: Duration,
     session_id: Option<String>,
     turns: u32,
+    guard: RoleGuard,
 }
 
 impl OpenCodeOperatorBackend {
     pub fn new(spec: BackendSpec) -> Self {
         let cwd = spec.notes_dir.join(&spec.cwd_name);
+        let guard = RoleGuard::new(spec.role, &spec.notes_dir);
         Self {
+            guard,
             program: spec.program,
             model: spec.model,
             cwd,
@@ -1287,6 +1356,10 @@ impl OperatorBackend for OpenCodeOperatorBackend {
         self.turns = 0;
     }
 
+    fn set_guard_context(&mut self, context: &GuardContext) -> Result<()> {
+        self.guard.set_context(context)
+    }
+
     fn run_turn(
         &mut self,
         prompt: &str,
@@ -1312,6 +1385,12 @@ impl OperatorBackend for OpenCodeOperatorBackend {
         cmd.current_dir(&self.cwd)
             .env("JIMMY_NOTES_DIR", &self.notes_dir)
             .args(["run", "--format", "json"]);
+        if self.guard.role == BackendRole::Voice {
+            cmd.env("OPENCODE_PERMISSION", r#"{"*":"deny"}"#);
+        }
+        if let Some(guard) = self.guard.get()? {
+            guard.apply(&mut cmd);
+        }
         if !self.model.trim().is_empty() {
             cmd.args(["--model", self.model.trim()]);
         }
@@ -1387,6 +1466,10 @@ impl OperatorBackend for OpenCodeOperatorBackend {
             let detail = last_nonempty_line(&err_text);
             bail!("OpenCode exited with {status} ({detail})");
         }
+        if self.guard.role == BackendRole::Voice && parser.ran_tool {
+            self.reset();
+            bail!("a role without tools ran one ({})", parser.actions.join(", "));
+        }
         if let Some(sid) = parser.session_id {
             self.session_id = Some(sid);
         }
@@ -1401,6 +1484,8 @@ impl OperatorBackend for OpenCodeOperatorBackend {
 
 #[derive(Default)]
 struct OpenCodeStreamParser {
+    /// A tool ran to its end, as opposed to being refused.
+    ran_tool: bool,
     response: String,
     session_id: Option<String>,
     actions: Vec<String>,
@@ -1442,6 +1527,7 @@ impl OpenCodeStreamParser {
                     .unwrap_or("tool");
                 on_tool(name);
                 self.actions.push(name.to_owned());
+                self.ran_tool |= value["part"]["state"]["status"] == "completed";
             }
             Some("error") => {
                 self.error = value["error"]["message"]

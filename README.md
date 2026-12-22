@@ -48,9 +48,28 @@ Jimmy's traffic-light tray icon answers **"Can I talk right now?"** at a glance 
 | <img src="docs/assets/tray-talk-now.png" width="44" alt="Talk Now" /> | **TALK NOW** | Bright green — wake word active, mid-sentence pause, or 12s follow-up window open. Just talk! |
 | <img src="docs/assets/tray-hearing.png" width="44" alt="Hearing You" /> | **Hearing You** | Green + `\|‖\|` bars — actively picking up your voice; plays a soft courtesy *boop* ~0.6s after you pause so you know your chunk was transcribed. |
 | <img src="docs/assets/tray-thinking.png" width="44" alt="Thinking" /> | **Thinking** | Warm amber + `•••` — Voice Jimmy is routing or preparing your spoken answer. |
-| <img src="docs/assets/tray-speaking.png" width="44" alt="Speaking" /> | **Speaking** | Sky blue + `•))` — Jimmy is speaking aloud. Interrupt naturally anytime; Jimmy tracks word position and resumes where it left off. |
+| <img src="docs/assets/tray-speaking.png" width="44" alt="Speaking" /> | **Speaking** | Sky blue + `•))` — Jimmy is speaking aloud. Say **"Jimmy"** or **"stop"** to interrupt; Jimmy keeps track of the word it was at. |
 | <img src="docs/assets/tray-multi.png" width="44" alt="Multi-State" /> | **Concurrent Badges** | Red top-left `●` = recording meeting (mic + system audio); Gold bottom-right `▸` = background **Action Jimmy** executing a queued task; Orange bottom-left `!` = paused speech or unresolved go-ahead waiting on you. |
 | <img src="docs/assets/tray-muted.png" width="44" alt="Mic Muted" /> | **Mic Muted** | Red slash — mic off. Toggle anytime with **`Ctrl+Alt+M`** or left-clicking the tray icon. |
+
+## Companion App
+
+```sh
+jimmy app
+```
+
+This opens one window for all of your agent sessions. While `jimmy plaud` runs, the window, your voice and `jimmy chat` in a terminal are the same Jimmy with the same conversation. Without it, `jimmy app` starts a Jimmy that only reads and writes, and the voice daemon takes over the open window when it starts.
+
+- **Needs you** collects every question, plan and permission prompt your sessions are waiting on, with buttons to answer them in place. A card says so when a yes would push, deploy, delete or the like.
+- **Sessions** are listed by project with what each is doing. Open one to read its conversation, watch its screen, or see the files it changed.
+- **Messages to a session** go straight to it. No assistant reads or rewords them, and the app shows whether the session has the message or it is still queued. *Interrupt and send* stops the current turn first.
+- **Messages to Jimmy** are for questions and work across sessions, like speaking to it.
+
+Press `?` in the app for its keyboard shortcuts.
+
+The app can do anything you can do to your agents, so it only listens on this computer (port 7777, change it with `--app-port`, turn it off with `--no-app`). Every request needs a secret that is stored for your user only, and requests from other websites are refused. `jimmy app --link` prints a link that opens the app once, for a second browser.
+
+Sessions come from Plexa. Other tools can be added behind the `AgentSource` trait in [agents.rs](crates/jimmy/src/agents.rs).
 
 ## Meeting Recorder
 
@@ -206,6 +225,37 @@ Use `jimmy listen --wake-reply=false` to keep wake mode silent. Sidecar, WebSock
 
 The wake phrase is matched anywhere in what Jimmy hears, so “Um, hey Jimmy, …” or a retry right after other speech still wakes it. Words before the phrase are dropped.
 
+## Who Jimmy listens to
+
+`jimmy plaud` listens all day, often next to a speaker that plays its own voice. These are the rules it goes by:
+
+| When | What Jimmy reacts to |
+| --- | --- |
+| Quiet | “Hey Jimmy”, or push-to-talk |
+| Jimmy is talking | Its name alone, “hey Jimmy”, a request to stop (“stop”, “hold on”, “wait a second”), or push-to-talk. Anything else lets it finish. |
+| Right after it answered you | Your next words, without a wake phrase |
+| Right after it told you something unprompted | Its name alone, for 12 seconds. News never opens the microphone by itself. |
+
+With another wake phrase the name is its last word, so `--wake "hey nova"` answers to “Nova”. “Stop” drops what Jimmy was saying. “Hold on” pauses it.
+
+Jimmy also learns the sound of your voice from your own recordings, and then ignores a television or another person when it waits for your answer. Everybody can still wake it with the full phrase. The voice profile is one file next to your notes, it never leaves the computer, and nothing else uses it. `jimmy voice status` shows it, `jimmy voice learn` learns it again, `jimmy voice forget` deletes it, and `--no-voice-match` turns this off. The model is [WeSpeaker](https://github.com/wenet-e2e/wespeaker) CAM++, trained on VoxCeleb and licensed under CC BY 4.0. Jimmy fetches it (29 MB) the first time.
+
+When Jimmy did not react, or stopped by itself, its log says why: `journalctl --user -u jimmy-plaud | grep -E 'did not wake|ignored|interrupted by'`.
+
+A host with its own updates can send `speak.announce` to get the same behavior. It is refused with a cancelled `speak.end` while the user is talking.
+
+## What Jimmy asks you first
+
+Some things can't be undone: a push, a merge, a release, a deploy, deleting, throwing away work, closing sessions, spending money, using credentials, and messages other people will read. Jimmy checks for these in code, on everything it sends to a session, every prompt it answers and every command it runs. It doesn't leave that to a model's judgment.
+
+- It goes ahead when you named the thing yourself: “Jimmy, tell session five to push”. Approving “push” does not approve “deploy”.
+- Otherwise it holds the action and tells you what it would do. Say **“Jimmy, confirm”**, or use the card in the companion app. A plain “yes” is not enough, and neither is a voice it can't place. “Never mind” drops it, and after 10 minutes it lapses.
+- `jimmy notes approvals` lists what is being held.
+
+Auto-pilot answers routine prompts and nudges agents that stop early. It is off until you turn it on, stays the way you left it after a restart, and leaves everything above to you.
+
+This prevents mistakes. It is not a sandbox: Claude Code and Antigravity run each command past Jimmy first, but Codex and OpenCode have no such hook, so a command they start by its full path isn't checked. Agents you talk to directly in Plexa follow their own permission settings.
+
 ## Playback on your speakers
 
 `jimmy talk`, `jimmy pipe` and `jimmy say` play through the default output device. Phonon makes speech at roughly the speed it is spoken, and slower on a busy machine, so Jimmy does not play each sample the moment it exists:
@@ -310,6 +360,7 @@ The server sends `session.ready` with `protocol: 1`. WebSocket input audio is ra
 {"type":"session.configure","mode":"wake","wake":"hey jimmy"}
 {"type":"speak.append","text":"The weather is clear."}
 {"type":"speak.flush"}
+{"type":"speak.announce","text":"Your build finished."}
 {"type":"speak.stop","turn":1}
 {"type":"cue.play","id":"chime"}
 {"type":"cancel","turn":1}
