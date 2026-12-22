@@ -25,7 +25,7 @@ use jimmy_plaud::{
     MissingCliBackend, NoteRecord, NoteStatus, OperatorBackend, OperatorConfig, PlaudConfig,
     PendingPrompt, PlaudEngine, PlexaClient, PlexaEventKind, PlexaEventUpdate, PlexaEventWatcher, PlexaOperator,
     STANDALONE_ACTION_INSTRUCTIONS, STANDALONE_VOICE_INSTRUCTIONS, StreamCallbacks, TurnTrust, VoiceApproval,
-    UnresolvedTracker, VOICE_AGENT_INSTRUCTIONS, Vault, WATCHDOG_SYSTEM_INSTRUCTIONS,
+    UnresolvedTracker, VOICE_AGENT_INSTRUCTIONS, Vault, WATCHDOG_SYSTEM_INSTRUCTIONS, WILL_TELL,
     WatchdogConfig, WatchdogDecisionKind, WatchdogSweepReport, build_operator_backend,
     extract_touched_sessions, guard, interrupt_and_send_with_retry, live_window_hours,
     looks_like_waiting_for_approval, run_watchdog_sweep, save_meeting_record,
@@ -2308,7 +2308,8 @@ impl TaskResultDeliveryState {
                 .find(|q| same_topic(q) && !q.needs_user && !q.progress.was_interrupted)
         {
             let known = &waiting.progress.full_text;
-            let text = if repeats(known, &summary) {
+            // What it was waiting for has happened, or it is part of the news.
+            let text = if known.ends_with(WILL_TELL) || repeats(known, &summary) {
                 summary
             } else {
                 format!("{} {summary}", known.trim_end())
@@ -2320,6 +2321,12 @@ impl TaskResultDeliveryState {
             progress: SpokenProgress::new(summary, topic),
             needs_user,
         });
+    }
+
+    /// The user asked for something new, so what was said about an earlier
+    /// request doesn't answer this one.
+    fn expect_news(&mut self) {
+        self.said.clear();
     }
 
     fn pop_next(&mut self) -> Option<PendingTaskResult> {
@@ -4540,6 +4547,9 @@ fn run_worker(
                                 &send,
                             );
                             app_turns::note_replied(&result);
+                            if !result.touched.is_empty() {
+                                task_results.expect_news();
+                            }
                             touched_sessions.extend(result.touched);
                             *active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             if result.cancelled {
@@ -8419,6 +8429,33 @@ mod tests {
         st.enqueue("Should session 5 go on?".into(), topic(), true);
         assert_eq!(st.pending.len(), 3);
         assert!(st.pending.back().unwrap().needs_user);
+    }
+
+    #[test]
+    fn every_request_hears_whether_the_agent_started() {
+        const WORKING: &str = "Session 5 is working on it.";
+        let mut st = TaskResultDeliveryState::default();
+        let topic = || Some("demo session 5".to_owned());
+        let told = |st: &mut TaskResultDeliveryState, text: &str| {
+            st.enqueue(text.into(), topic(), false);
+            let next = st.pop_next()?;
+            st.mark_speaking(next);
+            st.mark_delivered()
+        };
+        assert_eq!(told(&mut st, WORKING).as_deref(), Some(WORKING));
+        assert_eq!(told(&mut st, WORKING), None, "nothing new was asked");
+        st.expect_news();
+        assert_eq!(told(&mut st, WORKING).as_deref(), Some(WORKING));
+
+        // It started before Jimmy got to say that it has to wait.
+        let waiting = format!("Session 5 is still busy, so your message is waiting in its inbox. {WILL_TELL}");
+        st.enqueue(waiting.clone(), topic(), false);
+        let started = "Session 5 has started on your message.";
+        assert_eq!(told(&mut st, started).as_deref(), Some(started));
+        // Once it has said so, the start is news.
+        st.expect_news();
+        assert_eq!(told(&mut st, &waiting), Some(waiting));
+        assert_eq!(told(&mut st, started).as_deref(), Some(started));
     }
 
     #[test]

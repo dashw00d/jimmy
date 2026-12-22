@@ -14,7 +14,7 @@ use crate::{
     action_log::{ActionLog, ActionLogEntry, ActionStatus},
     approvals::{ApprovalOrigin, ApprovalStore, HeldAction, PendingApproval, VoiceApproval},
     autopilot::{AutoPilot, AutoPilotOutcome, AutoPilotStep},
-    delivery::{DEFAULT_PICKUP_WAIT, Delivery, DeliveryState, Dispatch},
+    delivery::{DEFAULT_PICKUP_WAIT, Delivery, DeliveryState, Dispatch, WILL_TELL},
     events::{LiveUpdate, PlexaEventKind, PlexaEventUpdate, verify_update},
     guard::GuardContext,
     operator::{
@@ -94,7 +94,7 @@ FIELD RULES:
 - `replace_queued`: boolean (default `false`; set `true` on `\"interrupt_send\"` ONLY when bundling/superseding earlier queued notes or when Ryan asks to clear/replace the queue, or on `\"interrupt\"` if Ryan asked to clear its queue).
 - `report_back`:
   - `true` for `\"interrupt\"`, `\"inspect\"`, checking status/output/logs, or whenever Ryan says \"let me know\".
-  - `false` for normal dispatches (`\"interrupt_send\"`, `\"send\"`, `\"answer\"`, `\"spawn\"`, `\"control\"`) — note that `\"interrupt_send\"` automatically reports back if it actually interrupted a busy turn, hit a prompt, or failed, while staying quiet if the session was already idle!
+  - `false` for normal dispatches (`\"interrupt_send\"`, `\"send\"`, `\"answer\"`, `\"spawn\"`, `\"control\"`) — Jimmy itself then says whether the agent started on the message or still has it waiting, and tells Ryan later when a waiting one starts. So never claim in `reply` that an agent has started, is working on it, or has picked it up; say only that you're sending it.
 - INTERRUPT-FIRST DEFAULT RULE (CRITICAL):
   - Whenever Ryan says \"tell session X to do Y\", \"have the map guy do Z\", \"ask Direct3D to...\", or gives ANY normal instruction to a session WITHOUT explicitly saying \"queue\" / \"after it finishes\" / \"don't interrupt\": ALWAYS emit ONE `\"interrupt_send\"` task (NO confirmation prompt!). Say \"Sending that to <project>, <title> now\" (or \"Interrupting <project>, <title> and sending that now\" if its live status is `working`).
   - ONLY emit `\"send\"` (non-interrupting queue) when Ryan EXPLICITLY asks to queue it (e.g. \"queue this for session 50\", \"tell it after it finishes\", \"don't interrupt it, just queue X\"). When queuing explicitly, say \"Queued that for <project>, <title> — it'll pick it up when its current turn finishes.\"
@@ -168,6 +168,7 @@ HOW TO USE `plexa` (via `run_command`):
 
 ERROR & AMBIGUITY REPORTING:
 - If the task succeeds cleanly: reply with a crisp 1-sentence confirmation or plain-English summary of the inspection result.
+- After `plexa send`, say what its output says became of the message, never just \"sent\": \"Delivered\" means the session is working on it; \"Queued\" means it's still busy and the message is waiting in its inbox; \"Waiting\" means someone has to answer or finish typing there first.
 - If a session doesn't exist, is closed, or a command fails: start your reply with `FAILED: ` followed by a 1-sentence plain-English explanation.
 - If multiple sessions genuinely match even after checking `plexa last <N>` and you cannot safely pick one without Ryan: start your reply with `NEEDS_USER: ` followed by one short plain-English question naming the candidate sessions.
 - NEVER edit project source code directly yourself — always delegate coding work to a Plexa session.
@@ -734,25 +735,27 @@ fn execute_native_task<P: PlexaClient>(
     }
     let _ = action_log.upsert(entry);
     record_note_delivery(vault, &task.note_id, status, &report.commands, &report.spoken_summary);
-    if state == Some(DeliveryState::PickedUp) {
+    let picked_up = report.delivery.as_ref().is_some_and(Delivery::is_picked_up);
+    if picked_up {
         let _ = UnresolvedTracker::for_vault(vault.root())
             .mark_acted_on(session, &report.spoken_summary);
     }
 
     let needs_user = matches!(report.outcome, InterruptOutcome::NeedsUserPrompt(_))
         || state == Some(DeliveryState::WaitingOnPrompt);
-    let interrupted = matches!(report.outcome, InterruptOutcome::Interrupted);
-    // Voice Jimmy already said the message is on its way, so stay quiet when
-    // that turned out to be true.
-    let as_promised = match state {
-        Some(DeliveryState::PickedUp) => !interrupted,
-        Some(DeliveryState::Queued) => task.action == "send",
-        Some(_) => false,
-        None => false,
+    // Voice Jimmy only said that the message is on its way, so say whether the
+    // agent started on it. One the user asked to queue is expected to wait.
+    let as_promised = state == Some(DeliveryState::Queued) && task.action == "send";
+    let pending = dispatch.filter(|_| !picked_up);
+    let waiting = report.delivery.as_ref().is_some_and(Delivery::is_waiting);
+    let summary = if waiting && pending.is_some() {
+        format!("{} {WILL_TELL}", report.spoken_summary)
+    } else {
+        report.spoken_summary
     };
     let result = ActionTaskResult {
         status,
-        summary: report.spoken_summary,
+        summary,
         commands: report.commands,
         touched_sessions: vec![session],
         should_speak: !as_promised || task.report_back,
@@ -761,7 +764,6 @@ fn execute_native_task<P: PlexaClient>(
         duration_ms,
         task,
     };
-    let pending = dispatch.filter(|_| state != Some(DeliveryState::PickedUp));
     (result, pending)
 }
 
@@ -918,6 +920,11 @@ fn execute_approval<P: PlexaClient>(
         }
         Err(err) => (format!("I couldn't do that: {err:#}."), true, None, known.as_ref().map(|a| a.action.clone())),
     };
+    let summary = if dispatch.is_some() && !failed {
+        format!("{summary} {WILL_TELL}")
+    } else {
+        summary
+    };
     let session = action.as_ref().and_then(HeldAction::session);
     let task_id = known.and_then(|a| a.log_id).unwrap_or_else(|| id.to_owned());
     let result = ActionTaskResult {
@@ -981,8 +988,8 @@ fn queue_message<P: PlexaClient>(
     Ok((report, Some(dispatch)))
 }
 
-/// Waits for a message that wasn't picked up right away, and corrects the
-/// records. Returns a result only when there is news worth telling.
+/// Waits for a message that wasn't picked up right away, corrects the records
+/// and returns what became of it.
 fn follow_dispatch<P: PlexaClient>(
     vault: &Vault,
     action_log: &ActionLog,
@@ -994,6 +1001,15 @@ fn follow_dispatch<P: PlexaClient>(
     let started = Instant::now();
     let landed = dispatch.follow_up(plexa, FOLLOW_UP_MAX, FOLLOW_UP_POLL);
     let (status, summary) = match &landed {
+        Some(delivery) if delivery.state == DeliveryState::PickedUp => {
+            let minutes = (chrono::Utc::now() - dispatch.sent_at).num_minutes();
+            let after = if minutes >= 2 {
+                format!(" after {minutes} minutes")
+            } else {
+                String::new()
+            };
+            (delivery.action_status(), format!("Session {session} has started on your message{after}."))
+        }
         Some(delivery) => (delivery.action_status(), delivery.spoken(session)),
         None => (
             ActionStatus::Failed,
@@ -1013,9 +1029,7 @@ fn follow_dispatch<P: PlexaClient>(
     if status == ActionStatus::Sent {
         let _ = UnresolvedTracker::for_vault(vault.root()).mark_acted_on(session, &summary);
     }
-    // Good news only needs saying when the user asked to hear back.
-    let worth_saying = status == ActionStatus::Failed || earlier.task.report_back;
-    (worth_saying && summary != earlier.summary).then(|| ActionTaskResult {
+    (summary != earlier.summary).then(|| ActionTaskResult {
         task: earlier.task.clone(),
         status,
         summary,
@@ -1228,8 +1242,10 @@ fn execute_action_task<P: PlexaClient, B: OperatorBackend>(
                 let _ = vault.update(&note);
             }
 
+            // Whether the message is being worked on is news in itself.
+            let messaged = matches!(task.action.as_str(), "send" | "resend") && status == ActionStatus::Sent;
             let should_speak =
-                !summary.is_empty() && (task.report_back || failed || needs_user);
+                !summary.is_empty() && (task.report_back || failed || needs_user || messaged);
             ActionTaskResult {
                 task,
                 status,
@@ -2293,7 +2309,7 @@ mod tests {
             replies: Mutex::new(
                 vec![
                     (
-                        "Sent the two-agent split to Jimmy session 80.".into(),
+                        "Jimmy session 80 is working on the two-agent split.".into(),
                         vec!["run_command: plexa send 80 - <<'EOF'".into()],
                     ),
                     (
@@ -2347,7 +2363,8 @@ mod tests {
 
         assert_eq!(r1.task.target_session, Some(80));
         assert_eq!(r1.status, ActionStatus::Sent);
-        assert!(!r1.should_speak, "successful fire-and-forget send stays quiet");
+        assert!(r1.should_speak);
+        assert_eq!(r1.summary, "Jimmy session 80 is working on the two-agent split.");
         assert_eq!(r1.touched_sessions, vec![80]);
 
         assert_eq!(r2.task.target_session, Some(83));
@@ -2562,11 +2579,50 @@ mod tests {
         let res = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(res.status, ActionStatus::Sent);
         assert!(res.should_speak);
-        assert_eq!(res.summary, "Stopped session 50, and it has your message.");
+        assert_eq!(res.summary, "Stopped session 50, and now it's working on your message.");
         assert_eq!(plexa.state().interrupted, vec![50]);
         assert_eq!(plexa.state().sent.len(), 1);
         assert!(plexa.state().sent[0].1.contains("[Voice note via Jimmy]"));
         assert!(action_prompts.lock().unwrap().is_empty(), "no model may be involved");
+    }
+
+    #[test]
+    fn a_waiting_message_is_reported_again_when_the_agent_starts_on_it() {
+        use crate::delivery::SessionNews;
+        // Asked to queue it, so waiting is no news. Otherwise it is.
+        for (action, waiting_is_news) in [("send", false), ("interrupt_send", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            // An idle session doesn't have to be stopped first.
+            let plexa = FakePlexa::with(vec![session(56, "idle", chrono::Utc::now())]);
+            let (tx, news) = mpsc::channel();
+            {
+                let mut state = plexa.state();
+                state.picks_up = false;
+                state.news = Some(news);
+                state.receipt =
+                    r#"{"message":"Queued for Agy 56: it's working, and gets your message when it finishes."}"#.into();
+            }
+            let reply = serde_json::json!({"reply": "Sending that.", "tasks": [
+                {"action": action, "target_session": 56, "instruction": "Fix the loading wheel."}
+            ]});
+            let (mut dual, rx) = dual_with(dir.path(), &plexa, &[&reply.to_string()], Arc::default());
+            dual.handle_utterance(None, "Tell 56 to fix the loading wheel", &AtomicBool::new(false))
+                .unwrap();
+
+            let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!((first.status, first.should_speak), (ActionStatus::Queued, waiting_is_news));
+            assert_eq!(
+                first.summary,
+                "Session 56 is still busy, so your message is waiting in its inbox. I'll tell you when it starts."
+            );
+            let text = plexa.state().sent[0].1.clone();
+            tx.send(SessionNews::Finished).unwrap();
+            tx.send(SessionNews::Prompted { text, busy: false }).unwrap();
+            let then = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!((then.status, then.should_speak), (ActionStatus::Sent, true));
+            assert_eq!(then.summary, "Session 56 has started on your message.");
+            assert_eq!(dual.action_log().list(Some(ActionStatus::Sent), None, 10).unwrap().len(), 1);
+        }
     }
 
     const PUSH_AND_DEPLOY: &str = r#"{"reply":"Sending that to session 30.","tasks":[{"action":"interrupt_send","target_session":30,"instruction":"Go ahead: push to main and deploy."}]}"#;

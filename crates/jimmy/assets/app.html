@@ -946,7 +946,7 @@ $('inbox-toggle').onclick = () => { inboxShut = !inboxShut; draw('inbox'); };
 
 const SOURCE = { voice: 'by voice', terminal: 'in the terminal' };
 const EVENT = { finished: 'finished', needs_you: 'needs you', ended: 'stopped unexpectedly', auto_pilot: 'on auto-pilot' };
-const DELIVERY = { delivered: 'Delivered', queued: 'Queued', waiting: 'Waiting', unconfirmed: 'Not confirmed', failed: 'Not sent' };
+const DELIVERY = { started: 'Started', delivered: 'Delivered', queued: 'Queued', waiting: 'Waiting', unconfirmed: 'Not confirmed', failed: 'Not sent' };
 const nodes = new Map();
 
 function putEntry(entry) {

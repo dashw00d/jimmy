@@ -33,8 +33,8 @@ pub use backends::{
     build_operator_backend, find_cli_program,
 };
 pub use delivery::{
-    Delivery, DeliveryState, Dispatch, LastTurn, PromptWatch, ReceiptState, SendReceipt, StuckSession,
-    find_stuck_sessions, stuck_reason,
+    Delivery, DeliveryState, Dispatch, LastTurn, PromptWatch, ReceiptState, SendReceipt,
+    SessionNews, StuckSession, WILL_TELL, find_stuck_sessions, stuck_reason,
 };
 pub use dual_agent::{
     ACTION_AGENT_INSTRUCTIONS, ActionTask, ActionTaskResult, ActionWorkerHandle, AutoPilotAction,

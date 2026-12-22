@@ -1131,6 +1131,11 @@ fn describe_interrupt(
             )
         };
     }
+    let cleared_too = if cleared_queue {
+        ", in place of the older notes"
+    } else {
+        ""
+    };
     let Some(delivery) = delivery else {
         return match (outcome, became_idle) {
             (InterruptOutcome::Interrupted, true) => format!("Stopped session {session}{cleared}."),
@@ -1145,14 +1150,17 @@ fn describe_interrupt(
     };
     match (outcome, became_idle, delivery.state) {
         (InterruptOutcome::Interrupted, true, DeliveryState::PickedUp) => {
-            format!("Stopped session {session}{cleared}, and it has your message.")
+            format!("Stopped session {session}{cleared}, and now it's working on your message.")
         }
         (InterruptOutcome::Interrupted, true, _) => {
             format!("Stopped session {session}{cleared}. {}", delivery.spoken(session))
         }
-        (InterruptOutcome::Interrupted, false, _) => format!(
-            "I told session {session} to stop{cleared}, but it hasn't stopped yet. {}",
-            delivery.spoken(session)
+        // A long command can outlast a stop.
+        (InterruptOutcome::Interrupted, false, DeliveryState::Queued) => format!(
+            "Session {session} hasn't stopped yet, so your message is waiting in its inbox{cleared_too}."
+        ),
+        (InterruptOutcome::Interrupted, false, DeliveryState::HeardMidTurn) => format!(
+            "Session {session} didn't stop, but it has your message and may finish its earlier work first."
         ),
         _ => delivery.spoken(session),
     }
@@ -1555,7 +1563,7 @@ pub(crate) mod tests {
         assert_eq!(working.sent.lock().unwrap().len(), 1);
         assert!(rep.spoken_summary.contains("Stopped session 50"));
         // Nothing showed the message being picked up, so it isn't claimed.
-        assert!(!rep.spoken_summary.contains("has your message"), "{}", rep.spoken_summary);
+        assert!(!rep.spoken_summary.contains("working on"), "{}", rep.spoken_summary);
 
         // 2. Already idle -> zero error, delivers immediately!
         let idle = FakeInterruptPlexa {
@@ -1649,6 +1657,30 @@ pub(crate) mod tests {
         CliPlexaClient::new(link.to_str().unwrap())
     }
 
+    #[test]
+    fn a_stop_that_did_not_work_is_not_called_one() {
+        let describe = |became_idle, state| {
+            let delivery = Delivery {
+                state,
+                receipt: SendReceipt::unknown(),
+                reason: None,
+            };
+            describe_interrupt(56, &InterruptOutcome::Interrupted, became_idle, false, Some(&delivery))
+        };
+        for (became_idle, state, said) in [
+            (true, DeliveryState::PickedUp, "Stopped session 56, and now it's working on your message."),
+            (false, DeliveryState::PickedUp, "Session 56 is working on it."),
+            (false, DeliveryState::Queued, "Session 56 hasn't stopped yet, so your message is waiting in its inbox."),
+            (
+                false,
+                DeliveryState::HeardMidTurn,
+                "Session 56 didn't stop, but it has your message and may finish its earlier work first.",
+            ),
+        ] {
+            assert_eq!(describe(became_idle, state), said);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn cli_send_confirms_the_pickup_from_plexas_events() {
@@ -1666,6 +1698,8 @@ pub(crate) mod tests {
         let mut sent =
             Dispatch::send(&plexa, 54, None, "[Voice note via Jimmy]\nMake the lane brighter").unwrap();
         assert!(sent.settle(&plexa, Duration::from_secs(5)).is_picked_up());
+        let calls = std::fs::read_to_string(dir.path().join("calls.log")).unwrap();
+        assert!(calls.contains("--type session.prompted,session.finished"), "{calls}");
         let turn = plexa.last_turn(54, None).unwrap().unwrap();
         assert_eq!(turn.stamp().as_deref(), Some("2026-01-01T00:00:00Z"));
 

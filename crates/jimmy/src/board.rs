@@ -442,7 +442,8 @@ impl Board {
         self.check_inbox();
     }
 
-    /// A queued message has reached its session.
+    /// A message has reached its session, which either starts on it or reads it
+    /// in the middle of a turn.
     fn mark_received(&self, session: &AgentSession, text: &str) {
         let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         let arrived = squash(text.trim_end_matches('…'));
@@ -451,15 +452,21 @@ impl Board {
         }
         let waiting = self.0.hub.find(|e| {
             e.kind == Kind::Direct
-                && e.delivery != Some(Delivery::Delivered)
-                && e.delivery != Some(Delivery::Failed)
+                && !matches!(e.delivery, Some(Delivery::Started | Delivery::Failed))
                 && e.session.as_ref().and_then(|s| s.id.as_ref()) == Some(&session.id)
                 && squash(&e.text).starts_with(&arrived)
         });
         if let Some(entry) = waiting {
+            // One that was handed over found the session free.
+            let mid_turn = session.status == "working" && entry.delivery == Some(Delivery::Queued);
             self.0.hub.change(entry.id, |e| {
-                e.delivery = Some(Delivery::Delivered);
-                e.detail = Some(format!("{} has it now.", session.label()));
+                let label = session.label();
+                (e.delivery, e.detail) = if mid_turn {
+                    let busy = format!("{label} has it, but is still busy with its earlier work.");
+                    (Some(Delivery::Delivered), Some(busy))
+                } else {
+                    (Some(Delivery::Started), Some(format!("{label} is working on it.")))
+                };
             });
         }
     }

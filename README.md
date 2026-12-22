@@ -62,8 +62,10 @@ This opens one window for all of your agent sessions. While `jimmy plaud` runs, 
 
 - **Needs you** collects every question, plan and permission prompt your sessions are waiting on, with buttons to answer them in place. A card says so when a yes would push, deploy, delete or the like.
 - **Sessions** are listed by project with what each is doing. Open one to read its conversation, watch its screen, or see the files it changed.
-- **Messages to a session** go straight to it. No assistant reads or rewords them, and the app shows whether the session has the message or it is still queued. *Interrupt and send* stops the current turn first.
+- **Messages to a session** go straight to it. No assistant reads or rewords them, and the app shows whether the session started on it, read it in the middle of other work, or still has it waiting. *Interrupt and send* stops the current turn first.
 - **Messages to Jimmy** are for questions and work across sessions, like speaking to it.
+
+When you ask Jimmy to pass something on, it says what became of it. "Session 56 is working on it" means the agent began a turn with your message. If the agent is busy, for example with a long command that a stop doesn't end, Jimmy says that your message is waiting and tells you when the agent starts on it.
 
 Press `?` in the app for its keyboard shortcuts.
 
