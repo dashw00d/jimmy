@@ -12,7 +12,7 @@ use crate::{
     agents::PlexaSource,
     app::{self, Claim},
     app_server::{AppServer, BrowserVoice, Config},
-    board::{Board, GoAheads},
+    board::{Approvals, Board, GoAheads},
     hotkey::ControlAction,
     hub::{Entry, EntrySession, Hub, HubCommand, Kind, Source, StatusHandle, TurnState},
     tray::TrayCommand,
@@ -25,7 +25,7 @@ use std::{
     cell::RefCell,
     collections::HashSet,
     net::{Ipv4Addr, SocketAddr, TcpListener},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -145,8 +145,8 @@ impl Host {
             Some(program) => vec![Arc::new(PlexaSource::new(program.clone())) as Arc<_>],
             None => Vec::new(),
         };
-        let approvals = GoAheads::new(&self.vault, CliPlexaClient::new(program), self.dry_run);
-        let board = Board::start(self.hub.clone(), sources, Arc::new(approvals));
+        let approvals = approvals(&self.vault, program, self.dry_run);
+        let board = Board::start(self.hub.clone(), sources, approvals);
         let config = Config {
             token,
             vault: self.vault.clone(),
@@ -170,6 +170,12 @@ impl Host {
             }
         }
     }
+}
+
+/// The store behind every approve and deny click in the app. This is the only
+/// place that picks it, so another store is connected here.
+fn approvals(vault: &Path, plexa: String, dry_run: bool) -> Arc<dyn Approvals> {
+    Arc::new(GoAheads::new(vault, CliPlexaClient::new(plexa), dry_run))
 }
 
 pub(super) fn serve(claimed: Claimed, hub: Hub, brain: &PlaudBrain, dry_run: bool) -> Serving {
