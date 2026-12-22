@@ -89,9 +89,16 @@ impl Variant {
 pub const MAX_CHUNK_SECS: usize = 60;
 const MAX_PASS_SECS: usize = 120;
 
-static ORT_ENV: OnceLock<parakeet_rs::ort::environment::Environment> = OnceLock::new();
+pub use parakeet_rs::ort::environment::Environment;
 
-fn ort_environment() -> Result<parakeet_rs::ort::environment::Environment> {
+static ORT_ENV: OnceLock<Environment> = OnceLock::new();
+static ORT_ENV_SETUP: Mutex<()> = Mutex::new(());
+
+/// The ONNX Runtime environment of this process. There can be only one, so
+/// every other ONNX model has to be loaded with this one too.
+pub fn environment() -> Result<Environment> {
+    // Two models may load at the same time.
+    let _setup = ORT_ENV_SETUP.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(env) = ORT_ENV.get() {
         return Ok(env.clone());
     }
@@ -135,7 +142,7 @@ impl Parakeet {
             "Parakeet model directory does not exist: {}",
             model_dir.display()
         );
-        let env = ort_environment()?;
+        let env = environment()?;
         let threads = configured_threads();
         let config = ExecutionConfig::new()
             .with_environment(env)

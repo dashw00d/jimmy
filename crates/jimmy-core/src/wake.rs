@@ -310,19 +310,25 @@ pub(crate) fn find_call(words: &[Word], listening: Listening) -> Option<Call> {
     let name = wake_name(wake_phrase);
     let spoken_tokens = expand_spoken_tokens(spoken);
     for (index, word) in heard.iter().enumerate() {
-        if !starts_afresh(words, &heard, index, &spoken_tokens) {
-            break;
-        }
         let sure = words[index].probability == 0.0 || words[index].probability >= MIN_CONFIDENCE;
         if !sure {
             continue;
         }
-        if talking && stops(&heard[index..], name.as_deref(), spoken, &spoken_tokens) {
+        // A garbled echo can come first, so keep looking after a pause.
+        let fresh = starts_afresh(words, &heard, index, &spoken_tokens);
+        let led_in = || {
+            // "Okay Jimmy", "no, no, Jimmy"
+            let lead = heard[..index].iter().rev().take(3);
+            let lead = lead.take_while(|word| word.is_empty() || is_lead_in(word)).count();
+            (1..=lead).any(|back| starts_afresh(words, &heard, index - back, &spoken_tokens))
+        };
+        if fresh && talking && stops(&heard[index..], name.as_deref(), spoken, &spoken_tokens) {
             let start = words[index].start;
             return Some(Call::Stop((index > 0 && start > 0.6).then_some(start)));
         }
         if let Some(name) = name.as_deref()
             && is_name(word, name)
+            && (fresh || led_in())
             && !echoes_name(&heard[index + 1..], name, &spoken_tokens)
         {
             return Some(Call::Name(
@@ -341,6 +347,16 @@ pub(crate) fn find_call(words: &[Word], listening: Listening) -> Option<Call> {
 
 /// Whether the word at `index` begins what a person said. Only fillers and
 /// Jimmy's own words may come before it, unless there was a clear pause.
+/// Words people put in front of a name to get attention. "And" is what the
+/// recognizer often makes of a quick "hey".
+fn is_lead_in(word: &str) -> bool {
+    matches!(
+        word,
+        "hey" | "hi" | "hello" | "yo" | "ok" | "okay" | "alright" | "and" | "so" | "but" | "no"
+            | "nope" | "yes" | "yeah" | "well" | "wait" | "please" | "sorry"
+    )
+}
+
 fn starts_afresh(
     words: &[Word],
     heard: &[String],
@@ -430,6 +446,48 @@ pub(crate) fn without_name(text: &str, wake_phrase: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Words with the pause in milliseconds before each.
+    fn heard(words: &[(u32, &str)]) -> Vec<Word> {
+        let mut now = 0.0;
+        words
+            .iter()
+            .map(|&(pause, text)| {
+                let start = now + pause as f32 / 1_000.0;
+                now = start + 0.3;
+                Word {
+                    text: text.into(),
+                    start,
+                    end: now,
+                    probability: 0.9,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn garbled_echo_before_the_name_does_not_hide_it() {
+        let call = |words: &[(u32, &str)]| {
+            find_call(
+                &heard(words),
+                Listening {
+                    wake_phrase: "hey jimmy",
+                    spoken: "Session 30 wants your go-ahead.",
+                    talking: true,
+                    echoes: true,
+                    name_wakes: false,
+                },
+            )
+        };
+        let named = |call| matches!(call, Some(Call::Name(..)));
+        assert!(named(call(&[(0, "blue"), (50, "cohead"), (700, "Jimmy"), (50, "what")])));
+        assert!(named(call(&[(0, "blue"), (50, "cohead"), (700, "well"), (50, "Jimmy")])));
+        // This is close enough to "hey Jimmy" to be the wake phrase itself.
+        assert!(matches!(call(&[(0, "okay"), (50, "Jimmy")]), Some(Call::Wake(..))));
+        // Without the pause it is somebody talking about Jimmy.
+        assert!(!named(call(&[(0, "blue"), (50, "cohead"), (50, "Jimmy"), (50, "what")])));
+        assert!(!named(call(&[(0, "blue"), (50, "cohead"), (50, "well"), (50, "Jimmy")])));
+    }
 
     #[test]
     fn jimmy_does_not_say_its_own_name() {

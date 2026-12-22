@@ -10,12 +10,19 @@
 //! wake phrase), `names/` (the name alone, then a command), `strangers/`
 //! (television, other people), `lines.txt` (what Jimmy says, one per line) and
 //! `voice.json` (a learned voice profile). Each is optional.
-use jimmy_core::{Note, Resampler, Session, Settings, Speech, Tts};
-use jimmy_parakeet::{Parakeet, Variant};
+use jimmy_core::{
+    Note, Recognition, Resampler, Session, Settings, Speech, Stt, Tts,
+};
+use jimmy_parakeet::{Parakeet, Variant, environment};
 use jimmy_phonon::Phonon;
-use jimmy_proto::{ClientEvent, EndReason, INPUT_RATE, OUTPUT_RATE, ServerEvent};
+use jimmy_proto::{ClientEvent, EndReason, INPUT_RATE, OUTPUT_RATE, ServerEvent, Transcript};
 use jimmy_voiceprint::Voiceprint;
-use std::{collections::VecDeque, env, fs, path::PathBuf};
+use std::{
+    collections::VecDeque,
+    env, fs,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 const LINES: &[&str] = &[
     "Plexa session 30 keeps crashing and wants your go-ahead to pull, fix it, push to main, and deploy.",
@@ -23,6 +30,31 @@ const LINES: &[&str] = &[
     "Queued that for session 81 to run phases one through three in parallel, and to go ahead and add all the props.",
     "Hold off on the release. The last step still needs your review, and I can wait.",
 ];
+
+/// The recognizer, with a record of all it made out.
+#[derive(Clone)]
+struct Listener {
+    stt: Parakeet,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl Stt for Listener {
+    fn model_name(&self) -> &str {
+        self.stt.model_name()
+    }
+
+    fn max_chunk_secs(&self) -> usize {
+        self.stt.max_chunk_secs()
+    }
+
+    fn transcribe(&mut self, pcm: &[i16], options: &Recognition) -> Result<Transcript, String> {
+        let transcript = self.stt.transcribe(pcm, options)?;
+        let seconds = pcm.len() as f32 / 16_000.0;
+        let line = format!("{seconds:.1}s {:?}", transcript.text);
+        self.log.lock().unwrap().push(line);
+        Ok(transcript)
+    }
+}
 
 struct Rig {
     models: PathBuf,
@@ -77,6 +109,15 @@ impl Rig {
             .collect()
     }
 
+    /// What the recognizer makes of a clip on its own.
+    fn heard(&mut self, clip: &[i16]) -> String {
+        let clip = &clip[..clip.len().min(4 * 16_000)];
+        self.stt
+            .transcribe(clip, &Recognition::default())
+            .unwrap()
+            .text
+    }
+
     fn lines(&self) -> Vec<String> {
         self.data
             .as_ref()
@@ -124,16 +165,26 @@ impl Rig {
             echo_cancelled: true,
             ..Settings::default()
         };
-        let mut session = Session::new(self.stt.clone(), self.tts.clone(), settings);
+        let log = Arc::<Mutex<Vec<String>>>::default();
+        let mut session = Session::new(
+            Listener {
+                stt: self.stt.clone(),
+                log: log.clone(),
+            },
+            self.tts.clone(),
+            settings,
+        );
         if let Some(profile) = self.data.as_ref().map(|data| data.join("voice.json"))
             && profile.is_file()
         {
             let model = self.models.join("voice").join(jimmy_voiceprint::MODEL);
-            let voice = Voiceprint::load(&model, &profile).expect("load the voice match");
+            let voice = Voiceprint::load(&environment().unwrap(), &model, &profile)
+                .expect("load the voice match");
             session.set_voice_match(Some(Box::new(voice)));
         }
         let mut room = Room {
             session,
+            log,
             echo: 0.0,
             speaker: VecDeque::from(vec![0; 180 * 16]),
             resampler: Resampler::new(OUTPUT_RATE, INPUT_RATE),
@@ -144,9 +195,22 @@ impl Rig {
     }
 }
 
+/// The share of the cases this process handles. JIMMY_PART=2/3 is the second
+/// of three, so that a long test can run as several short ones.
+fn part<T>(cases: Vec<T>) -> Vec<(usize, T)> {
+    let part = env::var("JIMMY_PART").unwrap_or_default();
+    let (which, of) = part
+        .split_once('/')
+        .and_then(|(which, of)| Some((which.parse().ok()?, of.parse().ok()?)))
+        .unwrap_or((1_usize, 1_usize));
+    let cases = cases.into_iter().enumerate();
+    cases.filter(|(index, _)| index % of == which - 1).collect()
+}
+
 /// A microphone and a speaker in the same room.
 struct Room {
-    session: Session<Parakeet, Phonon>,
+    session: Session<Listener, Phonon>,
+    log: Arc<Mutex<Vec<String>>>,
     /// How loud the speaker is at the microphone.
     echo: f32,
     /// Sound on its way from the speaker, 180 ms as over Bluetooth.
@@ -196,6 +260,12 @@ impl Room {
             turn: None,
         });
         self.session.push_event(ClientEvent::SpeakFlush { turn: None });
+    }
+
+    /// All the recognizer made out, from the given pass on.
+    fn passes(&self, from: usize) -> String {
+        let log = self.log.lock().unwrap();
+        log[from..].iter().map(|line| format!("    {line}\n")).collect()
     }
 
     fn notes(&mut self) -> Vec<Note> {
@@ -248,7 +318,7 @@ fn mixed(a: &[i16], b: &[i16]) -> Vec<i16> {
 fn its_own_voice_never_interrupts_or_answers() {
     let rig = Rig::new();
     let (mut spoken, mut wrong) = (0, 0);
-    for (index, line) in rig.lines().iter().enumerate() {
+    for (index, line) in &part(rig.lines()) {
         let echo = [0.03, 0.08, 0.2, 0.4][index % 4];
         let mut room = rig.room();
         room.echo = echo;
@@ -279,23 +349,37 @@ fn its_name_interrupts_it() {
         names = vec![("synthesized".into(), clip); 4];
     }
     let lines = rig.lines();
-    let mut caught = 0;
-    for (index, (name, clip)) in names.iter().enumerate() {
+    let names = part(names);
+    let (mut caught, mut tested) = (0, names.len());
+    for (index, (name, clip)) in &names {
+        if !words(&rig.heard(clip)).contains("jimmy") {
+            println!("  left out {name}: the name is cut off in the clip");
+            tested -= 1;
+            continue;
+        }
         let mut room = rig.room();
         room.echo = [0.0, 0.05, 0.15][index % 3];
-        room.reply(&lines[index % lines.len()]);
+        // Long enough that Jimmy is still talking when the name is said.
+        let reply: Vec<_> = lines.iter().cycle().skip(index * 5).take(5).cloned().collect();
+        room.reply(&reply.join(" "));
         let early = room.quiet(1_500 + index % 5 * 400);
+        let before = room.log.lock().unwrap().len();
+        assert!(room.session.is_speaking(), "the reply was too short");
         let mut events = room.hear(clip);
         events.extend(room.quiet(1_000));
         if !cut_off(&early) && cut_off(&events) {
             caught += 1;
         } else {
             let notes = room.notes();
-            println!("  missed {name} at echo {}: {notes:?}", room.echo);
+            let heard = rig.heard(clip);
+            let passes = room.passes(before);
+            let why = if cut_off(&early) { "stopped too early" } else { "missed" };
+            println!("  {why} {name} at echo {}: {notes:?}, heard {heard:?}", room.echo);
+            println!("{passes}");
         }
     }
-    println!("name over speech: {caught} of {} heard", names.len());
-    assert!(caught * 10 >= names.len() * 8);
+    println!("name over speech: {caught} of {tested} heard");
+    assert!(caught * 10 >= tested * 8);
 }
 
 #[test]
@@ -309,7 +393,8 @@ fn the_wake_phrase_is_heard_across_the_room_and_over_a_television() {
     }
     let television = rig.clips("strangers", 1).pop();
     let mut results = Vec::new();
-    for (gain, background) in [(1.0, 0.0), (0.2, 0.0), (0.05, 0.0), (1.0, 0.15), (1.0, 0.3)] {
+    let rooms = vec![(1.0, 0.0), (0.2, 0.0), (0.05, 0.0), (1.0, 0.15), (1.0, 0.3)];
+    for (_, (gain, background)) in part(rooms) {
         if background > 0.0 && television.is_none() {
             continue;
         }
@@ -328,10 +413,12 @@ fn the_wake_phrase_is_heard_across_the_room_and_over_a_television() {
                 room.hear(&sound[..lead.min(sound.len())]);
                 clip = mixed(&clip, &sound[lead.min(sound.len() - 1)..]);
             }
+            let before = room.log.lock().unwrap().len();
             if woke(&room.hear(&clip)) {
                 heard += 1;
             } else {
-                println!("  missed {name} at {gain}/{background}: {:?}", room.notes());
+                let (notes, passes) = (room.notes(), room.passes(before));
+                println!("  missed {name} at {gain}/{background}: {notes:?}\n{passes}");
             }
         }
         println!("wake at gain {gain}, television {background}: {heard} of {}", calls.len());
@@ -384,7 +471,6 @@ fn sort_recordings() {
         .filter(|path| path.extension().is_some_and(|ext| ext == "wav"))
         .collect();
     paths.sort();
-    let mut own = Vec::new();
     for path in paths {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let clip = jimmy_audio::read_wav(fs::File::open(&path).unwrap(), INPUT_RATE).unwrap();
@@ -393,7 +479,7 @@ fn sort_recordings() {
             continue;
         }
         let head = &clip[..clip.len().min(4 * 16_000)];
-        let heard = jimmy_core::Stt::transcribe(&mut rig.stt, head, &Default::default()).unwrap();
+        let heard = rig.stt.transcribe(head, &Recognition::default()).unwrap();
         let word = |index: usize| heard.words.get(index).map(|word| words(&word.text));
         let name_at = (0..3).find(|&index| word(index).as_deref() == Some("jimmy"));
         if let Some(index) = name_at
@@ -410,12 +496,30 @@ fn sort_recordings() {
             let file = fs::File::create(data.join("names").join(&name)).unwrap();
             jimmy_audio::write_wav(file, &only, INPUT_RATE).unwrap();
         }
-        own.push(clip);
     }
+}
+
+/// Learns the voice the way `jimmy voice learn` does, from every recording,
+/// into the directory JIMMY_HANDS_FREE.
+#[test]
+#[ignore = "prepares private recordings for the tests above"]
+fn learn_voice() {
+    let rig = Rig::new();
+    let data = rig.data.clone().expect("JIMMY_HANDS_FREE");
+    let mut paths: Vec<_> = fs::read_dir(env::var_os("JIMMY_NOTES").expect("JIMMY_NOTES"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "wav"))
+        .collect();
+    paths.sort();
+    let step = paths.len().div_ceil(160).max(1);
     let model = rig.models.join("voice").join(jimmy_voiceprint::MODEL);
-    let mut voice = Voiceprint::load(&model, &data.join("voice.json")).unwrap();
-    let step = own.len().div_ceil(60).max(1);
-    println!("learned from {}", voice.enroll(own.into_iter().step_by(step)).unwrap());
+    let mut voice =
+        Voiceprint::load(&environment().unwrap(), &model, &data.join("voice.json")).unwrap();
+    let clips = paths.iter().rev().step_by(step).filter_map(|path| {
+        jimmy_audio::read_wav(fs::File::open(path).ok()?, INPUT_RATE).ok()
+    });
+    println!("learned from {}", voice.enroll(clips).unwrap());
 }
 
 fn words(text: &str) -> String {

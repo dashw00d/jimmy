@@ -232,6 +232,45 @@ fn the_name_alone_interrupts_and_the_command_follows_it() {
 }
 
 #[test]
+fn a_word_to_get_attention_can_come_before_the_name() {
+    for call in [
+        "okay Jimmy, what's session five doing",
+        "no no Jimmy, what's session five doing",
+        "um well Jimmy, what's session five doing",
+        // What the recognizer makes of a quick "hey".
+        "and Jimmy, what's session five doing",
+    ] {
+        let mut words = Dictionary::new();
+        let audio = words.say(call);
+        let mut session = words.session(hands_free());
+        reply(&mut session, UPDATE);
+        session.push_audio(&audio);
+        session.push_audio(&quiet(1_100));
+        let heard = events(&mut session);
+        assert_eq!(ended(&heard), Some(EndReason::Cancelled), "{call}");
+        assert_eq!(finals(&heard), ["what's session five doing"], "{call}");
+    }
+}
+
+#[test]
+fn the_name_is_heard_after_jimmys_own_garbled_voice() {
+    let mut words = Dictionary::new();
+    // "wants your go-ahead", as a small speaker and the recognizer mangle it.
+    let echo = words.say("once dour cohead");
+    let call = words.say("Jimmy, what's session five doing");
+    let mut session = words.session(hands_free());
+    reply(&mut session, UPDATE);
+    session.push_audio(&echo);
+    session.push_audio(&quiet(700));
+    session.push_audio(&call);
+    session.push_audio(&quiet(1_100));
+    let heard = events(&mut session);
+    let notes = notes(&mut session);
+    assert_eq!(ended(&heard), Some(EndReason::Cancelled), "{heard:?} {notes:?}");
+    assert_eq!(finals(&heard), ["what's session five doing"]);
+}
+
+#[test]
 fn a_different_name_works_the_same_way() {
     let mut words = Dictionary::new();
     let jimmy = words.say("Jimmy, stand by");
@@ -273,6 +312,8 @@ fn talking_about_jimmy_is_not_talking_to_it() {
         "I asked Jimmy about that yesterday",
         "that was Jimmy talking again",
         "Jimmy's answer was wrong",
+        "they told me no Jimmy cannot do that",
+        "this is about cats and Jimmy the dog",
         "we should stop the server",
     ] {
         let mut words = Dictionary::new();

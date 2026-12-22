@@ -41,6 +41,10 @@ const MAX_UNVERIFIED_SECS: u32 = 120;
 /// it heard and starts over with the next sound.
 const WAKE_QUIET_MS: u32 = 900;
 /// Stretch of a turn that is checked for whose voice it is, and how often.
+/// Lead kept before a voice that is much louder than the sound before it.
+const LOUDER_LEAD_MS: u32 = 500;
+/// Time a call gets before sound in front of it may be dropped again.
+const LOUDER_AGAIN_MS: u32 = 1_500;
 const VOICE_WINDOW_MS: u32 = 3_000;
 const VOICE_STEP_MS: u32 = 2_000;
 const MAX_QUEUED_TEXT: usize = 64 * 1024;
@@ -227,6 +231,12 @@ struct Utterance {
     /// A missed call in this stretch of sound has been noted.
     noted: bool,
     voice: VoiceWatch,
+    /// How loud speech has been lately at its peaks, before any gain.
+    usual_level: f32,
+    /// Frames in a row far above `usual_level`.
+    louder_frames: u32,
+    /// `elapsed` when a louder voice last made the audio begin anew.
+    restarted: Option<usize>,
 }
 
 /// Follows whose voice an open turn holds.
@@ -276,7 +286,31 @@ impl Utterance {
             heard_since_pass: false,
             noted: false,
             voice: VoiceWatch::default(),
+            usual_level: 0.0,
+            louder_frames: 0,
+            restarted: None,
         }
+    }
+
+    /// Follows the level of voiced frames. True once a voice has come in that
+    /// is much louder than the sound so far.
+    fn louder_voice(&mut self, raw_rms: f32) -> bool {
+        if self.usual_level == 0.0 {
+            self.usual_level = raw_rms;
+        }
+        if raw_rms < 400.0 || raw_rms < self.usual_level * 3.0 {
+            let pace = if raw_rms > self.usual_level { 0.2 } else { 0.02 };
+            self.usual_level += (raw_rms - self.usual_level) * pace;
+            self.louder_frames = 0;
+            return false;
+        }
+        self.louder_frames += 1;
+        if self.louder_frames < 4 {
+            return false;
+        }
+        self.usual_level = raw_rms;
+        self.louder_frames = 0;
+        true
     }
 
     fn active_rms(&self) -> f32 {
@@ -1024,6 +1058,20 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         }
         utterance.audio.extend_from_slice(frame);
         utterance.elapsed += FRAME;
+        if utterance.wake_required
+            && voiced
+            && utterance.louder_voice(raw_rms)
+            && utterance
+                .restarted
+                .is_none_or(|at| utterance.elapsed >= at + samples(LOUDER_AGAIN_MS))
+        {
+            // Someone speaks up over a television or Jimmy's echo. Together
+            // the recognizer often makes out only one of them, or neither.
+            let lead = samples(LOUDER_LEAD_MS).min(utterance.audio.len());
+            utterance.audio.drain(..utterance.audio.len() - lead);
+            utterance.next_pass = utterance.elapsed + samples(350);
+            utterance.restarted = Some(utterance.elapsed);
+        }
         if active_speech {
             if utterance.bare_wake_pending
                 && utterance.audio.len() > utterance.wake_end_samples + samples(250)
@@ -2109,3 +2157,35 @@ fn normalized(word: &str) -> String {
         .collect()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Says after how many frames a louder voice was noticed.
+    fn noticed(levels: &[(f32, usize)]) -> Vec<usize> {
+        let mut utterance = Utterance::new(Vec::new(), true, 0);
+        let frames = levels.iter().flat_map(|&(level, count)| std::iter::repeat_n(level, count));
+        frames
+            .enumerate()
+            .filter_map(|(at, level)| utterance.louder_voice(level).then_some(at))
+            .collect()
+    }
+
+    #[test]
+    fn a_voice_above_the_background_is_noticed_once() {
+        // A television for two seconds, then someone in front of the microphone.
+        assert_eq!(noticed(&[(300.0, 100), (4_000.0, 50)]), [103]);
+    }
+
+    #[test]
+    fn the_ups_and_downs_of_one_voice_are_not_another_voice() {
+        let syllables = [(3_000.0, 8), (900.0, 5), (4_500.0, 7), (700.0, 6)];
+        assert!(noticed(&syllables.repeat(10)).is_empty());
+        // A name, a pause for breath and the question after it.
+        let call = [(6_300.0, 20), (1_000.0, 15), (7_000.0, 20), (16_000.0, 10)];
+        assert!(noticed(&call).is_empty());
+        // Nor is a crackle, or a whisper after silence.
+        assert!(noticed(&[(300.0, 50), (9_000.0, 2), (300.0, 50)]).is_empty());
+        assert!(noticed(&[(40.0, 50), (350.0, 50)]).is_empty());
+    }
+}

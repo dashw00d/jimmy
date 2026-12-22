@@ -32,8 +32,13 @@ pub fn load(models: Models, notes: PathBuf) -> Ready {
     rx
 }
 
+fn open(models: &Models, profile: &Path) -> Result<Voiceprint> {
+    let model = models.voice_match()?;
+    Voiceprint::load(&jimmy_parakeet::environment()?, &model, profile)
+}
+
 fn prepare(models: &Models, notes: &Path) -> Result<Voiceprint> {
-    let mut voice = Voiceprint::load(&models.voice_match()?, &profile_path(notes))?;
+    let mut voice = open(models, &profile_path(notes))?;
     if !voice.profile().ready() {
         match learn(&mut voice, notes) {
             Ok(count) => eprintln!("jimmy: learned your voice from {count} recordings"),
@@ -83,7 +88,7 @@ pub fn run(command: &VoiceCommand, models: &Models, notes: &Path) -> Result<()> 
             println!("Kept only on this computer: {}", path.display());
         }
         VoiceCommand::Learn => {
-            let mut voice = Voiceprint::load(&models.voice_match()?, &path)?;
+            let mut voice = open(models, &path)?;
             println!("Learned your voice from {} recordings.", learn(&mut voice, notes)?);
         }
         VoiceCommand::Forget => match fs::remove_file(&path) {

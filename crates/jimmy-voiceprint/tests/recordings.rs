@@ -32,7 +32,9 @@ fn the_user_is_told_apart_from_everyone_else() {
             .any(|prefix| !prefix.is_empty() && name(path).starts_with(prefix))
     });
     let profile = tempfile::tempdir().unwrap();
+    let environment = ort::init().build().unwrap();
     let mut voice = Voiceprint::load(
+        &environment,
         env::var("JIMMY_VOICE_MODEL").unwrap().as_ref(),
         &profile.path().join("voice.json"),
     )

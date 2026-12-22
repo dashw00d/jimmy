@@ -12,6 +12,7 @@ mod profile;
 use anyhow::{Context, Result, anyhow, ensure};
 use features::Features;
 use jimmy_core::{Speaker, VoiceMatch};
+pub use ort::environment::Environment;
 use ort::{session::Session, value::Tensor};
 pub use profile::Profile;
 use std::path::{Path, PathBuf};
@@ -46,11 +47,10 @@ pub struct Voiceprint {
 
 impl Voiceprint {
     /// Loads the model, and the voice learned so far from `path` if it exists.
-    pub fn load(model: &Path, path: &Path) -> Result<Self> {
-        let session = ort::init()
-            .with_name("jimmy-voiceprint")
-            .build()
-            .and_then(|environment| Session::builder(&environment))
+    /// `environment` is the one the whole process uses. ONNX Runtime refuses a
+    /// second one.
+    pub fn load(environment: &Environment, model: &Path, path: &Path) -> Result<Self> {
+        let session = Session::builder(environment)
             .and_then(|builder| Ok(builder.with_intra_threads(2)?))
             .and_then(|mut builder| builder.commit_from_file(model))
             .map_err(|error| anyhow!("load {}: {error}", model.display()))?;
