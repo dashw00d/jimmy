@@ -466,11 +466,17 @@ fn is_risk_word(w: &str) -> bool {
 /// A negator applies to the word at `at` when only list words, helpers and other
 /// risky words sit between them. "if it does not work, push" is not a refusal.
 fn is_negated(words: &[&str], at: usize) -> bool {
-    // "ask me before pushing", "check with Ryan before you deploy"
+    // "ask me before pushing", "check with Ryan before you deploy", "tell me
+    // before it deploys"
     if let Some(before) = words[..at].iter().rposition(|w| *w == "before")
         && let Some(ask) = words[..before]
             .iter()
-            .position(|w| matches!(*w, "ask" | "check" | "confirm" | "wait"))
+            .enumerate()
+            .position(|(i, w)| match *w {
+                "ask" | "check" | "confirm" | "wait" | "warn" | "notify" | "ping" | "know" => true,
+                "tell" | "show" => words.get(i + 1) == Some(&"me"),
+                _ => false,
+            })
         && !words[..ask].iter().any(|w| is_negator(w))
     {
         return true;
@@ -1751,6 +1757,33 @@ mod tests {
             action.kinds()
         );
         assert_eq!(TurnTrust::default(), TurnTrust::Ambient);
+    }
+
+    #[test]
+    fn asking_about_a_risk_or_to_hear_of_it_first_is_no_permission() {
+        for words in [
+            "tell me before it deploys",
+            "let me know before you push",
+            "show me the diff before you merge it",
+            "did session five push to main",
+            "what happens if we deploy",
+            "should we push",
+            "why did it push",
+            "make sure it doesn't delete anything",
+            "find out why the deploy failed",
+        ] {
+            let allowed = allowed_by(words, TurnTrust::Deliberate);
+            assert!(allowed.is_empty(), "{words}: {allowed:?}");
+        }
+        for (words, kind) in [
+            ("run the tests before you push it", Push),
+            ("tell session five to test it before it deploys to production", Deploy),
+            ("can you push it", Push),
+            ("when it's done deploy", Deploy),
+        ] {
+            let allowed = allowed_by(words, TurnTrust::Deliberate);
+            assert_eq!(allowed, BTreeSet::from([kind]), "{words}");
+        }
     }
 
     #[test]
