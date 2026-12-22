@@ -334,7 +334,7 @@ pub(crate) fn find_call(words: &[Word], listening: Listening) -> Option<Call> {
         }
         if let Some(name) = name.as_deref()
             && is_name(word, name)
-            && (fresh || led_in())
+            && (fresh || led_in() || talking && follows_echo(words, &heard, index, &spoken_tokens))
             && !echoes_name(&heard[index + 1..], name, &spoken_tokens)
         {
             return Some(Call::Name(
@@ -353,6 +353,29 @@ pub(crate) fn find_call(words: &[Word], listening: Listening) -> Option<Call> {
 
 /// Whether the word at `index` begins what a person said. Only fillers and
 /// Jimmy's own words may come before it, unless there was a clear pause.
+/// Where the words without a pause between them begin that lead up to `index`.
+fn burst_start(words: &[Word], index: usize) -> usize {
+    (1..index)
+        .rev()
+        .find(|&i| words[i].start - words[i - 1].end >= FRESH_START)
+        .unwrap_or(0)
+}
+
+/// Whether the words before `index` are mostly Jimmy's own. The recognizer
+/// garbles some of an echo, so not all of them need to match.
+fn follows_echo(
+    words: &[Word],
+    heard: &[String],
+    index: usize,
+    spoken_tokens: &HashSet<String>,
+) -> bool {
+    let before = heard[burst_start(words, index)..index].iter().filter(|word| !word.is_empty());
+    let (own, all) = before.fold((0, 0), |(own, all), word| {
+        (own + usize::from(word_matches_spoken(word, spoken_tokens)), all + 1)
+    });
+    all >= 3 && own * 3 >= all * 2
+}
+
 /// Whether the words begin with a request to stop.
 pub(crate) fn begins_with_stop(words: &[Word], wake_phrase: &str) -> bool {
     let name = wake_name(wake_phrase);
@@ -387,11 +410,7 @@ fn starts_afresh(
     if index == 0 || words[index].start - words[index - 1].end >= FRESH_START {
         return true;
     }
-    let burst = (1..index)
-        .rev()
-        .find(|&i| words[i].start - words[i - 1].end >= FRESH_START)
-        .unwrap_or(0);
-    heard[burst..index]
+    heard[burst_start(words, index)..index]
         .iter()
         .all(|word| word.is_empty() || is_filler(word) || word_matches_spoken(word, spoken_tokens))
 }
@@ -528,6 +547,31 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn the_name_right_behind_a_garbled_echo_is_a_call() {
+        let named = |words: &[&str]| {
+            let words: Vec<_> = words.iter().map(|&word| (50, word)).collect();
+            let call = find_call(
+                &heard(&words),
+                Listening {
+                    wake_phrase: "hey jimmy",
+                    spoken: "I'm connected to Plexa and ready.",
+                    talking: true,
+                    echoes: true,
+                    name_wakes: false,
+                },
+            );
+            matches!(call, Some(Call::Name(..)))
+        };
+        // "The" is what was left of "Plexa".
+        assert!(named(&["I'm", "connected", "to", "the", "Jimmy", "does", "it", "work"]));
+        assert!(!named(&["I", "asked", "my", "friend", "Jimmy", "does", "it", "work"]));
+        // An exact echo of any length may come first, but one that is half
+        // garbled has to be long enough to tell.
+        assert!(named(&["connected", "Jimmy", "does", "it"]));
+        assert!(!named(&["connected", "blue", "Jimmy", "does", "it"]));
     }
 
     #[test]
