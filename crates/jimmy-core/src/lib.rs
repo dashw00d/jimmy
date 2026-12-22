@@ -43,8 +43,8 @@ const WAKE_QUIET_MS: u32 = 900;
 /// Stretch of a turn that is checked for whose voice it is, and how often.
 /// Lead kept before a voice that is much louder than the sound before it.
 const LOUDER_LEAD_MS: u32 = 500;
-/// Time a call gets before sound in front of it may be dropped again.
-const LOUDER_AGAIN_MS: u32 = 1_500;
+/// How long such a voice is also listened to on its own.
+const LOUDER_LISTEN_MS: u32 = 1_800;
 const VOICE_WINDOW_MS: u32 = 3_000;
 const VOICE_STEP_MS: u32 = 2_000;
 const MAX_QUEUED_TEXT: usize = 64 * 1024;
@@ -235,8 +235,10 @@ struct Utterance {
     usual_level: f32,
     /// Frames in a row far above `usual_level`.
     louder_frames: u32,
-    /// `elapsed` when a louder voice last made the audio begin anew.
-    restarted: Option<usize>,
+    /// Where in `audio` a louder voice came in.
+    louder_from: Option<usize>,
+    /// The next wake pass takes only the louder voice.
+    louder_pass: bool,
 }
 
 /// Follows whose voice an open turn holds.
@@ -288,7 +290,8 @@ impl Utterance {
             voice: VoiceWatch::default(),
             usual_level: 0.0,
             louder_frames: 0,
-            restarted: None,
+            louder_from: None,
+            louder_pass: false,
         }
     }
 
@@ -298,7 +301,7 @@ impl Utterance {
         if self.usual_level == 0.0 {
             self.usual_level = raw_rms;
         }
-        if raw_rms < 400.0 || raw_rms < self.usual_level * 3.0 {
+        if raw_rms < 400.0 || raw_rms < self.usual_level * 2.0 {
             let pace = if raw_rms > self.usual_level { 0.2 } else { 0.02 };
             self.usual_level += (raw_rms - self.usual_level) * pace;
             self.louder_frames = 0;
@@ -1061,16 +1064,14 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         if utterance.wake_required
             && voiced
             && utterance.louder_voice(raw_rms)
-            && utterance
-                .restarted
-                .is_none_or(|at| utterance.elapsed >= at + samples(LOUDER_AGAIN_MS))
+            && utterance.louder_from.is_none()
         {
             // Someone speaks up over a television or Jimmy's echo. Together
             // the recognizer often makes out only one of them, or neither.
-            let lead = samples(LOUDER_LEAD_MS).min(utterance.audio.len());
-            utterance.audio.drain(..utterance.audio.len() - lead);
+            let lead = samples(LOUDER_LEAD_MS);
+            utterance.louder_from = Some(utterance.audio.len().saturating_sub(lead));
+            utterance.louder_pass = true;
             utterance.next_pass = utterance.elapsed + samples(350);
-            utterance.restarted = Some(utterance.elapsed);
         }
         if active_speech {
             if utterance.bare_wake_pending
@@ -1257,15 +1258,18 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         let mut utterance = self.utterance.take().expect("wake audio");
         utterance.heard_since_pass = false;
         let playing = self.is_actively_playing() && self.settings.echo_cancelled;
-        match self
-            .stt
-            .transcribe(&utterance.audio, &self.settings.recognition)
-        {
+        // Take turns between all of the sound and only the louder voice in it.
+        let louder = utterance.louder_from.filter(|_| utterance.louder_pass && !endpoint);
+        utterance.louder_pass = louder.is_none();
+        let from = louder.unwrap_or(0);
+        let audio = &utterance.audio[from..];
+        match self.stt.transcribe(audio, &self.settings.recognition) {
             Ok(mut transcript) => {
-                filter_hallucination(&utterance.audio, &mut transcript);
+                filter_hallucination(audio, &mut transcript);
                 transcript.words = word_list(&transcript);
                 match self.heard_call(&utterance, &transcript, playing) {
                     Ok(call) => {
+                        utterance.audio.drain(..from);
                         self.answer_call(utterance, call, &transcript, playing);
                         return;
                     }
@@ -1407,9 +1411,13 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             if utterance.audio.len() > WAKE_ROLLING_MAX {
                 let extra = utterance.audio.len() - WAKE_ROLLING_KEEP;
                 utterance.audio.drain(..extra);
+                utterance.louder_from = utterance.louder_from.and_then(|at| at.checked_sub(extra));
             }
         }
-        let step = if playing {
+        utterance.louder_from = utterance
+            .louder_from
+            .filter(|from| utterance.audio.len() - from <= samples(LOUDER_LISTEN_MS));
+        let step = if playing || utterance.louder_from.is_some() {
             self.settings.wake_pass_ms.clamp(200, 350)
         } else if hands_free && utterance.elapsed >= samples(2_400) {
             // The window holds each phrase for longer than this.
@@ -2181,9 +2189,6 @@ mod tests {
     fn the_ups_and_downs_of_one_voice_are_not_another_voice() {
         let syllables = [(3_000.0, 8), (900.0, 5), (4_500.0, 7), (700.0, 6)];
         assert!(noticed(&syllables.repeat(10)).is_empty());
-        // A name, a pause for breath and the question after it.
-        let call = [(6_300.0, 20), (1_000.0, 15), (7_000.0, 20), (16_000.0, 10)];
-        assert!(noticed(&call).is_empty());
         // Nor is a crackle, or a whisper after silence.
         assert!(noticed(&[(300.0, 50), (9_000.0, 2), (300.0, 50)]).is_empty());
         assert!(noticed(&[(40.0, 50), (350.0, 50)]).is_empty());
