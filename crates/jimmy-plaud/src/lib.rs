@@ -5,6 +5,7 @@ pub mod dual_agent;
 pub mod meeting;
 pub mod operator;
 pub mod plexa;
+pub mod risk;
 pub mod router;
 pub mod unresolved;
 pub mod vault;
@@ -40,6 +41,7 @@ pub use plexa::{
     format_filtered_session_index, format_filtered_session_index_now, format_session_index,
     interrupt_and_send_with_retry,
 };
+pub use risk::{RiskAssessment, RiskHit, RiskKind};
 pub use router::{
     AgyRouter, DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_ROUTER_MODEL, PlaudConfig, PlaudEngine,
     RouterAction, RouterBackend, RouterCandidate, RouterDecision, TurnOutcome,
