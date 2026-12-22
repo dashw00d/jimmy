@@ -936,7 +936,7 @@ pub const DEFAULT_INTERRUPT_WAIT: Duration = Duration::from_millis(3_500);
 /// optionally clears older queued notes, sends `message`, and waits a few
 /// seconds to see whether the session took it. The report says what happened,
 /// including when it didn't.
-pub fn interrupt_and_send_with_retry<P: PlexaClient>(
+pub fn interrupt_and_send_with_retry<P: PlexaClient + ?Sized>(
     plexa: &P,
     session: u32,
     project_hint: Option<&str>,
@@ -959,7 +959,7 @@ pub fn interrupt_and_send_with_retry<P: PlexaClient>(
 
 /// Like [`interrupt_and_send_with_retry`], and hands back the message on its way
 /// so the caller can keep following it.
-pub fn interrupt_and_dispatch<P: PlexaClient>(
+pub fn interrupt_and_dispatch<P: PlexaClient + ?Sized>(
     plexa: &P,
     session: u32,
     project_hint: Option<&str>,

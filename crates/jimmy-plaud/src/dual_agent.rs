@@ -24,6 +24,7 @@ use crate::{
         interrupt_and_dispatch,
     },
     prompt::PendingPrompt,
+    risk::{self, RiskKind, TurnTrust},
     unresolved::{OpenKind, UnresolvedTracker, looks_like_waiting_for_approval},
     vault::{NoteRecord, NoteStatus, Vault},
 };
@@ -31,7 +32,7 @@ use anyhow::Result;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeSet, HashSet, VecDeque},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -247,13 +248,17 @@ pub struct QueuedTaskSpec {
     pub report_back: bool,
     #[serde(default)]
     pub replace_queued: bool,
+    #[serde(default)]
+    pub option: Option<u32>,
+    #[serde(default)]
+    pub text: Option<String>,
 }
 
 fn default_action() -> String {
     "interrupt_send".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionTask {
     pub id: String,
     pub note_id: String,
@@ -265,6 +270,26 @@ pub struct ActionTask {
     pub report_back: bool,
     #[serde(default)]
     pub replace_queued: bool,
+    /// For `answer`: the option number and text to answer with, when known.
+    #[serde(default)]
+    pub option: Option<u32>,
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Whether the user was clearly talking to Jimmy.
+    #[serde(default)]
+    pub trust: TurnTrust,
+    /// Risks the user approved for this task after being asked.
+    #[serde(default)]
+    pub approved_risks: BTreeSet<RiskKind>,
+}
+
+impl ActionTask {
+    /// What this task may do without asking first.
+    pub fn allowed_risks(&self) -> BTreeSet<RiskKind> {
+        let mut allowed = risk::allowed_by(&self.raw_transcript, self.trust);
+        allowed.extend(&self.approved_risks);
+        allowed
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1089,10 +1114,24 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
 
     /// Runs the fast Person-Facing Voice Agent (zero tool calls) to converse
     /// with Ryan and immediately enqueue any executable tasks onto Action Jimmy.
+    ///
+    /// Treats the turn as [`TurnTrust::Ambient`], so it can't authorize anything
+    /// risky. Use [`Self::handle_utterance_with`] when it is known that the user
+    /// called Jimmy.
     pub fn handle_utterance(
         &mut self,
         pcm: Option<&[i16]>,
         transcript: &str,
+        cancel: &AtomicBool,
+    ) -> Result<VoiceTurnOutcome> {
+        self.handle_utterance_with(pcm, transcript, TurnTrust::default(), cancel)
+    }
+
+    pub fn handle_utterance_with(
+        &mut self,
+        pcm: Option<&[i16]>,
+        transcript: &str,
+        trust: TurnTrust,
         cancel: &AtomicBool,
     ) -> Result<VoiceTurnOutcome> {
         let started = Instant::now();
@@ -1257,6 +1296,10 @@ impl<P: PlexaClient, V: OperatorBackend> DualAgentOperator<P, V> {
                     raw_transcript: transcript.to_owned(),
                     report_back: spec.report_back,
                     replace_queued: spec.replace_queued,
+                    option: spec.option,
+                    text: spec.text,
+                    trust,
+                    approved_risks: BTreeSet::new(),
                 };
                 let mut entry = ActionLogEntry::new_user_request(&note.id, &task.instruction);
                 entry.id = task_id;
@@ -2075,8 +2118,7 @@ mod tests {
             project: None,
             instruction: "Send update to 99".into(),
             raw_transcript: "send to closed session 99".into(),
-            report_back: false,
-            replace_queued: false,
+            ..ActionTask::default()
         });
         worker.enqueue(ActionTask {
             id: n2.id.clone(),
@@ -2086,8 +2128,7 @@ mod tests {
             project: Some("oathproof".into()),
             instruction: "Send weapon matrix".into(),
             raw_transcript: "send weapon matrix to oathproof".into(),
-            report_back: false,
-            replace_queued: false,
+            ..ActionTask::default()
         });
 
         let r1 = rx.recv_timeout(Duration::from_secs(3)).unwrap();

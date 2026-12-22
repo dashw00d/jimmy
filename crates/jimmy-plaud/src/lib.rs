@@ -1,5 +1,6 @@
 //! Local Plaud voice-note vault, multi-backend voice operator, and smart router for Jimmy.
 pub mod action_log;
+pub mod approvals;
 pub mod backends;
 pub mod delivery;
 pub mod dual_agent;
@@ -17,6 +18,10 @@ pub mod vault;
 pub mod watchdog;
 
 pub use action_log::{ActionKind, ActionLog, ActionLogEntry, ActionStatus};
+pub use approvals::{
+    ApprovalOrigin, ApprovalOutcome, ApprovalState, ApprovalStore, HeldAction, PendingApproval,
+    VoiceApproval,
+};
 pub use backends::{
     BackendKind, BackendRole, BackendSpec, ClaudeOperatorBackend, CodexOperatorBackend,
     DetectedBackend, DetectedEnvironment, MissingCliBackend, OpenCodeOperatorBackend,
@@ -51,7 +56,7 @@ pub use plexa::{
     interrupt_and_dispatch, interrupt_and_send_with_retry, live_window_hours,
 };
 pub use prompt::{PendingPrompt, PromptDetails, PromptOption, PromptQuestion};
-pub use risk::{RiskAssessment, RiskHit, RiskKind};
+pub use risk::{RiskAssessment, RiskHit, RiskKind, TurnTrust};
 pub use router::{
     AgyRouter, DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_ROUTER_MODEL, PlaudConfig, PlaudEngine,
     RouterAction, RouterBackend, RouterCandidate, RouterDecision, TurnOutcome,

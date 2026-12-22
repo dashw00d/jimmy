@@ -60,6 +60,28 @@ impl RiskKind {
     }
 }
 
+/// How sure it is that the user was talking to Jimmy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnTrust {
+    /// The user called Jimmy (wake phrase, name, push-to-talk), typed, or
+    /// clicked.
+    Deliberate,
+    /// Speech picked up in an open follow-up window, which may be the TV, a
+    /// phone call or Jimmy's own voice. Also the answer when nobody knows.
+    #[default]
+    Ambient,
+}
+
+/// The risks a turn may go ahead with unasked. Only a deliberate turn that names
+/// the risk allows any.
+pub fn allowed_by(user_words: &str, trust: TurnTrust) -> BTreeSet<RiskKind> {
+    match trust {
+        TurnTrust::Deliberate => named_in(user_words),
+        TurnTrust::Ambient => BTreeSet::new(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RiskHit {
     pub kind: RiskKind,
@@ -122,14 +144,9 @@ pub fn named_in(user_words: &str) -> BTreeSet<RiskKind> {
     scan(user_words, true).kinds()
 }
 
-/// The risks in `assessment` that `user_words` did not ask for. Empty means the
-/// action may go ahead without asking.
-pub fn uncovered(assessment: &RiskAssessment, user_words: &str) -> BTreeSet<RiskKind> {
-    uncovered_by(assessment, &named_in(user_words))
-}
-
-/// Like [`uncovered`], for risks already known to be allowed.
-pub fn uncovered_by(
+/// The risks in `assessment` that aren't `allowed`. Empty means the action may
+/// go ahead without asking.
+pub fn uncovered(
     assessment: &RiskAssessment,
     allowed: &BTreeSet<RiskKind>,
 ) -> BTreeSet<RiskKind> {
@@ -260,7 +277,7 @@ fn scan(text: &str, user_words: bool) -> RiskAssessment {
         }
     };
     for clause in clauses(text) {
-        if user_words && !is_request(&clause) {
+        if user_words && !is_request(&clause) || clause.question && asks_about_past(&clause) {
             continue;
         }
         let words: Vec<&str> = clause.words.iter().map(String::as_str).collect();
@@ -374,6 +391,15 @@ fn clauses(text: &str) -> Vec<Clause> {
     end_clause(&mut clause, &mut sentence);
     end_sentence(&mut sentence, false, &mut out);
     out
+}
+
+/// "Did you push that?" wants an answer, not a push. "Did you want me to push?"
+/// is an offer.
+fn asks_about_past(clause: &Clause) -> bool {
+    let w: Vec<&str> = clause.words.iter().map(String::as_str).collect();
+    w.first().is_some_and(|x| {
+        matches!(*x, "did" | "didn't" | "has" | "hasn't" | "have" | "had" | "was" | "were" | "why" | "when" | "who")
+    }) && !w.iter().any(|x| matches!(*x, "want" | "me" | "should" | "not"))
 }
 
 /// True when a clause from the user asks for something, rather than asking
@@ -1618,6 +1644,7 @@ mod tests {
             "publish an event when the door opens",
             "check why the last deploy failed",
             "ask session 54 to keep going with the lighting pass",
+            "did you push that and deploy it?",
             "restart the dev server",
             "Hey, why did you stop here? Finish the remaining steps and verify builds and tests pass.",
         ] {
@@ -1643,6 +1670,8 @@ mod tests {
             "if it does not work push it anyway",
             "don't wait, push it",
             "do not ask before pushing",
+            "did you want me to push it?",
+            "is it ok to push to main?",
         ] {
             assert!(assess(text).is_risky(), "{text}");
         }
@@ -1708,18 +1737,34 @@ mod tests {
         }
     }
 
+    fn missing(assessment: &RiskAssessment, words: &str) -> BTreeSet<RiskKind> {
+        uncovered(assessment, &allowed_by(words, TurnTrust::Deliberate))
+    }
+
+    #[test]
+    fn speech_that_may_not_be_for_jimmy_allows_nothing() {
+        let action = assess("push to main and deploy");
+        let words = "tell 30 to push to main and deploy";
+        assert!(missing(&action, words).is_empty());
+        assert_eq!(
+            uncovered(&action, &allowed_by(words, TurnTrust::Ambient)),
+            action.kinds()
+        );
+        assert_eq!(TurnTrust::default(), TurnTrust::Ambient);
+    }
+
     #[test]
     fn only_the_users_own_request_covers_a_risk() {
         let action = assess("Yes, go ahead: push to main and deploy.");
         // The 02:06 incident: a phantom sentence that asked for nothing.
         assert_eq!(
-            uncovered(&action, "I execute crashing session."),
+            missing(&action, "I execute crashing session."),
             BTreeSet::from([Push, Deploy])
         );
-        assert_eq!(uncovered(&action, "yeah go ahead"), BTreeSet::from([Push, Deploy]));
-        assert_eq!(uncovered(&action, "tell 30 to push to main"), BTreeSet::from([Deploy]));
-        assert!(uncovered(&action, "tell 30 to push to main and deploy").is_empty());
-        assert!(uncovered(&action, "Jimmy, can you have it push and deploy?").is_empty());
+        assert_eq!(missing(&action, "yeah go ahead"), BTreeSet::from([Push, Deploy]));
+        assert_eq!(missing(&action, "tell 30 to push to main"), BTreeSet::from([Deploy]));
+        assert!(missing(&action, "tell 30 to push to main and deploy").is_empty());
+        assert!(missing(&action, "Jimmy, can you have it push and deploy?").is_empty());
         for words in [
             "did you push that and deploy it?",
             "don't push or deploy",
@@ -1727,12 +1772,12 @@ mod tests {
             "should we push to main and deploy",
             "push the walls back and deploy the shield",
         ] {
-            assert_eq!(uncovered(&action, words), BTreeSet::from([Push, Deploy]), "{words}");
+            assert_eq!(missing(&action, words), BTreeSet::from([Push, Deploy]), "{words}");
         }
         // A plain push does not cover rewriting the branch, but the reverse holds.
         let force = assess("force push the branch");
-        assert_eq!(uncovered(&force, "push the branch"), BTreeSet::from([ForcePush]));
-        assert!(uncovered(&assess("push the branch"), "force push it").is_empty());
+        assert_eq!(missing(&force, "push the branch"), BTreeSet::from([ForcePush]));
+        assert!(missing(&assess("push the branch"), "force push it").is_empty());
     }
 
     #[test]
