@@ -28,6 +28,7 @@ pub enum TrayActivity {
 /// - **Red Slash:** Mic Muted
 ///
 /// Recognizable white-on-pill mini-glyphs show live activity without mystery dots:
+/// - Top-Left `●` (crimson): recording dual-track meeting (mic + system audio)
 /// - Top-Right `|‖|` (green): actively hearing / transcribing your voice
 /// - Top-Right `•••` (amber): Voice Jimmy thinking
 /// - Top-Right `))` (blue): Jimmy speaking aloud
@@ -42,13 +43,16 @@ pub struct TrayStatusFlags {
     pub action_acting: bool,
     pub speaking: bool,
     pub follow_up: bool,
+    pub meeting_recording: bool,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub enum TrayCommand {
     SetMicMuted(bool),
+    ToggleMeetingRecording,
     SetUpdatesMuted(bool),
+    SetAutoPilot(bool),
     SetTtsMuted(bool),
     SetCueEnabled(bool),
     SetKeepAwake(bool),
@@ -75,6 +79,7 @@ pub struct TrayState {
     pub flags: TrayStatusFlags,
     pub mic_muted: bool,
     pub updates_muted: bool,
+    pub auto_pilot: bool,
     pub tts_muted: bool,
     pub cue_enabled: bool,
     pub keep_awake: bool,
@@ -146,7 +151,11 @@ pub(crate) fn can_talk_now(state: &TrayState) -> bool {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn describe_concurrent_states(state: &TrayState) -> String {
     if state.mic_muted {
-        return "Mic Muted".into();
+        return if state.flags.meeting_recording {
+            "Mic Muted · REC Meeting".into()
+        } else {
+            "Mic Muted".into()
+        };
     }
     let f = state.flags;
     let hearing = f.transcribing;
@@ -157,6 +166,9 @@ pub(crate) fn describe_concurrent_states(state: &TrayState) -> String {
     let action_acting = f.action_acting || state.queued_tasks > 0;
 
     let mut parts: Vec<String> = Vec::new();
+    if f.meeting_recording {
+        parts.push("REC Meeting".into());
+    }
     if voice_thinking {
         parts.push("Thinking...".into());
     } else if speaking {
@@ -399,6 +411,19 @@ pub(crate) fn compose_argb_icon(size: usize, state: &TrayState) -> Vec<u8> {
         );
     }
 
+    // Top-Left tally badge: Crimson `●` ONLY while recording a dual-track meeting
+    if f.meeting_recording {
+        draw_glyph_badge(
+            &mut buf,
+            size,
+            bot_margin,
+            bot_margin,
+            bot_rad,
+            (220, 38, 38),
+            BadgeGlyph::RecDot,
+        );
+    }
+
     buf
 }
 
@@ -410,6 +435,7 @@ enum BadgeGlyph {
     SpeakerWaves, // `))`  — Jimmy speaking
     ActionArrow,  // `»`   — Action Jimmy running background task
     Exclamation,  // `!`   — paused speech or unresolved go-ahead waiting
+    RecDot,       // `●`   — recording dual-track meeting
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -476,6 +502,10 @@ fn draw_glyph_badge(
                         let dot = nx * nx + (ny - 0.48).powi(2) <= 0.19 * 0.19;
                         stem || dot
                     }
+                    BadgeGlyph::RecDot => {
+                        // Crisp white inner tally dot (`●`) centered in the vivid crimson badge
+                        nx * nx + ny * ny <= 0.42 * 0.42
+                    }
                 };
                 if is_white {
                     (255u8, 255u8, 255u8, 255u8)
@@ -514,9 +544,10 @@ fn blend_argb(dst: &mut [u8], sa: u8, sr: u8, sg: u8, sb: u8) {
 
 #[cfg(target_os = "linux")]
 const STALE_OPTIONS: &[(&str, u64)] = &[
+    ("Last 1 Hour", 1),
+    ("Last 2 Hours (Default)", 2),
     ("Last 6 Hours", 6),
     ("Last 24 Hours", 24),
-    ("Last 72 Hours", 72),
     ("Show All Open Sessions", 0),
 ];
 
@@ -671,6 +702,7 @@ mod imp {
                 || f.action_acting
                 || f.speaking
                 || f.follow_up
+                || f.meeting_recording
                 || self.state.queued_tasks > 0
                 || !matches!(self.state.activity, TrayActivity::Listening)
             {
@@ -728,8 +760,11 @@ mod imp {
             };
             let mut desc = if self.state.plexa_enabled {
                 format!(
-                    "{mode_str} · {backend_label} ({model_disp}) · Plexa: {} sessions · Updates: {} · Keep Awake: {}",
-                    self.state.sessions_count, updates, awake
+                    "{mode_str} · {backend_label} ({model_disp}) · Plexa: {} sessions · Updates: {} · Auto-Pilot: {} · Keep Awake: {}",
+                    self.state.sessions_count,
+                    updates,
+                    if self.state.auto_pilot { "ON" } else { "OFF" },
+                    awake
                 )
             } else {
                 format!(
@@ -854,6 +889,12 @@ mod imp {
                             ..Default::default()
                         }
                         .into(),
+                        StandardItem {
+                            label: "Red Top-Left (●) — Recording meeting (mic + system audio)".into(),
+                            enabled: false,
+                            ..Default::default()
+                        }
+                        .into(),
                     ],
                     ..Default::default()
                 }
@@ -890,7 +931,40 @@ mod imp {
                 }
                 .into(),
             );
+            let meeting_rec = self.state.flags.meeting_recording;
+            items.push(
+                StandardItem {
+                    label: if meeting_rec {
+                        "Stop Meeting Recording & Summarize".into()
+                    } else {
+                        "Start Meeting Recording (Mic + System)".into()
+                    },
+                    icon_name: if meeting_rec {
+                        "media-playback-stop".into()
+                    } else {
+                        "media-record".into()
+                    },
+                    activate: Box::new(|this: &mut Self| {
+                        this.emit(TrayCommand::ToggleMeetingRecording);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
             if self.state.plexa_enabled {
+                items.push(
+                    CheckmarkItem {
+                        label: "Auto-Pilot (Keep Models Working)".into(),
+                        checked: self.state.auto_pilot,
+                        activate: Box::new(|this: &mut Self| {
+                            let next = !this.state.auto_pilot;
+                            this.state.auto_pilot = next;
+                            this.emit(TrayCommand::SetAutoPilot(next));
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
                 items.push(
                     CheckmarkItem {
                         label: "Mute Auto-Updates".into(),
@@ -1353,6 +1427,7 @@ mod imp {
                 flags: TrayStatusFlags::default(),
                 mic_muted: false,
                 updates_muted: false,
+                auto_pilot: true,
                 tts_muted: false,
                 cue_enabled: true,
                 keep_awake: true,
@@ -1403,7 +1478,7 @@ mod imp {
             );
             assert!(describe_concurrent_states(&talk_now).contains("TALK NOW"));
 
-            // Hearing voice + background Action Jimmy + paused/unresolved waiting:
+            // Hearing voice + background Action Jimmy + paused/unresolved waiting + meeting REC:
             let mut multi = sample_state();
             multi.flags = TrayStatusFlags {
                 turn_open: true,
@@ -1413,6 +1488,7 @@ mod imp {
                 interrupted: true,
                 speaking: false,
                 follow_up: false,
+                meeting_recording: true,
             };
             multi.queued_tasks = 2;
             multi.unresolved_count = 1;
@@ -1422,6 +1498,7 @@ mod imp {
             assert_eq!(multi64.len(), 64 * 64 * 4);
             assert_ne!(multi64, talk64, "voice bars & corner badges must visibly change icon");
             let desc = describe_concurrent_states(&multi);
+            assert!(desc.contains("REC Meeting"), "{desc}");
             assert!(desc.contains("TALK NOW"), "{desc}");
             assert!(desc.contains("Hearing your voice"), "{desc}");
             assert!(desc.contains("Action Jimmy (2)"), "{desc}");
@@ -1487,6 +1564,8 @@ mod imp {
     const ID_QUIT: usize = 1009;
     const ID_CUE: usize = 1010;
     const ID_DISMISS_UNRESOLVED: usize = 1011;
+    const ID_MEETING_REC: usize = 1012;
+    const ID_AUTO_PILOT: usize = 1013;
     const ID_BACKEND_BASE: usize = 2000;
     const ID_MODEL_BASE: usize = 3000;
 
@@ -1857,7 +1936,27 @@ mod imp {
                 mute_w.as_ptr(),
             );
 
+            let meeting_label = if state.flags.meeting_recording {
+                "Stop Meeting Recording & Summarize"
+            } else {
+                "Start Meeting Recording (Mic + System)"
+            };
+            let meeting_w = wide_null(meeting_label);
+            AppendMenuW(
+                menu,
+                MF_STRING | if state.flags.meeting_recording { MF_CHECKED } else { 0 },
+                ID_MEETING_REC,
+                meeting_w.as_ptr(),
+            );
+
             if state.plexa_enabled {
+                let ap_w = wide_null("Auto-Pilot (Keep Models Working)");
+                AppendMenuW(
+                    menu,
+                    MF_STRING | if state.auto_pilot { MF_CHECKED } else { 0 },
+                    ID_AUTO_PILOT,
+                    ap_w.as_ptr(),
+                );
                 let upd_mute_w = wide_null("Mute Auto-Updates");
                 AppendMenuW(
                     menu,
@@ -1995,6 +2094,16 @@ mod imp {
                     shared.mic_muted_flag.store(next, Ordering::Release);
                     let _ = shared.tx.send(TrayCommand::SetMicMuted(next));
                     refresh_icon(hwnd, shared, false);
+                }
+                ID_MEETING_REC => {
+                    let _ = shared.tx.send(TrayCommand::ToggleMeetingRecording);
+                }
+                ID_AUTO_PILOT => {
+                    let next = !state.auto_pilot;
+                    if let Ok(mut g) = shared.state.lock() {
+                        g.auto_pilot = next;
+                    }
+                    let _ = shared.tx.send(TrayCommand::SetAutoPilot(next));
                 }
                 ID_UPDATES_MUTE => {
                     let next = !state.updates_muted;

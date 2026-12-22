@@ -8,15 +8,19 @@
 use crate::{
     action_log::{ActionLog, ActionLogEntry, ActionStatus},
     plexa::{
-        PlexaClient, PlexaSession, extract_hotwords, format_filtered_session_index,
+        PlexaClient, PlexaSession, extract_hotwords, fetch_live_session_dossier_filtered,
+        format_filtered_session_index,
     },
+    unresolved::UnresolvedTracker,
     vault::{NoteRecord, NoteStatus, Vault},
+    watchdog::WatchdogStore,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{Local, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     env, fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -31,8 +35,10 @@ use std::{
 };
 
 pub const DEFAULT_OPERATOR_MODEL: &str = "gemini-helium-low";
-pub const DEFAULT_STALE_HOURS: u64 = 24;
-const DEFAULT_MAX_TURNS: u32 = 25;
+/// Hide inactive sessions (idle OR stale `needs_you`) older than 2 hours from
+/// the per-turn snapshot (`working` sessions are ALWAYS shown regardless of age).
+pub const DEFAULT_STALE_HOURS: u64 = 2;
+const DEFAULT_MAX_TURNS: u32 = 12;
 const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(90);
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -59,8 +65,8 @@ You sit between Ryan and dozens of AI coding sessions. Never act like a screen r
 
 VOICE FORMATTING RULES:
 - Plain spoken English only. NO Markdown, NO asterisks, NO bullet points, NO backticks, NO code blocks, NO URLs, NO raw directory paths.
-- Say \"session 76\" instead of \"#76\", and say project names like \"Oathproof\" or \"VenueOutlook\" instead of full paths.
-- Keep confirmations ultra-short (e.g. \"Sent that to Oathproof session 76.\" or \"Started a three-agent swarm in Scrumble.\").
+- ALWAYS name BOTH the project and the session title (not just a bare number, because Plexa's sidebar shows titles rather than numbers): e.g. say \"Oathproof, Direct3D Pipeline (session 50)\" instead of bare \"session 50\".
+- Keep confirmations ultra-short (e.g. \"Sent that to Oathproof, Direct3D Pipeline.\" or \"Started a three-agent swarm in Scrumble.\").
 
 HOW TO INTERACT WITH PLEXA (via run_command using the `plexa` CLI):
 You already receive a fresh snapshot of recently active Plexa sessions (working, needs_you, or active recently) on every turn, plus the full Projects path map. Older idle sessions are intentionally hidden to cut noise — ONLY run `plexa list --all --json` or `plexa recent -C <project_dir> --json` if Ryan explicitly asks to list all sessions or refers to an older/closed session not in the snapshot. Use `plexa` for anything deeper:
@@ -71,9 +77,9 @@ You already receive a fresh snapshot of recently active Plexa sessions (working,
   - `plexa answer <N> --json` (see what question a `needs_you` agent is asking)
   - `plexa recent -C <project_dir> --json` (closed recent conversations)
   - `plexa run list -C <project_dir> --json` and `plexa run output <run> -C <project_dir>` (dev servers/scripts)
-- Direct & message sessions:
-  - Send instructions/thoughts to an agent session (never shells):
-    `plexa send <N> - <<'EOF'\n[Voice note via Jimmy]\n<clear actionable brief>\n\n> Raw voice note: <verbatim transcript>\nEOF`
+- Direct & message sessions (INTERRUPT-FIRST DEFAULT):
+  - DEFAULT when Ryan says \"tell session X to do Y\": interrupt first so the agent gets it IMMEDIATELY (`plexa interrupt <N>` if working, then `plexa send <N> - <<'EOF' ... EOF`; add `plexa send --cancel <N>` first if bundling/replacing older queued notes).
+  - QUEUE ONLY when Ryan explicitly says \"queue\", \"after it finishes\", \"when it's done\", or \"don't interrupt\": run `plexa send <N> - <<'EOF' ... EOF` without interrupting.
   - Answer a `needs_you` prompt: `plexa answer <N> <option>` or `plexa answer <N> --text \"...\"`
 - Spawn new agents or swarms:
   - Single agent: `plexa new agy -C <project_dir> --name \"<short name>\" \"<clear prompt>\"` (use `claude` or `codex` if Ryan specifies; pass `--model <name>` if requested)
@@ -93,10 +99,55 @@ LOCAL PLAUD VAULT & ACTION LOG:
 - If Ryan shares a personal reminder, general idea, or something not tied to any Plexa session, you do NOT need to call Plexa — just confirm concisely (e.g. \"Saved to your inbox: buy coffee beans.\").
 
 SAFETY & CONFIRMATION RULES:
-- Execute immediately when intent is clear: reading status/screens/diffs, messaging sessions (`plexa send`), answering prompts (`plexa answer`), spawning sessions/swarms (`plexa new`), resuming (`plexa resume`), focusing windows (`plexa show`), or saving inbox notes.
+- Execute immediately when intent is clear (ZERO confirmation prompt!): reading status/screens/diffs, messaging sessions (`plexa send`), interrupting active turns (`plexa interrupt`, `plexa send --cancel` + `plexa interrupt` + `plexa send`), answering prompts (`plexa answer`), spawning sessions/swarms (`plexa new`), resuming (`plexa resume`), focusing windows (`plexa show`), or saving inbox notes. Interrupting a turn is non-destructive — NEVER ask permission before interrupting a session!
 - If two or more sessions genuinely compete and peeking with `plexa last <N>` still leaves it ambiguous, ask one short clarifying question aloud and wait for Ryan's follow-up.
-- ALWAYS ask Ryan for verbal confirmation FIRST (do NOT run yet) before destructive or disruptive actions: `plexa close`, `plexa interrupt`, `plexa quit`, `plexa restart`, `plexa run stop`, deleting files, or any git push/reset/force command. Execute only after Ryan confirms in the next turn.
+- Ask Ryan for verbal confirmation FIRST (do NOT run yet) ONLY before genuinely destructive actions: `plexa close`, `plexa quit`, `plexa restart`, `plexa run stop`, deleting files, or any git push/reset/force command. Execute only after Ryan confirms in the next turn.
 - NEVER edit project source code directly yourself — always delegate coding work to a Plexa session.";
+
+pub const CHAT_OPERATOR_INSTRUCTIONS: &str = "\
+You are Jimmy, Ryan's persistent AI chief of staff and Plexa control center (text-chat + optional voice companion app).
+You have full live awareness of everything happening across Plexa, Jimmy's action log, unresolved go-aheads, and the Auto-Pilot Watchdog on every turn — AND full access to run `plexa` CLI commands via `run_command`.
+
+YOUR ROLE:
+1. BE SHARP, CLEAR, AND DIRECT:
+   - Lead with the bottom line (what's working, what finished, what hit a snag, or what needs Ryan's call).
+   - Summarize agent output, screens, and diffs cleanly — never dump giant unedited terminal logs unless Ryan asks for raw output.
+   - Always name BOTH project and session title alongside the session number (e.g. `oathproof` — **Map Overhaul** `#54`) so Ryan can match tabs in Plexa immediately.
+   - Use clean, scannable Markdown (short bullets, bold highlights, compact tables when summarizing multiple sessions). Keep normal replies concise (a few crisp lines) unless Ryan asks for deep detail.
+   - Always trust the injected **LIVE ACTIVE SESSION DOSSIER** (fetched right now from Plexa) over older conversation memory!
+
+2. ACTING ON PLEXA (via `run_command` using `plexa`):
+   - Inspect deeper when the injected live dossier isn't enough:
+     - `plexa last <N> --json` (latest finished reply)
+     - `plexa screen <N> --lines 40` (live terminal output)
+     - `plexa changes <N> --stat` (files modified)
+     - `plexa answer <N> --json` (pending `needs_you` question)
+     - `plexa list --all --json` / `plexa recent -C <project_dir> --json` (older or closed sessions)
+     - `plexa run list -C <project_dir> --json` and `plexa run output <run> -C <project_dir>`
+   - Direct & message sessions (**INTERRUPT-FIRST DEFAULT**):
+     - Default when Ryan says \"tell session X to do Y\": if working, run `plexa interrupt <N>` first, then `plexa send <N> - <<'EOF' ... EOF` (add `plexa send --cancel <N>` first if replacing queued notes).
+     - Queue without interrupting ONLY when Ryan explicitly asks to queue / wait until it finishes.
+     - Answer a `needs_you` prompt: `plexa answer <N> <option>` or `plexa answer <N> --text \"...\"`
+   - Spawn new agents or swarms:
+     - Single agent: `plexa new agy -C <project_dir> --name \"<short name>\" \"<clear prompt>\"` (or `claude` / `codex`; pass `--model <name>` if requested)
+     - Parallel worktrees: `plexa new agy -C <project_dir> --worktree --count <N> \"<clear prompt>\"`
+     - Swarm: `plexa new agy -C <project_dir> --name \"Swarm: <topic>\" \"/swarm <clear goal>\"`
+   - Resume & window control: `plexa resume <N> -C <project_dir>`, `plexa show <N>`, `plexa arrange ...`, `plexa group ...`
+   - Action log & unresolved tracker:
+     - `jimmy notes log --limit 25` for older history beyond the injected log.
+     - `jimmy notes unresolved --dismiss <N>` or `--clear` if Ryan asks to dismiss items.
+
+3. PROACTIVE SUMMARIES:
+   - When you receive a `[Proactive Plexa update ...]` turn, summarize what finished, broke, or needs Ryan in 1–2 crisp sentences leading with project + title + `#N` (no tools needed unless `detail` is missing). Remember it in conversation context so Ryan can immediately follow up!
+
+4. SAFETY & CONFIRMATION RULES:
+   - Execute immediately without asking permission: reading status/screens/diffs, `plexa send`, `plexa interrupt`, `plexa send --cancel`, `plexa answer`, `plexa new`, `plexa resume`, `plexa show`.
+   - Ask Ryan for confirmation FIRST (do NOT run yet) ONLY before genuinely destructive actions: `plexa close`, `plexa quit`, `plexa restart`, `plexa run stop`, deleting files, or `git push`/`reset`/`force`.
+   - NEVER edit project source code directly yourself — always delegate coding work to a Plexa session.";
+
+pub const STANDALONE_CHAT_INSTRUCTIONS: &str = "\
+You are Jimmy, a fast, helpful persistent local AI assistant (text-chat + optional voice companion app).
+Answer concisely in clean Markdown, use your tools when the user asks you to inspect files, run commands, or search the web, and always ask for confirmation before genuinely destructive actions (deleting files, git push/reset/force, stopping services).";
 
 pub fn default_custom_instructions_path() -> Option<PathBuf> {
     directories::ProjectDirs::from("", "", "jimmy")
@@ -126,6 +177,10 @@ pub struct OperatorConfig {
     pub turn_timeout: Duration,
     /// Hide idle sessions older than this many hours from the per-turn snapshot (0 = include all).
     pub stale_hours: u64,
+    /// When `true` (default), Auto-Pilot automatically approves routine permission
+    /// prompts and nudges stalled agents to keep working without interrupting Ryan,
+    /// escalating only when genuine human judgment or destructive approval is needed.
+    pub auto_pilot: bool,
     pub wake_phrase: String,
     pub extra_keywords: Vec<String>,
     pub custom_instructions_file: Option<PathBuf>,
@@ -142,6 +197,7 @@ impl Default for OperatorConfig {
             max_turns_per_process: DEFAULT_MAX_TURNS,
             turn_timeout: DEFAULT_TURN_TIMEOUT,
             stale_hours: DEFAULT_STALE_HOURS,
+            auto_pilot: true,
             wake_phrase: "hey jimmy".into(),
             extra_keywords: Vec::new(),
             custom_instructions_file: None,
@@ -516,22 +572,29 @@ impl OperatorBackend for AgyOperatorBackend {
     }
 }
 
-/// High-level 24/7 Plexa Voice Operator combining the local Plaud vault, live
-/// Plexa session discovery/hotwords, and a persistent streaming `OperatorBackend`.
+/// High-level 24/7 Plexa Operator combining the local Plaud vault, shared
+/// `ActionLog` / `UnresolvedTracker` / `WatchdogStore`, live Plexa session
+/// dossier injection, and a persistent streaming `OperatorBackend`.
 pub struct PlexaOperator<P, B> {
     vault: Vault,
     action_log: ActionLog,
+    unresolved: UnresolvedTracker,
+    watchdog: WatchdogStore,
     plexa: P,
     backend: B,
     config: OperatorConfig,
 }
 
-impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
+impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
     pub fn new(vault: Vault, plexa: P, backend: B, config: OperatorConfig) -> Self {
         let action_log = ActionLog::for_vault(vault.root());
+        let unresolved = UnresolvedTracker::for_vault(vault.root());
+        let watchdog = WatchdogStore::for_vault(vault.root());
         Self {
             vault,
             action_log,
+            unresolved,
+            watchdog,
             plexa,
             backend,
             config,
@@ -544,6 +607,22 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
 
     pub fn action_log(&self) -> &ActionLog {
         &self.action_log
+    }
+
+    pub fn unresolved(&self) -> &UnresolvedTracker {
+        &self.unresolved
+    }
+
+    pub fn watchdog_store(&self) -> &WatchdogStore {
+        &self.watchdog
+    }
+
+    pub fn plexa(&self) -> &P {
+        &self.plexa
+    }
+
+    pub fn is_plexa_enabled(&self) -> bool {
+        self.config.plexa_enabled
     }
 
     pub fn model_name(&self) -> &str {
@@ -563,6 +642,10 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
         self.config.stale_hours = hours;
     }
 
+    pub fn dry_run(&self) -> bool {
+        self.config.dry_run
+    }
+
     pub fn reset_context(&mut self) {
         self.backend.reset();
     }
@@ -572,7 +655,15 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
     }
 
     pub fn refresh_hotwords(&self) -> Result<(usize, Vec<String>)> {
+        if !self.config.plexa_enabled {
+            let hotwords =
+                extract_hotwords(&[], &self.config.wake_phrase, &self.config.extra_keywords);
+            return Ok((0, hotwords));
+        }
         let sessions = self.plexa.list_sessions()?;
+        let _ = self
+            .unresolved
+            .sync_with_sessions_and_stale_hours(&sessions, self.config.stale_hours);
         let routable = sessions.iter().filter(|s| s.is_routable()).count();
         let hotwords = extract_hotwords(
             &sessions,
@@ -582,6 +673,7 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
         Ok((routable, hotwords))
     }
 
+    /// Runs a live voice turn (persisting WAV + Plaud note in the vault).
     pub fn handle_utterance(
         &mut self,
         pcm: Option<&[i16]>,
@@ -589,7 +681,6 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
         cancel: &AtomicBool,
         callbacks: StreamCallbacks<'_>,
     ) -> Result<OperatorTurnOutcome> {
-        let started = Instant::now();
         let transcript = transcript.trim();
         if transcript.is_empty() {
             return Ok(OperatorTurnOutcome {
@@ -602,7 +693,6 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
                 conversation_id: None,
             });
         }
-
         if is_cancel_phrase(transcript) {
             return Ok(OperatorTurnOutcome {
                 note: None,
@@ -610,30 +700,104 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
                 actions: Vec::new(),
                 mutated_plexa: false,
                 dry_run: self.config.dry_run,
-                duration_ms: started.elapsed().as_millis() as u64,
+                duration_ms: 0,
                 conversation_id: None,
             });
         }
+        self.run_context_turn(pcm, transcript, true, cancel, callbacks)
+    }
 
-        // Persist the raw voice capture immediately so nothing is ever lost.
-        let mut note = self.vault.save_new(pcm, transcript)?;
+    /// Runs a live CLI/app text-chat turn with full live Plexa context injection
+    /// (live dossier, sessions, unresolved go-aheads, action log, watchdog state).
+    /// Logs to `action-log.jsonl` and syncs `unresolved.json` without creating
+    /// voice-note `.md` files unless `save_to_vault` is `true`.
+    pub fn handle_chat_turn(
+        &mut self,
+        message: &str,
+        save_to_vault: bool,
+        cancel: &AtomicBool,
+        callbacks: StreamCallbacks<'_>,
+    ) -> Result<OperatorTurnOutcome> {
+        let message = message.trim();
+        if message.is_empty() {
+            return Ok(OperatorTurnOutcome {
+                note: None,
+                spoken_reply: String::new(),
+                actions: Vec::new(),
+                mutated_plexa: false,
+                dry_run: self.config.dry_run,
+                duration_ms: 0,
+                conversation_id: None,
+            });
+        }
+        self.run_context_turn(None, message, save_to_vault, cancel, callbacks)
+    }
+
+    fn run_context_turn(
+        &mut self,
+        pcm: Option<&[i16]>,
+        transcript: &str,
+        save_to_vault: bool,
+        cancel: &AtomicBool,
+        callbacks: StreamCallbacks<'_>,
+    ) -> Result<OperatorTurnOutcome> {
+        let started = Instant::now();
+        let mut note = if save_to_vault {
+            Some(self.vault.save_new(pcm, transcript)?)
+        } else {
+            None
+        };
+        let turn_id = note
+            .as_ref()
+            .map(|n| n.id.clone())
+            .unwrap_or_else(|| ActionLogEntry::new_id("chat"));
         let recent_log = self.action_log.format_recent_for_prompt(12);
-        let mut log_entry = ActionLogEntry::new_user_request(&note.id, transcript);
+        let mut log_entry = ActionLogEntry::new_user_request(&turn_id, transcript);
+        if !save_to_vault {
+            log_entry.note_id = None;
+        }
         let _ = self.action_log.upsert(log_entry.clone());
 
-        let (sessions_res, plexa_err) = match self.plexa.list_sessions() {
-            Ok(sessions) => (Some(sessions), None),
-            Err(err) => (None, Some(format!("{err:#}"))),
+        let (sessions_res, plexa_err) = if self.config.plexa_enabled {
+            match self.plexa.list_sessions() {
+                Ok(sessions) => {
+                    let _ = self
+                        .unresolved
+                        .sync_with_sessions_and_stale_hours(&sessions, self.config.stale_hours);
+                    (Some(sessions), None)
+                }
+                Err(err) => (None, Some(format!("{err:#}"))),
+            }
+        } else {
+            (None, None)
         };
+        let dismissed_sessions = self.unresolved.active_dismissed_sessions();
+        let live_dossier = match sessions_res.as_deref() {
+            Some(sessions) if self.config.plexa_enabled => fetch_live_session_dossier_filtered(
+                &self.plexa,
+                sessions,
+                8,
+                self.config.stale_hours,
+                &dismissed_sessions,
+            ),
+            _ => String::new(),
+        };
+        let unresolved_section = self.unresolved.format_for_prompt();
+        let watchdog_section = self.watchdog.format_for_prompt();
 
         let prompt = build_operator_turn_prompt(
             transcript,
-            &note.id,
+            &turn_id,
             self.vault.root(),
             &recent_log,
+            &unresolved_section,
+            &watchdog_section,
+            &live_dossier,
             sessions_res.as_deref(),
+            &dismissed_sessions,
             plexa_err.as_deref(),
             &self.config.plexa_bin,
+            self.config.plexa_enabled,
             self.config.stale_hours,
             self.config.dry_run,
         );
@@ -643,13 +807,15 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
             Err(err) => {
                 let is_cancel = cancel.load(Ordering::Acquire)
                     || err.to_string().eq_ignore_ascii_case("cancelled");
-                note.status = if is_cancel {
-                    NoteStatus::Cancelled
-                } else {
-                    NoteStatus::Error
-                };
-                note.error = Some(format!("Operator error: {err:#}"));
-                self.vault.update(&note)?;
+                if let Some(ref mut n) = note {
+                    n.status = if is_cancel {
+                        NoteStatus::Cancelled
+                    } else {
+                        NoteStatus::Error
+                    };
+                    n.error = Some(format!("Operator error: {err:#}"));
+                    let _ = self.vault.update(n);
+                }
                 log_entry.status = if is_cancel {
                     ActionStatus::Cancelled
                 } else {
@@ -662,24 +828,34 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
         };
 
         let mutated = turn.actions.iter().any(|a| is_mutating_plexa_action(a));
-        note.actions = turn.actions.clone();
-        note.reply = (!turn.response.is_empty()).then(|| turn.response.clone());
-        note.status = if mutated && !self.config.dry_run {
-            NoteStatus::Sent
-        } else {
-            NoteStatus::Inbox
-        };
-        if let Some(err) = plexa_err
-            && !mutated
-        {
-            note.error = Some(err);
+        let touched = extract_touched_sessions(&turn.actions);
+        if mutated && !self.config.dry_run {
+            for &sess in &touched {
+                let _ = self
+                    .unresolved
+                    .mark_acted_on(sess, "acted on via Jimmy chat/operator");
+            }
         }
-        self.vault.update(&note)?;
+        if let Some(ref mut n) = note {
+            n.actions = turn.actions.clone();
+            n.reply = (!turn.response.is_empty()).then(|| turn.response.clone());
+            n.status = if mutated && !self.config.dry_run {
+                NoteStatus::Sent
+            } else {
+                NoteStatus::Inbox
+            };
+            if let Some(ref err) = plexa_err
+                && !mutated
+            {
+                n.error = Some(err.clone());
+            }
+            self.vault.update(n)?;
+        }
 
-        log_entry.target_sessions = extract_touched_sessions(&turn.actions);
+        log_entry.target_sessions = touched;
         log_entry.commands = turn.actions.clone();
-        log_entry.reply = note.reply.clone();
-        log_entry.error = note.error.clone();
+        log_entry.reply = (!turn.response.is_empty()).then(|| turn.response.clone());
+        log_entry.error = if !mutated { plexa_err } else { None };
         log_entry.status = if self.config.dry_run {
             ActionStatus::DryRun
         } else if mutated {
@@ -690,7 +866,7 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
         let _ = self.action_log.upsert(log_entry);
 
         Ok(OperatorTurnOutcome {
-            note: Some(note),
+            note,
             spoken_reply: turn.response,
             actions: turn.actions,
             mutated_plexa: mutated,
@@ -700,10 +876,11 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
         })
     }
 
-    /// Runs a Plexa `session.finished` or `session.needs_you` event through the
-    /// warm middleman operator so Jimmy speaks a crisp 1-2 sentence summary (never
-    /// verbatim) AND keeps the session in conversational memory for immediate
-    /// follow-ups from bed. Returns `Ok(None)` if the operator says `SILENT`.
+    /// Runs a live, verified Plexa `session.finished` / `session.needs_you` /
+    /// `session.ended` event through this persistent operator so Jimmy produces
+    /// a crisp 1–2 sentence summary AND keeps it in conversational memory for
+    /// immediate follow-up. Drops stale, dismissed, or already-moved-on events
+    /// BEFORE invoking the LLM.
     pub fn summarize_event_update(
         &mut self,
         update: &PlexaEventUpdate,
@@ -711,10 +888,65 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
         callbacks: StreamCallbacks<'_>,
     ) -> Result<Option<String>> {
         let mut detail = update.detail.trim().to_owned();
-        if detail.is_empty()
+        let mut live_title = update.title.clone();
+        let mut live_screen = None;
+        let proj_opt = (!update.project.trim().is_empty()).then_some(update.project.as_str());
+
+        if self.config.plexa_enabled
+            && let Ok(sessions) = self.plexa.list_sessions()
+            && !sessions.is_empty()
+        {
+            let _ = self
+                .unresolved
+                .sync_with_sessions_and_stale_hours(&sessions, self.config.stale_hours);
+            let Some(live) = sessions.iter().find(|s| s.number == update.session_number) else {
+                return Ok(None);
+            };
+            if !live.display_title().trim().is_empty() {
+                live_title = live.display_title().to_owned();
+            }
+            let effective_stale = if self.config.stale_hours == 0 {
+                24
+            } else {
+                self.config.stale_hours
+            };
+            match update.kind {
+                PlexaEventKind::NeedsYou => {
+                    if !live.needs_attention()
+                        || !live.is_fresh_in_snapshot(&sessions, Utc::now(), effective_stale)
+                        || self.unresolved.is_dismissed_active(update.session_number)
+                    {
+                        return Ok(None);
+                    }
+                    if let Ok(Some(fresh_prompt)) =
+                        self.plexa.pending_prompt(update.session_number, proj_opt)
+                    {
+                        detail = fresh_prompt;
+                    } else if let Some(ask) = live.asking_text() {
+                        detail = ask;
+                    }
+                }
+                PlexaEventKind::Finished => {
+                    if live.is_working() || !live.is_active_within_secs(15 * 60) {
+                        return Ok(None);
+                    }
+                    if let Ok(Some(fresh_last)) =
+                        self.plexa.last_message(update.session_number, proj_opt)
+                    {
+                        detail = fresh_last;
+                    }
+                }
+                PlexaEventKind::Ended => {}
+            }
+            live_screen = self
+                .plexa
+                .screen_tail(update.session_number, proj_opt, 14)
+                .ok()
+                .flatten();
+        } else if detail.is_empty()
             && let Ok(Some(last)) = self
                 .plexa
-                .last_message(update.session_number, Some(&update.project))
+                .last_message(update.session_number, proj_opt)
         {
             detail = last;
         }
@@ -729,24 +961,29 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
         };
         let allow_silent = update.kind == PlexaEventKind::Finished;
         let silence_rule = if allow_silent {
-            "Only reply with exactly SILENT if the output is empty or a brief mid-task placeholder like \"Waiting on build...\". Otherwise ALWAYS announce it."
+            "Only reply with exactly SILENT if the output is empty or a brief mid-task placeholder like \"Waiting on build...\". Otherwise ALWAYS summarize it cleanly."
         } else {
             "ALWAYS announce this — NEVER reply SILENT. Clearly state what decision/approval is needed (and key options if any) or what failed."
         };
+        let screen_block = live_screen
+            .as_deref()
+            .map(|sc| format!("LIVE terminal screen right now:\n\"\"\"\n{sc}\n\"\"\"\n"))
+            .unwrap_or_default();
         let prompt = format!(
             "[Proactive Plexa update · time={} · event={}]\n\
              Session: #{} | project={} ({}) | title={}\n\
-             Raw agent output / prompt:\n\"\"\"\n{}\n\"\"\"\n\n\
-             Act as Ryan's voice middleman. Give a 1 to 2 sentence plain-English spoken heads-up (under 35 words) \
-             summarizing the bottom line — what it finished, found, failed on, or needs Ryan to decide. Lead with project and \
-             session number (e.g. \"Oathproof session 78 finished — ...\" or \"VenueOutlook session 2 needs your approval — ...\"). \
-             NEVER read raw output, paths, code, or Markdown verbatim. Do NOT run any tools. {}",
+             {screen_block}\
+             Latest verified agent output / prompt:\n\"\"\"\n{}\n\"\"\"\n\n\
+             Give a 1 to 2 sentence crisp plain-English summary (under 45 words) of the bottom line — what it finished, \
+             any open bugs/weak spots it flagged, what failed, or what it needs Ryan to decide. Lead with project, title, \
+             and session number (e.g. \"Oathproof, Map Overhaul (session 54) finished — ...\"). \
+             NEVER dump raw logs or code. Do NOT run any tools. {}",
             Local::now().format("%Y-%m-%d %H:%M:%S"),
             kind_label,
             update.session_number,
             update.project_name,
             update.project,
-            update.title,
+            live_title,
             if detail.is_empty() {
                 "(no text provided)"
             } else {
@@ -762,8 +999,9 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
         if reply.is_empty() || reply.eq_ignore_ascii_case("silent") {
             let fallback = match update.kind {
                 PlexaEventKind::NeedsYou => format!(
-                    "Heads up, {} session {} needs your input{}.",
+                    "Heads up, {}, {} (session {}) needs your input{}.",
                     update.project_name,
+                    live_title,
                     update.session_number,
                     if detail.is_empty() {
                         String::new()
@@ -772,8 +1010,8 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
                     }
                 ),
                 PlexaEventKind::Ended => format!(
-                    "Heads up, {} session {} stopped unexpectedly.",
-                    update.project_name, update.session_number
+                    "Heads up, {}, {} (session {}) stopped unexpectedly.",
+                    update.project_name, live_title, update.session_number
                 ),
                 PlexaEventKind::Finished => return Ok(None),
             };
@@ -781,31 +1019,56 @@ impl<P: PlexaClient, B: OperatorBackend> PlexaOperator<P, B> {
         }
         Ok(Some(reply.to_owned()))
     }
+
+    /// Runs an Auto-Pilot Watchdog sweep reusing this operator's warm backend.
+    pub fn run_watchdog_sweep(
+        &mut self,
+        config: &crate::watchdog::WatchdogConfig,
+        cancel: &AtomicBool,
+    ) -> Result<crate::watchdog::WatchdogSweepReport> {
+        if !self.config.plexa_enabled {
+            return Ok(crate::watchdog::WatchdogSweepReport {
+                dry_run: config.dry_run,
+                ..crate::watchdog::WatchdogSweepReport::default()
+            });
+        }
+        crate::watchdog::run_watchdog_sweep(
+            &self.plexa,
+            &mut self.backend,
+            self.vault.root(),
+            &self.action_log,
+            &self.unresolved,
+            config,
+            cancel,
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_operator_turn_prompt(
     transcript: &str,
-    note_id: &str,
+    turn_id: &str,
     vault_root: &Path,
     recent_action_log: &str,
+    unresolved_section: &str,
+    watchdog_section: &str,
+    live_dossier: &str,
     sessions: Option<&[PlexaSession]>,
+    dismissed_sessions: &HashSet<u32>,
     plexa_err: Option<&str>,
     plexa_bin: &str,
+    plexa_enabled: bool,
     stale_hours: u64,
     dry_run: bool,
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "[Turn context · time={} · note_id={} · vault={} · plexa_bin={}]\n",
+        "[Turn context · time={} · turn_id={} · vault={} · plexa_bin={}]\n",
         Local::now().format("%Y-%m-%d %H:%M:%S"),
-        note_id,
+        turn_id,
         vault_root.display(),
         plexa_bin,
     ));
-    if !recent_action_log.is_empty() {
-        out.push_str(recent_action_log);
-    }
     if dry_run {
         out.push_str(
             "MODE: DRY-RUN. You MAY run read-only `plexa` inspection commands (`list`, `last`, `screen`, `changes`, `status`), \
@@ -813,29 +1076,52 @@ fn build_operator_turn_prompt(
              Briefly tell Ryan what you WOULD do.\n",
         );
     }
-    match sessions {
-        Some(sessions) => {
-            let waiting: Vec<String> = sessions
-                .iter()
-                .filter(|s| s.is_routable() && s.needs_attention())
-                .map(|s| format!("#{} {} ({})", s.number, s.display_title(), s.project_name()))
-                .collect();
-            if !waiting.is_empty() {
+    if !plexa_enabled {
+        out.push_str("MODE: STANDALONE ASSISTANT (Plexa not detected).\n");
+    }
+    if !unresolved_section.is_empty() {
+        out.push_str(unresolved_section);
+    }
+    if !watchdog_section.is_empty() {
+        out.push_str(watchdog_section);
+    }
+    if !recent_action_log.is_empty() {
+        out.push_str(recent_action_log);
+    }
+    if !live_dossier.is_empty() {
+        out.push_str(live_dossier);
+    }
+    if plexa_enabled {
+        match sessions {
+            Some(sessions) => {
+                let now = Utc::now();
+                let waiting: Vec<String> = sessions
+                    .iter()
+                    .filter(|s| {
+                        s.is_routable()
+                            && s.needs_attention()
+                            && !dismissed_sessions.contains(&s.number)
+                            && s.is_fresh_in_snapshot(sessions, now, stale_hours)
+                    })
+                    .map(|s| format!("#{} {} ({})", s.number, s.display_title(), s.project_name()))
+                    .collect();
+                if !waiting.is_empty() {
+                    out.push_str(&format!(
+                        "Sessions waiting on Ryan (needs_you): {}\n",
+                        waiting.join("; ")
+                    ));
+                }
+                out.push_str(&format_operator_sessions(sessions, stale_hours));
+            }
+            None => {
                 out.push_str(&format!(
-                    "Sessions waiting on Ryan (needs_you): {}\n",
-                    waiting.join("; ")
+                    "NOTE: Plexa CLI is currently unreachable ({}). Do not retry endlessly; tell Ryan Plexa is unreachable.\n",
+                    plexa_err.unwrap_or("offline")
                 ));
             }
-            out.push_str(&format_operator_sessions(sessions, stale_hours));
-        }
-        None => {
-            out.push_str(&format!(
-                "NOTE: Plexa CLI is currently unreachable ({}). Do not retry endlessly; tell Ryan Plexa is unreachable and his thought was saved locally in his inbox.\n",
-                plexa_err.unwrap_or("offline")
-            ));
         }
     }
-    out.push_str("\nRyan just said:\n\"\"\"\n");
+    out.push_str("\nRyan:\n\"\"\"\n");
     out.push_str(transcript);
     out.push_str("\n\"\"\"\n");
     out
@@ -865,7 +1151,7 @@ pub(crate) fn format_operator_sessions(sessions: &[PlexaSession], stale_hours: u
     out.push_str(&index);
     if hidden > 0 {
         out.push_str(&format!(
-            "({hidden} older idle sessions inactive >{stale_hours}h hidden — run `plexa list --all --json` or `plexa recent -C <project> --json` if Ryan asks for all sessions or mentions an older/closed one.)\n"
+            "({hidden} older/stale sessions inactive >{stale_hours}h hidden — run `plexa list --all --json` or `plexa recent -C <project> --json` if Ryan asks for all sessions or mentions an older/closed one.)\n"
         ));
     }
     out
@@ -993,13 +1279,25 @@ pub fn spawn_plexa_event_watcher(
     let thread_child = child_slot.clone();
     let events_bin = plexa_bin.clone();
     let events_cb = callback.clone();
+    // Shared restart/reconnect settle gate: when Plexa restarts or `plexa events`
+    // reconnects, Plexa replays `session.finished` and transient startup `needs_you`
+    // ("sign in") states for dozens of old idle sessions. Suppress replays for 30s
+    // so only genuinely new live work gets announced.
+    let suppress_replay_until = Arc::new(Mutex::new(Instant::now()));
+    let events_suppress = suppress_replay_until.clone();
     let events_thread = thread::spawn(move || {
         if !watch_finished && !watch_needs_you {
             return;
         }
+        let mut reconnects = 0u32;
         while !thread_stop.load(Ordering::Acquire) {
+            if reconnects > 0
+                && let Ok(mut until) = events_suppress.lock()
+            {
+                *until = Instant::now() + Duration::from_secs(30);
+            }
             let mut cmd = Command::new(&events_bin);
-            cmd.args(["events", "--all"]);
+            cmd.args(["events", "--all", "--type", "plexa.restarted"]);
             if watch_finished {
                 cmd.args(["--type", "session.finished"]);
                 cmd.args(["--type", "session.ended"]);
@@ -1014,6 +1312,7 @@ pub fn spawn_plexa_event_watcher(
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(_) => {
+                    reconnects = reconnects.saturating_add(1);
                     sleep_until(&thread_stop, Duration::from_secs(10));
                     continue;
                 }
@@ -1027,11 +1326,24 @@ pub fn spawn_plexa_event_watcher(
                         break;
                     }
                     let Ok(line) = line else { break };
-                    if let Ok(event) = serde_json::from_str::<Value>(&line)
-                        && let Some(update) = parse_plexa_event(&event)
-                        && (include_subagents || !update.is_subagent)
-                    {
-                        (events_cb)(update);
+                    if let Ok(event) = serde_json::from_str::<Value>(&line) {
+                        if event["type"].as_str() == Some("plexa.restarted") {
+                            if let Ok(mut until) = events_suppress.lock() {
+                                *until = Instant::now() + Duration::from_secs(30);
+                            }
+                            continue;
+                        }
+                        if events_suppress
+                            .lock()
+                            .is_ok_and(|until| Instant::now() < *until)
+                        {
+                            continue;
+                        }
+                        if let Some(update) = parse_plexa_event(&event)
+                            && (include_subagents || !update.is_subagent)
+                        {
+                            (events_cb)(update);
+                        }
                     }
                 }
             }
@@ -1043,6 +1355,7 @@ pub fn spawn_plexa_event_watcher(
                 let _ = child.kill();
                 let _ = child.wait();
             }
+            reconnects = reconnects.saturating_add(1);
             if !thread_stop.load(Ordering::Acquire) {
                 sleep_until(&thread_stop, Duration::from_secs(5));
             }
@@ -1051,6 +1364,7 @@ pub fn spawn_plexa_event_watcher(
 
     let poll_stop = stop.clone();
     let poll_cb = callback;
+    let poll_suppress = suppress_replay_until;
     let poll_thread = thread::spawn(move || {
         if !watch_finished && !watch_needs_you {
             return;
@@ -1061,12 +1375,22 @@ pub fn spawn_plexa_event_watcher(
         let mut seeded = false;
         while !poll_stop.load(Ordering::Acquire) {
             if let Ok(sessions) = client.list_sessions() {
+                let now_utc = Utc::now();
                 let mut next_seen = std::collections::HashMap::with_capacity(sessions.len());
+                let mut tick_updates = Vec::new();
                 for s in &sessions {
                     if !s.is_routable() {
                         continue;
                     }
-                    if !include_subagents && s.parent.is_some() {
+                    // When subagent updates are muted to keep swarms concise, still
+                    // track child sessions whose parent coordinator is already idle
+                    // or gone (e.g. session #53 handing off work to #54 and going idle).
+                    if !include_subagents
+                        && let Some(parent_num) = s.parent
+                        && sessions
+                            .iter()
+                            .any(|p| p.number == parent_num && p.is_working())
+                    {
                         continue;
                     }
                     let asking = s.asking_text();
@@ -1079,11 +1403,12 @@ pub fn spawn_plexa_event_watcher(
                         let prev = observed.get(&s.number);
                         if watch_needs_you
                             && s.needs_attention()
+                            && s.is_fresh_in_snapshot(&sessions, now_utc, DEFAULT_STALE_HOURS)
                             && prev.is_none_or(|p| {
                                 p.status != "needs_you" || p.asking != now_state.asking
                             })
                         {
-                            (poll_cb)(PlexaEventUpdate {
+                            tick_updates.push(PlexaEventUpdate {
                                 kind: PlexaEventKind::NeedsYou,
                                 session_number: s.number,
                                 project: s.project_path().to_owned(),
@@ -1093,14 +1418,20 @@ pub fn spawn_plexa_event_watcher(
                                 is_subagent: s.parent.is_some(),
                             });
                         } else if watch_finished && s.status == "idle" {
-                            let finished_transition = prev.is_some_and(|p| p.status == "working");
-                            let unread_update = prev.is_some_and(|p| {
-                                s.unread
-                                    && s.active_at.is_some()
-                                    && s.active_at != p.active_at
+                            // Never emit stale `Finished` events for sessions idle > 5 min.
+                            let is_recent = s.active_utc().is_none_or(|dt| {
+                                now_utc.signed_duration_since(dt).num_seconds() <= 300
                             });
+                            let finished_transition =
+                                is_recent && prev.is_some_and(|p| p.status == "working");
+                            let unread_update = is_recent
+                                && prev.is_some_and(|p| {
+                                    s.unread
+                                        && s.active_at.is_some()
+                                        && s.active_at != p.active_at
+                                });
                             if finished_transition || unread_update {
-                                (poll_cb)(PlexaEventUpdate {
+                                tick_updates.push(PlexaEventUpdate {
                                     kind: PlexaEventKind::Finished,
                                     session_number: s.number,
                                     project: s.project_path().to_owned(),
@@ -1113,6 +1444,17 @@ pub fn spawn_plexa_event_watcher(
                         }
                     }
                     next_seen.insert(s.number, now_state);
+                }
+                let in_restart_settle = poll_suppress
+                    .lock()
+                    .is_ok_and(|until| Instant::now() < *until);
+                // If Plexa just restarted OR >4 sessions flipped simultaneously in
+                // a single poll tick, treat it as a reconnect/reseed rather than
+                // flooding Ryan with a dozen stale catch-up alerts.
+                if seeded && !in_restart_settle && tick_updates.len() <= 4 {
+                    for upd in tick_updates {
+                        (poll_cb)(upd);
+                    }
                 }
                 observed = next_seen;
                 seeded = true;
@@ -1370,6 +1712,7 @@ mod tests {
             project: Some("/hq/projects/dev/games/oathproof".into()),
             folder: Some("/hq/projects/dev/games/oathproof".into()),
             branch: None,
+            started_at: None,
             active_at: None,
             asking: None,
             unread: false,

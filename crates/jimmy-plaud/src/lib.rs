@@ -2,11 +2,13 @@
 pub mod action_log;
 pub mod backends;
 pub mod dual_agent;
+pub mod meeting;
 pub mod operator;
 pub mod plexa;
 pub mod router;
 pub mod unresolved;
 pub mod vault;
+pub mod watchdog;
 
 pub use action_log::{ActionKind, ActionLog, ActionLogEntry, ActionStatus};
 pub use backends::{
@@ -15,26 +17,43 @@ pub use backends::{
     build_operator_backend, find_cli_program,
 };
 pub use dual_agent::{
-    ACTION_AGENT_INSTRUCTIONS, ActionTask, ActionTaskResult, ActionWorkerHandle, DualAgentOperator,
-    ParsedVoiceResponse, QueuedTaskSpec, STANDALONE_ACTION_INSTRUCTIONS,
-    STANDALONE_VOICE_INSTRUCTIONS, TaskQueueSnapshot, VOICE_AGENT_INSTRUCTIONS, VoiceTurnOutcome,
-    parse_voice_response,
+    ACTION_AGENT_INSTRUCTIONS, ActionTask, ActionTaskResult, ActionWorkerHandle, AutoPilotAction,
+    DualAgentOperator, ParsedVoiceResponse, ProactiveSummaryOutcome, QueuedTaskSpec,
+    STANDALONE_ACTION_INSTRUCTIONS, STANDALONE_VOICE_INSTRUCTIONS, TaskQueueSnapshot,
+    VOICE_AGENT_INSTRUCTIONS, VoiceTurnOutcome, parse_voice_response,
+};
+pub use meeting::{
+    MEETING_SAMPLE_RATE, MEETING_SUMMARIZER_INSTRUCTIONS, MeetingActionItem, MeetingRecord,
+    MeetingRecorder, MeetingSummary, MeetingTurn, MeetingVault, MicTap, RecordedMeeting,
+    format_timestamp, save_meeting_record, summarize_meeting_transcript, transcribe_meeting_tracks,
 };
 pub use operator::{
-    AgyOperatorBackend, BackendTurn, DEFAULT_OPERATOR_MODEL, DEFAULT_STALE_HOURS, OperatorBackend,
-    OperatorConfig, OperatorTurnOutcome, PlexaEventKind, PlexaEventUpdate, PlexaEventWatcher,
-    PlexaOperator, StreamCallbacks, extract_touched_sessions, parse_plexa_event,
-    spawn_plexa_event_watcher,
+    AgyOperatorBackend, BackendTurn, CHAT_OPERATOR_INSTRUCTIONS, DEFAULT_OPERATOR_MODEL,
+    DEFAULT_STALE_HOURS, OperatorBackend, OperatorConfig, OperatorTurnOutcome, PlexaEventKind,
+    PlexaEventUpdate, PlexaEventWatcher, PlexaOperator, STANDALONE_CHAT_INSTRUCTIONS,
+    StreamCallbacks, extract_touched_sessions, parse_plexa_event, spawn_plexa_event_watcher,
 };
 pub use plexa::{
-    CliPlexaClient, PlexaClient, PlexaSession, extract_hotwords, format_delivery_message,
-    format_filtered_session_index, format_session_index,
+    CliPlexaClient, DEFAULT_INTERRUPT_POLL, DEFAULT_INTERRUPT_WAIT, InterruptOutcome,
+    InterruptSendReport, PlexaClient, PlexaSession, clean_screen_tail, extract_hotwords,
+    fetch_live_session_dossier, fetch_live_session_dossier_filtered, format_delivery_message,
+    format_filtered_session_index, format_filtered_session_index_now, format_session_index,
+    interrupt_and_send_with_retry,
 };
 pub use router::{
     AgyRouter, DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_ROUTER_MODEL, PlaudConfig, PlaudEngine,
     RouterAction, RouterBackend, RouterCandidate, RouterDecision, TurnOutcome,
 };
 pub use unresolved::{
-    UnresolvedItem, UnresolvedStatus, UnresolvedTracker, looks_like_waiting_for_approval,
+    DEFAULT_UNRESOLVED_STALE_SECS, UnresolvedItem, UnresolvedStatus, UnresolvedTracker,
+    looks_like_waiting_for_approval,
 };
 pub use vault::{CandidateTarget, NoteRecord, NoteStatus, RoutedTarget, Vault};
+pub use watchdog::{
+    DEFAULT_WATCHDOG_WINDOW_HOURS, MAX_DEFAULT_WATCHDOG_WINDOW_HOURS, ParsedWatchdogDecision,
+    SessionWatchdogRecord, WATCHDOG_SYSTEM_INSTRUCTIONS, WatchdogConfig, WatchdogDecisionKind,
+    WatchdogSessionOutcome, WatchdogState, WatchdogStore, WatchdogSweepReport,
+    detect_open_issues_or_unfinished_work, is_destructive_or_sensitive, looks_busy_on_screen,
+    looks_finished_at_idle_prompt, parse_watchdog_decision, run_watchdog_sweep,
+    select_watchdog_candidates,
+};

@@ -9,6 +9,10 @@ use std::{env, fs, path::Path, process::Command};
 
 #[cfg(target_os = "linux")]
 const UNIT_NAME: &str = "jimmy-plaud.service";
+#[cfg(target_os = "linux")]
+const WATCHDOG_SERVICE_NAME: &str = "jimmy-watchdog.service";
+#[cfg(target_os = "linux")]
+const WATCHDOG_TIMER_NAME: &str = "jimmy-watchdog.timer";
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, Debug, Clone)]
@@ -76,6 +80,20 @@ pub enum ServiceCommand {
         #[arg(short = 'f', long)]
         follow: bool,
     },
+    /// Install and enable the periodic `jimmy-watchdog.timer` systemd user timer for overnight Auto-Pilot sweeps.
+    InstallWatchdog {
+        /// Binary path to execute (defaults to `~/.local/bin/jimmy` if present, else current exe).
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        /// How often (in minutes) to run the Auto-Pilot Watchdog sweep (default: 5).
+        #[arg(long, default_value_t = 5)]
+        interval_mins: u64,
+        /// Write and enable the timer without starting it immediately.
+        #[arg(long)]
+        no_start: bool,
+    },
+    /// Stop, disable, and remove `jimmy-watchdog.timer` and `jimmy-watchdog.service`.
+    UninstallWatchdog,
 }
 
 pub fn run(command: ServiceCommand) -> Result<()> {
@@ -164,6 +182,13 @@ pub fn run(command: ServiceCommand) -> Result<()> {
                 .args(["--user", "status", "--no-pager", UNIT_NAME])
                 .status()
                 .context("run systemctl --user status")?;
+            if let Ok(timer_path) = unit_file_path_for(WATCHDOG_TIMER_NAME)
+                && timer_path.is_file()
+            {
+                let _ = Command::new("systemctl")
+                    .args(["--user", "status", "--no-pager", WATCHDOG_TIMER_NAME])
+                    .status();
+            }
             if !status.success() {
                 std::process::exit(status.code().unwrap_or(1));
             }
@@ -186,16 +211,72 @@ pub fn run(command: ServiceCommand) -> Result<()> {
             }
             Ok(())
         }
+        ServiceCommand::InstallWatchdog {
+            binary,
+            interval_mins,
+            no_start,
+        } => {
+            let interval = interval_mins.max(1);
+            let bin = resolve_binary(binary)?;
+            let path_env = build_path_env();
+            let svc_path = unit_file_path_for(WATCHDOG_SERVICE_NAME)?;
+            let timer_path = unit_file_path_for(WATCHDOG_TIMER_NAME)?;
+            if let Some(parent) = svc_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let svc_unit = render_watchdog_service(&bin, &path_env);
+            let timer_unit = render_watchdog_timer(interval);
+            fs::write(&svc_path, svc_unit)
+                .with_context(|| format!("write {}", svc_path.display()))?;
+            fs::write(&timer_path, timer_unit)
+                .with_context(|| format!("write {}", timer_path.display()))?;
+            systemctl(&["--user", "daemon-reload"])?;
+            if no_start {
+                systemctl(&["--user", "enable", WATCHDOG_TIMER_NAME])?;
+                println!(
+                    "Installed and enabled {} (every {interval}m, not started).\nStart anytime with: systemctl --user start {WATCHDOG_TIMER_NAME}",
+                    timer_path.display()
+                );
+            } else {
+                systemctl(&["--user", "enable", "--now", WATCHDOG_TIMER_NAME])?;
+                println!(
+                    "Installed, enabled, and started {} (every {interval}m).\nTrigger a manual sweep anytime with: jimmy watchdog --dry-run",
+                    timer_path.display()
+                );
+            }
+            Ok(())
+        }
+        ServiceCommand::UninstallWatchdog => {
+            let _ = Command::new("systemctl")
+                .args(["--user", "disable", "--now", WATCHDOG_TIMER_NAME])
+                .status();
+            for name in [WATCHDOG_TIMER_NAME, WATCHDOG_SERVICE_NAME] {
+                let p = unit_file_path_for(name)?;
+                if p.is_file() {
+                    fs::remove_file(&p)?;
+                }
+            }
+            let _ = Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .status();
+            println!("Removed {WATCHDOG_TIMER_NAME} and {WATCHDOG_SERVICE_NAME}");
+            Ok(())
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
 fn unit_file_path() -> Result<PathBuf> {
+    unit_file_path_for(UNIT_NAME)
+}
+
+#[cfg(target_os = "linux")]
+fn unit_file_path_for(unit_name: &str) -> Result<PathBuf> {
     let base = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .context("Cannot determine ~/.config directory")?;
-    Ok(base.join("systemd/user").join(UNIT_NAME))
+    Ok(base.join("systemd/user").join(unit_name))
 }
 
 #[cfg(target_os = "linux")]
@@ -349,6 +430,44 @@ WantedBy={wanted_by}
 }
 
 #[cfg(target_os = "linux")]
+fn render_watchdog_service(bin: &Path, path_env: &str) -> String {
+    let exec = format!("{} watchdog", systemd_quote(&bin.display().to_string()));
+    format!(
+        "\
+[Unit]
+Description=Jimmy Auto-Pilot Watchdog Sweep (poke stalled/idle Plexa agents)
+After=graphical-session.target jimmy-plaud.service
+
+[Service]
+Type=oneshot
+ExecStart={exec}
+TimeoutStartSec=120
+Environment=\"PATH={path_env}\"
+"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn render_watchdog_timer(interval_mins: u64) -> String {
+    let mins = interval_mins.max(1);
+    format!(
+        "\
+[Unit]
+Description=Periodic Jimmy Auto-Pilot Watchdog (every {mins} minutes)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec={mins}min
+AccuracySec=15s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+"
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn systemctl(args: &[&str]) -> Result<()> {
     let status = Command::new("systemctl")
         .args(args)
@@ -394,5 +513,16 @@ mod tests {
         assert!(unit.contains("WantedBy=graphical-session.target"));
         assert!(unit.contains("PartOf=graphical-session.target"));
         assert!(unit.contains("JIMMY_PARAKEET_THREADS=4"));
+
+        let wd_svc = render_watchdog_service(
+            Path::new("/home/ryan/.local/bin/jimmy"),
+            "/home/ryan/.local/bin:/usr/bin",
+        );
+        assert!(wd_svc.contains("Type=oneshot"));
+        assert!(wd_svc.contains("ExecStart=/home/ryan/.local/bin/jimmy watchdog"));
+        let wd_timer = render_watchdog_timer(5);
+        assert!(wd_timer.contains("OnUnitActiveSec=5min"));
+        assert!(wd_timer.contains("Persistent=false"));
+        assert!(wd_timer.contains("WantedBy=timers.target"));
     }
 }

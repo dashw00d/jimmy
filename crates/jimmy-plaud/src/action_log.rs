@@ -5,7 +5,7 @@
 //! time ("did you send that?", "what were the last five things sent out?",
 //! "did anything get cancelled?") and resend missed items immediately.
 use anyhow::{Context, Result};
-use chrono::Local;
+use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -218,17 +218,40 @@ impl ActionLog {
 
     /// Formats recent action-log entries into a compact table injected into the
     /// operator's per-turn prompt so Jimmy can answer "did you send that?" or
-    /// "what were the last five things sent out?" accurately without guessing.
+    /// "what were the last five things sent out?" accurately without dragging
+    /// hours-old stale noise into current context.
     pub fn format_recent_for_prompt(&self, limit: usize) -> String {
-        let entries = self.list(None, None, limit).unwrap_or_default();
+        self.format_recent_within_for_prompt(limit, 90)
+    }
+
+    /// Like [`Self::format_recent_for_prompt`], filtering to entries within
+    /// `max_age_mins` (older entries stay on disk for `jimmy notes log`).
+    pub fn format_recent_within_for_prompt(&self, limit: usize, max_age_mins: i64) -> String {
+        let now = Utc::now();
+        let mut entries = self.list(None, None, limit.saturating_mul(3).max(limit)).unwrap_or_default();
+        if max_age_mins > 0 {
+            let cutoff_secs = max_age_mins * 60;
+            entries.retain(|e| {
+                DateTime::parse_from_rfc3339(&e.timestamp)
+                    .ok()
+                    .is_none_or(|dt| {
+                        now.signed_duration_since(dt.with_timezone(&Utc))
+                            .num_seconds()
+                            <= cutoff_secs
+                    })
+            });
+        }
+        if limit > 0 && entries.len() > limit {
+            entries.truncate(limit);
+        }
         if entries.is_empty() {
             return format!(
-                "Recent Jimmy action log (full log at {}): (empty)\n",
+                "Recent Jimmy action log (last {max_age_mins}m; full history on disk at {}): (none)\n",
                 self.path.display()
             );
         }
         let mut out = format!(
-            "Recent Jimmy action log (newest first; full log at {}, queryable via `jimmy notes log`):\n",
+            "Recent Jimmy action log (last {max_age_mins}m, newest first; older history at {}, queryable via `jimmy notes log`):\n",
             self.path.display()
         );
         for e in &entries {

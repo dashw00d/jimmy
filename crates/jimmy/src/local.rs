@@ -250,6 +250,10 @@ pub fn run(
         Handler::Plaud(starter) => starter.cue_enabled.clone(),
         _ => Arc::new(AtomicBool::new(false)),
     };
+    let mic_tap = match &handler {
+        Handler::Plaud(starter) => Some(starter.mic_tap.clone()),
+        _ => None,
+    };
     let listening_cue = synthesize_listening_cue();
     let chunk_heard_cue = synthesize_chunk_heard_cue();
     let mut retry_input = None;
@@ -372,6 +376,8 @@ pub fn run(
     let mut was_hearing = false;
     let mut was_turn_open = false;
     let mut mic = [0; 1920];
+    let mut mic_tap_resampler: Option<(u32, Resampler)> = None;
+    let mut mic_tap_buf: Vec<i16> = Vec::new();
     let mut out = [0; 480];
     let mut playback_tag = 0u32;
     let mut playback_key = (session.turn(), session.playback_revision());
@@ -667,6 +673,29 @@ pub fn run(
                     mic_full = frames == mic.len();
                     if !muted {
                         session.push_audio(&mic[..frames]);
+                    }
+                    if frames > 0
+                        && let Some(tap) = &mic_tap
+                        && tap.is_active()
+                    {
+                        if muted {
+                            // Keep mic track strictly time-aligned with system loopback during mutes.
+                            let silence_16k =
+                                (frames * INPUT_RATE as usize) / (cap.rate as usize).max(1);
+                            mic_tap_buf.clear();
+                            mic_tap_buf.resize(silence_16k, 0);
+                            tap.push_16k(&mic_tap_buf);
+                        } else if cap.rate == INPUT_RATE {
+                            tap.push_16k(&mic[..frames]);
+                        } else {
+                            let (_, resamp) = match &mut mic_tap_resampler {
+                                Some(pair) if pair.0 == cap.rate => pair,
+                                slot => slot.insert((cap.rate, Resampler::new(cap.rate, INPUT_RATE))),
+                            };
+                            mic_tap_buf.clear();
+                            resamp.push(&mic[..frames], &mut mic_tap_buf);
+                            tap.push_16k(&mic_tap_buf);
+                        }
                     }
                 }
                 Err(error) if !pipe => {

@@ -1,3 +1,5 @@
+mod app;
+mod chat;
 mod hotkey;
 mod keep_awake;
 mod local;
@@ -194,6 +196,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Launch the persistent Jimmy Companion mini-app (text chat + live Plexa summaries + optional voice mode).
+    App(app::AppArgs),
+    /// Interactive CLI text-chat with a persistent Jimmy agent carrying full live Plexa context (`jimmy chat` / `jimmy cli`).
+    #[command(visible_alias = "cli")]
+    Chat(chat::ChatArgs),
     /// Local Plaud + 24/7 Plexa voice operator: wake on "Hey Jimmy", talk to any session, spawn swarms, get auto-updates, or save notes.
     #[command(after_help = "\
 Examples:
@@ -209,7 +216,9 @@ Examples:
         #[command(subcommand)]
         command: plaud::NotesCommand,
     },
-    /// Install and manage the 24/7 `jimmy-plaud` systemd user service.
+    /// Run one Auto-Pilot Watchdog sweep to poke stalled/idle Plexa agents (used by `jimmy-watchdog.timer`).
+    Watchdog(plaud::WatchdogArgs),
+    /// Install and manage the 24/7 `jimmy-plaud` systemd user service and `jimmy-watchdog` timer.
     Service {
         #[command(subcommand)]
         command: service::ServiceCommand,
@@ -327,6 +336,21 @@ fn run() -> Result<()> {
         }
     });
     match command {
+        Command::App(args) => {
+            app::run(
+                args,
+                models,
+                stt_choice,
+                voice_file.map(Path::to_path_buf),
+                speech,
+                settings.recognition,
+                options.notes_dir,
+                options.router_model,
+            )?;
+        }
+        Command::Chat(args) => {
+            chat::run(args, options.notes_dir, options.router_model, json)?;
+        }
         Command::Plaud(args) => {
             ensure!(
                 (0.0..=1.0).contains(&args.confidence),
@@ -411,6 +435,7 @@ fn run() -> Result<()> {
                     dry_run: args.dry_run,
                     max_turns_per_process: args.max_operator_turns.max(1),
                     stale_hours: args.stale_hours,
+                    auto_pilot: !args.no_auto_pilot,
                     wake_phrase: plaud_settings.wake.clone(),
                     extra_keywords: plaud_settings.recognition.keywords.clone(),
                     custom_instructions_file: args.instructions_file.clone(),
@@ -461,6 +486,7 @@ fn run() -> Result<()> {
                     dry_run: args.dry_run,
                     max_turns_per_process: args.max_operator_turns.max(1),
                     stale_hours: args.stale_hours,
+                    auto_pilot: !args.no_auto_pilot,
                     wake_phrase: plaud_settings.wake.clone(),
                     extra_keywords: plaud_settings.recognition.keywords.clone(),
                     custom_instructions_file: args.instructions_file.clone(),
@@ -477,6 +503,16 @@ fn run() -> Result<()> {
                 }))
             };
             let stt = models.stt(stt_choice)?;
+            let meeting_stt = stt.clone();
+            let meeting_recognition = plaud_settings.recognition.clone();
+            let meeting_transcriber: plaud::MeetingTranscriber =
+                std::sync::Arc::new(move |pcm: &[i16]| {
+                    let mut engine = meeting_stt.clone();
+                    engine
+                        .transcribe(pcm, &meeting_recognition)
+                        .map(|t| t.text)
+                        .map_err(anyhow::Error::msg)
+                });
             let tts = (!args.no_tts)
                 .then(|| models.phonon(voice_file, 1))
                 .transpose()?;
@@ -498,6 +534,7 @@ fn run() -> Result<()> {
                 json,
                 dry_run: args.dry_run,
                 auto_updates: !args.no_auto_updates,
+                auto_pilot: !args.no_auto_pilot,
                 update_scope: args.auto_updates_scope,
                 include_subagents: args.include_subagents,
                 stale_hours: args.stale_hours,
@@ -507,6 +544,8 @@ fn run() -> Result<()> {
                 auto_install_updates: args.auto_update.unwrap_or(cfg!(target_os = "windows")),
                 mic_muted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                mic_tap: jimmy_plaud::MicTap::new(),
+                meeting_transcriber: Some(meeting_transcriber),
             };
             local::run(
                 stt,
@@ -527,6 +566,9 @@ fn run() -> Result<()> {
                 settings.recognition.keywords,
                 json,
             )?;
+        }
+        Command::Watchdog(args) => {
+            plaud::run_watchdog_cli(args, options.notes_dir, options.router_model, json)?;
         }
         Command::Service { command } => service::run(command)?,
         Command::ToggleMute => {
@@ -803,4 +845,19 @@ fn parse_stop_words(spec: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_has_no_flag_conflicts() {
+        Cli::command().debug_assert();
+        assert!(Cli::try_parse_from(["jimmy", "app", "--port", "7777", "--no-open", "--speak"]).is_ok());
+        assert!(Cli::try_parse_from(["jimmy", "app", "--voice-mode"]).is_ok());
+        assert!(Cli::try_parse_from(["jimmy", "cli", "--dry-run", "hello"]).is_ok());
+        assert!(Cli::try_parse_from(["jimmy", "chat", "--stale-hours", "6"]).is_ok());
+    }
 }

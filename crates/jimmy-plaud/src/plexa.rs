@@ -4,10 +4,12 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     io::Write,
     path::Path,
     process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +31,8 @@ pub struct PlexaSession {
     pub folder: Option<String>,
     #[serde(default)]
     pub branch: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
     #[serde(default)]
     pub active_at: Option<String>,
     #[serde(default)]
@@ -91,6 +95,13 @@ impl PlexaSession {
         self.status == "working"
     }
 
+    pub fn started_utc(&self) -> Option<DateTime<Utc>> {
+        self.started_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+    }
+
     pub fn active_utc(&self) -> Option<DateTime<Utc>> {
         self.active_at
             .as_deref()
@@ -98,16 +109,90 @@ impl PlexaSession {
             .map(|dt| dt.with_timezone(&Utc))
     }
 
-    /// True if this session is actively working, waiting on Ryan, or had activity
-    /// within `stale_hours` (0 means never treat any open session as stale).
+    /// True if this non-working session's `active_at` timestamp was bumped solely
+    /// by a bulk Plexa server restart restoring old PTY tabs (e.g. `active_at` is
+    /// only 0–45s after `started_at` during a restart wave where >=3 sibling
+    /// sessions started at the same time with `active_at < started_at - 60s`),
+    /// meaning no real turn ran in this session after the restart.
+    pub fn is_restart_boot_artifact(&self, all_sessions: &[PlexaSession]) -> bool {
+        if self.is_working() {
+            return false;
+        }
+        let (Some(started), Some(active)) = (self.started_utc(), self.active_utc()) else {
+            return false;
+        };
+        let delta_secs = active.signed_duration_since(started).num_seconds();
+        if !(-5..=45).contains(&delta_secs) {
+            return false;
+        }
+        let restored_peers = all_sessions
+            .iter()
+            .filter(|other| other.number != self.number)
+            .filter(|other| {
+                let (Some(o_start), Some(o_active)) = (other.started_utc(), other.active_utc())
+                else {
+                    return false;
+                };
+                o_start.signed_duration_since(started).num_seconds().abs() <= 60
+                    && o_start.signed_duration_since(o_active).num_seconds() > 60
+            })
+            .count();
+        restored_peers >= 3
+    }
+
+    /// True if this session is actively working OR had activity within
+    /// `stale_hours` (0 means never treat any open session as stale).
+    ///
+    /// Note: `needs_you` sessions MUST still obey `stale_hours` — an untouched
+    /// prompt from hours or days ago must not stay pinned forever.
     pub fn is_fresh(&self, now: DateTime<Utc>, stale_hours: u64) -> bool {
-        if stale_hours == 0 || self.is_working() || self.needs_attention() {
+        if stale_hours == 0 || self.is_working() {
             return true;
         }
         let Some(active) = self.active_utc() else {
             return true;
         };
         now.signed_duration_since(active) <= ChronoDuration::hours(stale_hours as i64)
+    }
+
+    /// Snapshot-aware freshness check: like [`Self::is_fresh`], and also filters
+    /// out non-working sessions whose `active_at` was only bumped by a bulk Plexa
+    /// server restart rather than a real turn.
+    pub fn is_fresh_in_snapshot(
+        &self,
+        all_sessions: &[PlexaSession],
+        now: DateTime<Utc>,
+        stale_hours: u64,
+    ) -> bool {
+        if stale_hours == 0 || self.is_working() {
+            return true;
+        }
+        if self.is_restart_boot_artifact(all_sessions) {
+            return false;
+        }
+        self.is_fresh(now, stale_hours)
+    }
+
+    /// Convenience wrapper around [`Self::is_fresh_in_snapshot`] using `Utc::now()`.
+    pub fn is_fresh_in_snapshot_now(
+        &self,
+        all_sessions: &[PlexaSession],
+        stale_hours: u64,
+    ) -> bool {
+        self.is_fresh_in_snapshot(all_sessions, Utc::now(), stale_hours)
+    }
+
+    /// True if `active_at` is missing or within `max_age_secs` of `now`.
+    pub fn is_active_within_secs_at(&self, now: DateTime<Utc>, max_age_secs: i64) -> bool {
+        let Some(active) = self.active_utc() else {
+            return true;
+        };
+        now.signed_duration_since(active).num_seconds() <= max_age_secs
+    }
+
+    /// True if `active_at` is missing or within `max_age_secs` of right now.
+    pub fn is_active_within_secs(&self, max_age_secs: i64) -> bool {
+        self.is_active_within_secs_at(Utc::now(), max_age_secs)
     }
 
     pub fn human_age(&self, now: DateTime<Utc>) -> Option<String> {
@@ -126,10 +211,71 @@ impl PlexaSession {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InterruptOutcome {
+    /// Sent interrupt keystroke(s) to stop an active turn.
+    Interrupted,
+    /// Session was already idle (no active turn to stop).
+    AlreadyIdle,
+    /// Session is paused waiting on a human prompt (`needs_you`).
+    NeedsUserPrompt(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptSendReport {
+    pub session: u32,
+    pub outcome: InterruptOutcome,
+    pub became_idle: bool,
+    pub attempts: u32,
+    pub cleared_queue: bool,
+    pub sent_message: bool,
+    pub commands: Vec<String>,
+    pub spoken_summary: String,
+}
+
 pub trait PlexaClient: Send + Sync {
     fn list_sessions(&self) -> Result<Vec<PlexaSession>>;
     fn last_message(&self, session: u32, project: Option<&str>) -> Result<Option<String>>;
     fn send_message(&self, session: u32, project: Option<&str>, message: &str) -> Result<()>;
+
+    fn interrupt_session(&self, _session: u32, _project: Option<&str>) -> Result<InterruptOutcome> {
+        Ok(InterruptOutcome::Interrupted)
+    }
+
+    fn cancel_queued_messages(&self, _session: u32, _project: Option<&str>) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn send_escape_key(&self, _session: u32, _project: Option<&str>) -> Result<()> {
+        Ok(())
+    }
+
+    /// Reads the live terminal screen tail for `session` (`plexa screen <N> --lines <lines>`).
+    fn screen_tail(
+        &self,
+        _session: u32,
+        _project: Option<&str>,
+        _lines: usize,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Reads the currently active live `needs_you` prompt for `session` (`plexa answer <N> --json`).
+    /// Returns `Ok(None)` when the session has no active pending prompt right now.
+    fn pending_prompt(&self, _session: u32, _project: Option<&str>) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Answers an active `needs_you` prompt (`plexa answer <N> <option>` or `--text <text>`).
+    fn answer_session(
+        &self,
+        _session: u32,
+        _project: Option<&str>,
+        _option: Option<u32>,
+        _text: Option<&str>,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -153,13 +299,79 @@ impl CliPlexaClient {
     }
 }
 
+/// Only pass `-C <dir>` to `plexa` when `project` is an actual existing directory
+/// path on disk — never pass a short display name like `"oathproof"` which causes
+/// `plexa` to reject the command with `"There's no folder oathproof here."`.
+fn valid_project_dir(project: Option<&str>) -> Option<&str> {
+    project
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+}
+
+/// Runs a short-lived read-only `plexa` command with a hard wall-clock timeout
+/// while draining stdout/stderr concurrently (preventing 64 KB pipe-buffer
+/// deadlocks on large `plexa list --all --json` responses!).
+fn run_output_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<Option<std::process::Output>> {
+    use std::io::Read;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawn `{label}`"))?;
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = out_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = err_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let started = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break Some(st);
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(status.map(|status| std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }))
+}
+
 impl PlexaClient for CliPlexaClient {
     fn list_sessions(&self) -> Result<Vec<PlexaSession>> {
-        let output = Command::new(&self.program)
-            .args(["list", "--all", "--json"])
-            .stdin(Stdio::null())
-            .output()
-            .with_context(|| format!("run `{} list --all --json`", self.program))?;
+        let mut cmd = Command::new(&self.program);
+        cmd.args(["list", "--all", "--json"]);
+        let Some(output) = run_output_with_timeout(
+            cmd,
+            Duration::from_secs(4),
+            &format!("{} list --all --json", self.program),
+        )?
+        else {
+            bail!("plexa list timed out");
+        };
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr);
             bail!("plexa list failed: {}", err.trim());
@@ -171,14 +383,18 @@ impl PlexaClient for CliPlexaClient {
 
     fn last_message(&self, session: u32, project: Option<&str>) -> Result<Option<String>> {
         let mut cmd = Command::new(&self.program);
-        if let Some(dir) = project.filter(|s| !s.is_empty()) {
+        if let Some(dir) = valid_project_dir(project) {
             cmd.args(["-C", dir]);
         }
-        cmd.args(["last", &session.to_string(), "--json"])
-            .stdin(Stdio::null());
-        let output = cmd
-            .output()
-            .with_context(|| format!("run `{} last {session} --json`", self.program))?;
+        cmd.args(["last", &session.to_string(), "--json"]);
+        let Some(output) = run_output_with_timeout(
+            cmd,
+            Duration::from_millis(2_500),
+            &format!("{} last {session} --json", self.program),
+        )?
+        else {
+            return Ok(None);
+        };
         if !output.status.success() {
             return Ok(None);
         }
@@ -192,13 +408,13 @@ impl PlexaClient for CliPlexaClient {
             .and_then(|a| a.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| truncate_chars(s, 700));
+            .map(|s| truncate_head_tail(s, 1_100, 1_800));
         Ok(answer)
     }
 
     fn send_message(&self, session: u32, project: Option<&str>, message: &str) -> Result<()> {
         let mut cmd = Command::new(&self.program);
-        if let Some(dir) = project.filter(|s| !s.is_empty()) {
+        if let Some(dir) = valid_project_dir(project) {
             cmd.args(["-C", dir]);
         }
         let mut child = cmd
@@ -227,11 +443,649 @@ impl PlexaClient for CliPlexaClient {
         }
         Ok(())
     }
+
+    fn interrupt_session(&self, session: u32, project: Option<&str>) -> Result<InterruptOutcome> {
+        let mut cmd = Command::new(&self.program);
+        if let Some(dir) = valid_project_dir(project) {
+            cmd.args(["-C", dir]);
+        }
+        cmd.args(["interrupt", &session.to_string(), "--json"]);
+        let Some(output) = run_output_with_timeout(
+            cmd,
+            Duration::from_secs(4),
+            &format!("{} interrupt {session} --json", self.program),
+        )?
+        else {
+            bail!("plexa interrupt #{session} timed out");
+        };
+        if output.status.success() {
+            return Ok(InterruptOutcome::Interrupted);
+        }
+        let err = String::from_utf8_lossy(&output.stderr);
+        let out = String::from_utf8_lossy(&output.stdout);
+        let combined = format!("{} {}", err.trim(), out.trim());
+        let lower = combined.to_ascii_lowercase();
+        if lower.contains("isn't working") || lower.contains("no turn to stop") {
+            return Ok(InterruptOutcome::AlreadyIdle);
+        }
+        if lower.contains("waiting on its person") {
+            let detail = extract_parenthetical(&combined).unwrap_or_else(|| "a prompt".into());
+            return Ok(InterruptOutcome::NeedsUserPrompt(detail));
+        }
+        bail!("plexa interrupt #{session} failed: {}", combined.trim());
+    }
+
+    fn cancel_queued_messages(&self, session: u32, project: Option<&str>) -> Result<bool> {
+        let mut cmd = Command::new(&self.program);
+        if let Some(dir) = valid_project_dir(project) {
+            cmd.args(["-C", dir]);
+        }
+        cmd.args(["send", "--cancel", &session.to_string(), "--json"]);
+        let Some(output) = run_output_with_timeout(
+            cmd,
+            Duration::from_secs(3),
+            &format!("{} send --cancel {session} --json", self.program),
+        )?
+        else {
+            return Ok(false);
+        };
+        if !output.status.success() {
+            return Ok(false);
+        }
+        let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+        let nothing = text.contains("nothing")
+            || text.contains("no message")
+            || text.contains("no queued")
+            || text.contains("none");
+        Ok(!nothing)
+    }
+
+    fn send_escape_key(&self, session: u32, project: Option<&str>) -> Result<()> {
+        let mut cmd = Command::new(&self.program);
+        if let Some(dir) = valid_project_dir(project) {
+            cmd.args(["-C", dir]);
+        }
+        cmd.args(["keys", &session.to_string(), "Escape", "--json"]);
+        let _ = run_output_with_timeout(
+            cmd,
+            Duration::from_secs(3),
+            &format!("{} keys {session} Escape", self.program),
+        );
+        Ok(())
+    }
+
+    fn screen_tail(
+        &self,
+        session: u32,
+        project: Option<&str>,
+        lines: usize,
+    ) -> Result<Option<String>> {
+        let mut cmd = Command::new(&self.program);
+        if let Some(dir) = valid_project_dir(project) {
+            cmd.args(["-C", dir]);
+        }
+        cmd.args([
+            "screen",
+            &session.to_string(),
+            "--lines",
+            &lines.max(1).to_string(),
+        ]);
+        let Some(output) = run_output_with_timeout(
+            cmd,
+            Duration::from_millis(2_500),
+            &format!("{} screen {session}", self.program),
+        )?
+        else {
+            return Ok(None);
+        };
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let cleaned = clean_screen_tail(&raw, 900);
+        Ok((!cleaned.is_empty()).then_some(cleaned))
+    }
+
+    fn pending_prompt(&self, session: u32, project: Option<&str>) -> Result<Option<String>> {
+        let mut cmd = Command::new(&self.program);
+        if let Some(dir) = valid_project_dir(project) {
+            cmd.args(["-C", dir]);
+        }
+        cmd.args(["answer", &session.to_string(), "--json"]);
+        // Hard 1.5s cap: Plexa's `local.view(Prompt)` otherwise waits 30s (`PATIENCE`)
+        // when no live prompt view is mounted for that session!
+        let Some(output) = run_output_with_timeout(
+            cmd,
+            Duration::from_millis(1_500),
+            &format!("{} answer {session} --json", self.program),
+        )?
+        else {
+            return Ok(None);
+        };
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+            return Ok(None);
+        };
+        if v.get("error").is_some() {
+            return Ok(None);
+        }
+        let mut parts = Vec::new();
+        if let Some(kind) = v["kind"].as_str().filter(|s| !s.trim().is_empty()) {
+            parts.push(format!("Kind: {}", kind.trim()));
+        }
+        if let Some(title) = v["title"].as_str().filter(|s| !s.trim().is_empty()) {
+            parts.push(title.trim().to_owned());
+        }
+        if let Some(questions) = v["questions"].as_array() {
+            for q in questions.iter().take(2) {
+                if let Some(text) = q["text"].as_str().filter(|s| !s.trim().is_empty())
+                    && !parts.iter().any(|p| p == text.trim())
+                {
+                    parts.push(text.trim().to_owned());
+                }
+                if let Some(opts) = q["options"].as_array() {
+                    let labels: Vec<String> = opts
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, o)| {
+                            o["label"]
+                                .as_str()
+                                .or_else(|| o.as_str())
+                                .map(|lbl| format!("{}. {}", i + 1, lbl.trim()))
+                        })
+                        .take(8)
+                        .collect();
+                    if !labels.is_empty() {
+                        parts.push(format!("Options: {}", labels.join(" | ")));
+                    }
+                }
+            }
+        }
+        let joined = parts.join(" — ");
+        let trimmed = joined.trim();
+        Ok((!trimmed.is_empty()).then(|| truncate_chars(trimmed, 500)))
+    }
+
+    fn answer_session(
+        &self,
+        session: u32,
+        project: Option<&str>,
+        option: Option<u32>,
+        text: Option<&str>,
+    ) -> Result<()> {
+        let mut cmd = Command::new(&self.program);
+        if let Some(dir) = valid_project_dir(project) {
+            cmd.args(["-C", dir]);
+        }
+        cmd.args(["answer", &session.to_string()]);
+        if let Some(txt) = text.filter(|t| !t.trim().is_empty()) {
+            cmd.args(["--text", txt.trim()]);
+        } else {
+            let opt = option.unwrap_or(1).max(1);
+            cmd.arg(opt.to_string());
+        }
+        cmd.arg("--json");
+        let Some(output) = run_output_with_timeout(
+            cmd,
+            Duration::from_secs(5),
+            &format!("{} answer {session}", self.program),
+        )?
+        else {
+            bail!("plexa answer #{session} timed out");
+        };
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            let out = String::from_utf8_lossy(&output.stdout);
+            bail!(
+                "plexa answer #{session} failed: {}{}",
+                err.trim(),
+                if out.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", out.trim())
+                }
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Strips ANSI escapes, box-drawing divider lines, and empty padding from a
+/// `plexa screen` capture so LLM prompts receive crisp live terminal content.
+pub fn clean_screen_tail(raw: &str, max_chars: usize) -> String {
+    let stripped = strip_ansi_escapes(raw);
+    let mut kept: Vec<String> = Vec::new();
+    for line in stripped.lines() {
+        let t = line.trim();
+        if t.is_empty() || t == ">" {
+            continue;
+        }
+        // Drop pure horizontal rules (`───`, `━━━`, `===`, `---`).
+        if t.chars()
+            .all(|c| matches!(c, '─' | '━' | '═' | '-' | '_' | ' ' | '│'))
+        {
+            continue;
+        }
+        // Drop standard TUI bottom chrome hints.
+        let lower = t.to_ascii_lowercase();
+        if lower.starts_with("esc to cancel")
+            || lower.starts_with("? for shortcuts")
+            || lower.starts_with("shift+tab")
+        {
+            continue;
+        }
+        kept.push(t.to_owned());
+    }
+    if kept.len() > 14 {
+        kept.drain(..kept.len() - 14);
+    }
+    let joined = kept.join(" | ");
+    truncate_chars(&joined, max_chars)
+}
+
+fn strip_ansi_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ('@'..='~').contains(&ch) {
+                        break;
+                    }
+                }
+            } else if matches!(chars.peek(), Some(']')) {
+                chars.next();
+                while let Some(ch) = chars.next() {
+                    if ch == '\x07' || (ch == '\x1b' && chars.peek() == Some(&'\\')) {
+                        if ch == '\x1b' {
+                            chars.next();
+                        }
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if !c.is_control() || c == '\n' || c == '\t' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Fetches a live, parallelized dossier (`plexa screen` + `plexa last` + live
+/// prompt text for fresh `needs_you`) of the top `max_sessions` currently active
+/// or recently active (<30 min) routable Plexa sessions.
+///
+/// Gives Voice Jimmy real-time visibility into what each active session is
+/// doing RIGHT THIS SECOND instead of guessing from stale memory.
+pub fn fetch_live_session_dossier<P: PlexaClient + Sync>(
+    plexa: &P,
+    sessions: &[PlexaSession],
+    max_sessions: usize,
+) -> String {
+    fetch_live_session_dossier_filtered(
+        plexa,
+        sessions,
+        max_sessions,
+        crate::operator::DEFAULT_STALE_HOURS,
+        &HashSet::new(),
+    )
+}
+
+/// Filtered version of [`fetch_live_session_dossier`] that respects `stale_hours`,
+/// excludes explicitly dismissed non-working sessions, and excludes Plexa
+/// restart-boot ghost tabs whose `active_at` was only bumped on server restart.
+pub fn fetch_live_session_dossier_filtered<P: PlexaClient + Sync>(
+    plexa: &P,
+    sessions: &[PlexaSession],
+    max_sessions: usize,
+    stale_hours: u64,
+    dismissed_sessions: &HashSet<u32>,
+) -> String {
+    if max_sessions == 0 {
+        return String::new();
+    }
+    let now = Utc::now();
+    // Even if the user picked `stale_hours == 0` ("Show All Open Sessions") for
+    // the index table, keep the live dossier bounded to genuinely fresh (<=24h)
+    // non-ghost sessions so ancient `needs_you` tabs never crowd out live work.
+    let live_stale_hours = if stale_hours == 0 { 24 } else { stale_hours };
+    let mut candidates: Vec<&PlexaSession> = sessions
+        .iter()
+        .filter(|s| {
+            if !s.is_routable() {
+                return false;
+            }
+            if !s.is_working() && dismissed_sessions.contains(&s.number) {
+                return false;
+            }
+            if !s.is_fresh_in_snapshot(sessions, now, live_stale_hours) {
+                return false;
+            }
+            s.is_working()
+                || s.needs_attention()
+                || s.is_active_within_secs_at(now, 30 * 60)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return String::new();
+    }
+    candidates.sort_by(|a, b| {
+        b.needs_attention()
+            .cmp(&a.needs_attention())
+            .then_with(|| b.is_working().cmp(&a.is_working()))
+            .then_with(|| b.active_utc().cmp(&a.active_utc()))
+            .then_with(|| a.number.cmp(&b.number))
+    });
+    candidates.truncate(max_sessions);
+
+    struct LiveEntry<'a> {
+        session: &'a PlexaSession,
+        screen: Option<String>,
+        last: Option<String>,
+        prompt: Option<String>,
+    }
+
+    let results: Vec<LiveEntry<'_>> = thread::scope(|scope| {
+        let handles: Vec<_> = candidates
+            .into_iter()
+            .map(|s| {
+                scope.spawn(move || {
+                    let proj = {
+                        let p = s.project_path();
+                        (!p.is_empty()).then_some(p)
+                    };
+                    let screen = plexa.screen_tail(s.number, proj, 14).ok().flatten();
+                    let last = plexa
+                        .last_message(s.number, proj)
+                        .ok()
+                        .flatten()
+                        .map(|t| {
+                            truncate_head_tail(
+                                &t.split_whitespace().collect::<Vec<_>>().join(" "),
+                                240,
+                                360,
+                            )
+                        });
+                    // Use `asking_text()` directly from `plexa list` (0 ms) + `screen_tail` (15 ms)
+                    // rather than `plexa answer`, which can block waiting on Plexa's view subscription
+                    // for stale/unmounted `needs_you` tabs.
+                    let prompt = if s.needs_attention() {
+                        s.asking_text()
+                    } else {
+                        None
+                    };
+                    LiveEntry {
+                        session: s,
+                        screen,
+                        last,
+                        prompt,
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+
+    let mut entries = Vec::new();
+    for LiveEntry {
+        session: s,
+        screen,
+        last,
+        prompt,
+    } in results
+    {
+        if screen.is_none() && last.is_none() && prompt.is_none() {
+            continue;
+        }
+        let age = s.human_age(now).unwrap_or_else(|| "now".into());
+        let mut block = format!(
+            "- #{} [{}] {} — \"{}\" (active={age})\n",
+            s.number,
+            s.status,
+            s.project_name(),
+            s.display_title()
+        );
+        if let Some(p) = prompt {
+            block.push_str(&format!("  LIVE prompt waiting now: {p}\n"));
+        }
+        if let Some(sc) = screen {
+            block.push_str(&format!("  LIVE screen now: {sc}\n"));
+        }
+        if let Some(l) = last {
+            block.push_str(&format!("  Last reply: {l}\n"));
+        }
+        entries.push(block);
+    }
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "LIVE ACTIVE SESSION DOSSIER (fetched RIGHT NOW from Plexa terminals — ALWAYS trust this live state over older conversation memory!):\n",
+    );
+    for e in entries {
+        out.push_str(&e);
+    }
+    out
+}
+
+fn extract_parenthetical(text: &str) -> Option<String> {
+    let start = text.find('(')?;
+    let rest = &text[start + 1..];
+    let end = rest.find(')')?;
+    let inner = rest[..end].trim();
+    (!inner.is_empty()).then(|| truncate_chars(inner, 60))
+}
+
+/// Default timings for live interactive Plexa interrupt + immediate send.
+pub const DEFAULT_INTERRUPT_POLL: Duration = Duration::from_millis(250);
+pub const DEFAULT_INTERRUPT_WAIT: Duration = Duration::from_millis(3_500);
+
+/// Atomically interrupts a Plexa agent session (retrying if it doesn't settle
+/// right away), optionally clears stale unbundled queued personal notes, and
+/// immediately delivers an urgent message once idle (or reports honestly if
+/// blocked on a `needs_you` prompt).
+pub fn interrupt_and_send_with_retry<P: PlexaClient>(
+    plexa: &P,
+    session: u32,
+    project_hint: Option<&str>,
+    message: Option<&str>,
+    replace_queued: bool,
+    poll_interval: Duration,
+    max_wait: Duration,
+) -> Result<InterruptSendReport> {
+    let sessions = plexa.list_sessions()?;
+    let target = sessions
+        .iter()
+        .find(|s| s.number == session)
+        .ok_or_else(|| anyhow::anyhow!("Session {session} was not found in Plexa."))?;
+    if !target.is_routable() {
+        bail!("Session {session} is a shell, not an AI agent session.");
+    }
+    // Always prefer the real directory path from live `plexa list` over a
+    // short display project hint like `"oathproof"` (which is not a folder path).
+    let target_dir = target.project_path();
+    let resolved_project = if !target_dir.is_empty() {
+        Some(target_dir.to_owned())
+    } else {
+        valid_project_dir(project_hint).map(str::to_owned)
+    };
+    let proj_ref = resolved_project.as_deref();
+
+    let mut commands = Vec::new();
+    let cleared_queue = if replace_queued {
+        let cleared = plexa
+            .cancel_queued_messages(session, proj_ref)
+            .unwrap_or(false);
+        if cleared {
+            commands.push(format!("plexa send --cancel {session}"));
+        }
+        cleared
+    } else {
+        false
+    };
+
+    let mut attempts = 0u32;
+    let mut became_idle;
+    let mut outcome;
+
+    if target.needs_attention() {
+        outcome = InterruptOutcome::NeedsUserPrompt(
+            target
+                .asking_text()
+                .unwrap_or_else(|| "your input".into()),
+        );
+        became_idle = false;
+    } else if !target.is_working() {
+        outcome = InterruptOutcome::AlreadyIdle;
+        became_idle = true;
+    } else {
+        attempts = 1;
+        commands.push(format!("plexa interrupt {session}"));
+        outcome = plexa.interrupt_session(session, proj_ref)?;
+        match outcome {
+            InterruptOutcome::AlreadyIdle => {
+                became_idle = true;
+            }
+            InterruptOutcome::NeedsUserPrompt(_) => {
+                became_idle = false;
+            }
+            InterruptOutcome::Interrupted => {
+                became_idle = false;
+                let started = Instant::now();
+                let retry_at = max_wait / 3;
+                let esc_at = (max_wait * 2) / 3;
+                while started.elapsed() < max_wait {
+                    if !poll_interval.is_zero() {
+                        thread::sleep(poll_interval);
+                    }
+                    if let Ok(fresh) = plexa.list_sessions()
+                        && let Some(cur) = fresh.iter().find(|s| s.number == session)
+                    {
+                        if cur.needs_attention() {
+                            outcome = InterruptOutcome::NeedsUserPrompt(
+                                cur.asking_text().unwrap_or_else(|| "your input".into()),
+                            );
+                            became_idle = false;
+                            break;
+                        }
+                        if !cur.is_working() {
+                            became_idle = true;
+                            break;
+                        }
+                    }
+                    let elapsed = started.elapsed();
+                    if attempts == 1 && elapsed >= retry_at {
+                        attempts = 2;
+                        commands.push(format!("plexa interrupt {session} (retry)"));
+                        if let Ok(next) = plexa.interrupt_session(session, proj_ref) {
+                            match next {
+                                InterruptOutcome::AlreadyIdle => {
+                                    became_idle = true;
+                                    break;
+                                }
+                                InterruptOutcome::NeedsUserPrompt(ask) => {
+                                    outcome = InterruptOutcome::NeedsUserPrompt(ask);
+                                    became_idle = false;
+                                    break;
+                                }
+                                InterruptOutcome::Interrupted => {}
+                            }
+                        }
+                    } else if attempts == 2 && elapsed >= esc_at {
+                        attempts = 3;
+                        commands.push(format!("plexa keys {session} Escape"));
+                        let _ = plexa.send_escape_key(session, proj_ref);
+                    }
+                }
+            }
+        }
+    }
+
+    let sent_message = if let Some(body) = message.filter(|m| !m.trim().is_empty()) {
+        plexa.send_message(session, proj_ref, body)?;
+        commands.push(format!("plexa send {session} -"));
+        true
+    } else {
+        false
+    };
+
+    let cleared_clause = if cleared_queue {
+        ", cleared older queued notes,"
+    } else {
+        ""
+    };
+    let spoken_summary = match (&outcome, became_idle, sent_message) {
+        (InterruptOutcome::Interrupted, true, true) => {
+            format!("Interrupted session {session}{cleared_clause} and delivered your update right now.")
+        }
+        (InterruptOutcome::Interrupted, false, true) => {
+            format!(
+                "Sent interrupt to session {session}{cleared_clause} and placed your update right behind it, though it is still finishing a subprocess."
+            )
+        }
+        (InterruptOutcome::AlreadyIdle, _, true) => {
+            format!("Session {session} was already idle — delivered your update right now.")
+        }
+        (InterruptOutcome::NeedsUserPrompt(ask), _, true) => {
+            format!(
+                "Session {session} is paused waiting on a prompt ({ask}) — I placed your update right behind it, or tell me to answer session {session}."
+            )
+        }
+        (InterruptOutcome::Interrupted, true, false) => {
+            if cleared_queue {
+                format!("Interrupted session {session} and cleared its queued notes — it's stopped and ready.")
+            } else {
+                format!("Interrupted session {session} — it's stopped and ready.")
+            }
+        }
+        (InterruptOutcome::Interrupted, false, false) => {
+            format!(
+                "Sent interrupt to session {session}, though it's still finishing a subprocess."
+            )
+        }
+        (InterruptOutcome::AlreadyIdle, _, false) => {
+            if cleared_queue {
+                format!("Session {session} is already idle and I cleared its queued notes.")
+            } else {
+                format!("Session {session} is already idle.")
+            }
+        }
+        (InterruptOutcome::NeedsUserPrompt(ask), _, false) => {
+            format!(
+                "Session {session} isn't mid-turn — it's paused waiting on a prompt ({ask}). Tell me how you want to answer it."
+            )
+        }
+    };
+
+    Ok(InterruptSendReport {
+        session,
+        outcome,
+        became_idle,
+        attempts,
+        cleared_queue,
+        sent_message,
+        commands,
+        spoken_summary,
+    })
 }
 
 /// Compact token-efficient listing of all routable Plexa sessions for the LLM router.
 pub fn format_session_index(sessions: &[PlexaSession]) -> String {
     format_filtered_session_index(sessions, Utc::now(), 0).0
+}
+
+/// Convenience wrapper around [`format_filtered_session_index`] using `Utc::now()`.
+pub fn format_filtered_session_index_now(
+    sessions: &[PlexaSession],
+    stale_hours: u64,
+) -> (String, usize) {
+    format_filtered_session_index(sessions, Utc::now(), stale_hours)
 }
 
 /// Formats active/fresh routable Plexa sessions sorted by priority (`needs_you`,
@@ -244,7 +1098,7 @@ pub fn format_filtered_session_index(
     let mut fresh: Vec<&PlexaSession> = Vec::new();
     let mut hidden_stale = 0usize;
     for s in sessions.iter().filter(|s| s.is_routable()) {
-        if s.is_fresh(now, stale_hours) {
+        if s.is_fresh_in_snapshot(sessions, now, stale_hours) {
             fresh.push(s);
         } else {
             hidden_stale += 1;
@@ -379,6 +1233,24 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Preserves both the opening summary AND the closing tail (`Still open`,
+/// `Weak spots`, `Remaining steps`, `Next I'll...`) when a reply exceeds the
+/// budget so Auto-Pilot and Watchdog never miss open bugs at the bottom of a
+/// long agent message.
+pub(crate) fn truncate_head_tail(text: &str, head_chars: usize, tail_chars: usize) -> String {
+    let total = text.chars().count();
+    let max_total = head_chars.saturating_add(tail_chars);
+    if total <= max_total {
+        return text.to_owned();
+    }
+    let head: String = text.chars().take(head_chars).collect();
+    let tail: String = text
+        .chars()
+        .skip(total.saturating_sub(tail_chars))
+        .collect();
+    format!("{head}\n...[middle truncated]...\n{tail}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +1266,7 @@ mod tests {
             project: Some(project.into()),
             folder: Some(project.into()),
             branch: None,
+            started_at: None,
             active_at: Some("2026-12-21T02:00:00Z".into()),
             asking: None,
             unread: false,
@@ -403,7 +1276,7 @@ mod tests {
     }
 
     #[test]
-    fn filters_stale_idle_sessions_while_keeping_working_and_needs_you() {
+    fn filters_stale_idle_and_stale_needs_you_sessions_while_keeping_fresh_and_working() {
         let now = DateTime::parse_from_rfc3339("2026-12-21T06:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
@@ -414,14 +1287,87 @@ mod tests {
         let mut stale_waiting = sample_session(2, "/hq/venueoutlook", "Waiting prompt", "agy");
         stale_waiting.status = "needs_you".into();
         stale_waiting.active_at = Some("2026-12-10T00:00:00Z".into());
+        let mut fresh_waiting = sample_session(54, "/hq/oathproof", "Fresh prompt", "claude");
+        fresh_waiting.status = "needs_you".into();
+        fresh_waiting.active_at = Some("2026-12-21T05:45:00Z".into());
+        let mut working_old_ts = sample_session(56, "/hq/oathproof", "Long build", "agy");
+        working_old_ts.status = "working".into();
+        working_old_ts.active_at = Some("2026-12-20T00:00:00Z".into());
 
-        let (index, hidden) =
-            format_filtered_session_index(&[recent, stale_idle, stale_waiting], now, 24);
-        assert_eq!(hidden, 1);
+        let (index, hidden) = format_filtered_session_index(
+            &[
+                recent,
+                stale_idle,
+                stale_waiting,
+                fresh_waiting,
+                working_old_ts,
+            ],
+            now,
+            24,
+        );
+        assert_eq!(hidden, 2);
         assert!(index.contains("#76"));
         assert!(index.contains("active=30m ago"));
-        assert!(index.contains("#2"), "needs_you must never be hidden");
+        assert!(index.contains("#54"), "fresh needs_you within window must be shown");
+        assert!(index.contains("#56"), "actively working session must always be shown");
+        assert!(!index.contains("#2"), "11-day-old needs_you session must be hidden");
         assert!(!index.contains("#10"), "old idle session should be hidden");
+    }
+
+    #[test]
+    fn detects_plexa_restart_boot_artifact_and_excludes_from_fresh_and_dossier() {
+        // Reproduces the exact VenueOutlook #2 incident: Plexa restarted at 22:08:10Z,
+        // restoring 4 old sessions whose active_at stayed days earlier, while #2's
+        // PTY redraw bumped active_at to 22:08:20Z (+10s) with status=needs_you.
+        let now = DateTime::parse_from_rfc3339("2026-12-22T03:15:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let restart = "2026-12-21T22:08:10Z";
+        let mut s1 = sample_session(1, "/hq/asset-studio", "Old 1", "agy");
+        s1.started_at = Some(restart.into());
+        s1.active_at = Some("2026-12-19T22:08:44Z".into());
+        let mut s3 = sample_session(3, "/hq/scrumble", "Old 3", "agy");
+        s3.started_at = Some(restart.into());
+        s3.active_at = Some("2026-12-19T22:08:44Z".into());
+        let mut s4 = sample_session(4, "/hq/venueoutlook", "Old 4", "agy");
+        s4.started_at = Some(restart.into());
+        s4.active_at = Some("2026-12-19T09:26:24Z".into());
+
+        let mut venue2 = sample_session(
+            2,
+            "/hq/venueoutlook",
+            "Brainstorming Unique Project Details",
+            "agy",
+        );
+        venue2.status = "needs_you".into();
+        venue2.asking = Some(serde_json::json!("Approve plan"));
+        venue2.started_at = Some("2026-12-21T22:08:10.627Z".into());
+        venue2.active_at = Some("2026-12-21T22:08:20.184Z".into());
+
+        // Real session that actually ran AFTER the restart:
+        let mut real_active = sample_session(49, "/hq/oathproof", "Enemies", "agy");
+        real_active.status = "idle".into();
+        real_active.started_at = Some("2026-12-21T22:08:14Z".into());
+        real_active.active_at = Some("2026-12-22T03:10:00Z".into());
+
+        // Brand-new session started 20s ago that quickly hit needs_you (NOT a restart ghost!):
+        let mut brand_new = sample_session(59, "/hq/jimmy", "New task", "claude");
+        brand_new.status = "needs_you".into();
+        brand_new.asking = Some(serde_json::json!("Allow Bash?"));
+        brand_new.started_at = Some("2026-12-22T03:14:30Z".into());
+        brand_new.active_at = Some("2026-12-22T03:14:40Z".into());
+
+        let all = vec![s1, s3, s4, venue2.clone(), real_active.clone(), brand_new.clone()];
+        assert!(venue2.is_restart_boot_artifact(&all));
+        assert!(!real_active.is_restart_boot_artifact(&all));
+        assert!(!brand_new.is_restart_boot_artifact(&all));
+
+        // Even with a 24h stale window, VenueOutlook #2 is filtered out!
+        let (index_24h, hidden_24h) = format_filtered_session_index(&all, now, 24);
+        assert!(!index_24h.contains("#2"), "restart ghost #2 must be hidden even at 24h: {index_24h}");
+        assert!(index_24h.contains("#49"));
+        assert!(index_24h.contains("#59"));
+        assert_eq!(hidden_24h, 4);
     }
 
     #[test]
@@ -457,5 +1403,150 @@ mod tests {
         assert!(hotwords.iter().any(|w| w == "POE2 Build Engine"));
         assert!(hotwords.iter().any(|w| w == "Vermintide"));
         assert!(hotwords.iter().any(|w| w == "Austin's Elite"));
+    }
+
+    #[test]
+    fn interrupt_and_send_clears_queue_retries_until_idle_and_handles_prompts_and_idle() {
+        use std::sync::{Arc, Mutex};
+
+        struct FakeInterruptPlexa {
+            statuses: Mutex<Vec<&'static str>>,
+            asking: Mutex<Option<&'static str>>,
+            interrupts: Mutex<u32>,
+            cancels: Mutex<u32>,
+            sent: Mutex<Vec<String>>,
+            has_queued: bool,
+        }
+
+        impl PlexaClient for FakeInterruptPlexa {
+            fn list_sessions(&self) -> Result<Vec<PlexaSession>> {
+                let mut q = self.statuses.lock().unwrap();
+                let st = if q.len() > 1 { q.remove(0) } else { q[0] };
+                let mut s = sample_session(50, "/hq/oathproof", "Direct3D", "agy");
+                s.status = st.into();
+                s.asking = self.asking.lock().unwrap().map(|a| serde_json::json!(a));
+                Ok(vec![s])
+            }
+            fn last_message(&self, _: u32, _: Option<&str>) -> Result<Option<String>> {
+                Ok(None)
+            }
+            fn send_message(&self, _: u32, _: Option<&str>, msg: &str) -> Result<()> {
+                self.sent.lock().unwrap().push(msg.to_owned());
+                Ok(())
+            }
+            fn interrupt_session(&self, _: u32, _: Option<&str>) -> Result<InterruptOutcome> {
+                *self.interrupts.lock().unwrap() += 1;
+                Ok(InterruptOutcome::Interrupted)
+            }
+            fn cancel_queued_messages(&self, _: u32, _: Option<&str>) -> Result<bool> {
+                *self.cancels.lock().unwrap() += 1;
+                Ok(self.has_queued)
+            }
+        }
+
+        // 1. Working -> clears stale queued notes -> interrupts -> polls to idle -> sends immediately!
+        let working = Arc::new(FakeInterruptPlexa {
+            statuses: Mutex::new(vec!["working", "working", "idle"]),
+            asking: Mutex::new(None),
+            interrupts: Mutex::new(0),
+            cancels: Mutex::new(0),
+            sent: Mutex::new(vec![]),
+            has_queued: true,
+        });
+        let rep = interrupt_and_send_with_retry(
+            &*working,
+            50,
+            None,
+            Some("URGENT bundled decimation update"),
+            true,
+            Duration::from_millis(5),
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert_eq!(rep.outcome, InterruptOutcome::Interrupted);
+        assert!(rep.became_idle);
+        assert!(rep.cleared_queue);
+        assert!(rep.sent_message);
+        assert_eq!(*working.cancels.lock().unwrap(), 1);
+        assert_eq!(working.sent.lock().unwrap().len(), 1);
+        assert!(rep.spoken_summary.contains("Interrupted session 50"));
+        assert!(rep.spoken_summary.contains("delivered your update right now"));
+
+        // 2. Already idle -> zero error, delivers immediately!
+        let idle = FakeInterruptPlexa {
+            statuses: Mutex::new(vec!["idle"]),
+            asking: Mutex::new(None),
+            interrupts: Mutex::new(0),
+            cancels: Mutex::new(0),
+            sent: Mutex::new(vec![]),
+            has_queued: false,
+        };
+        let rep_idle = interrupt_and_send_with_retry(
+            &idle,
+            50,
+            None,
+            Some("Do X now"),
+            true,
+            Duration::from_millis(5),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        assert_eq!(rep_idle.outcome, InterruptOutcome::AlreadyIdle);
+        assert_eq!(*idle.interrupts.lock().unwrap(), 0);
+        assert!(rep_idle.sent_message);
+
+        // 3. Paused on a Continue / needs_you prompt -> reports the exact blocking prompt!
+        let prompt = FakeInterruptPlexa {
+            statuses: Mutex::new(vec!["needs_you"]),
+            asking: Mutex::new(Some("Continue?")),
+            interrupts: Mutex::new(0),
+            cancels: Mutex::new(0),
+            sent: Mutex::new(vec![]),
+            has_queued: false,
+        };
+        let rep_prompt = interrupt_and_send_with_retry(
+            &prompt,
+            50,
+            None,
+            Some("Urgent fix"),
+            false,
+            Duration::from_millis(5),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        assert_eq!(
+            rep_prompt.outcome,
+            InterruptOutcome::NeedsUserPrompt("Continue?".into())
+        );
+        assert!(rep_prompt.sent_message);
+        assert!(rep_prompt.spoken_summary.contains("Continue?"));
+
+        // 4. Short display project name ("oathproof") must NEVER override real directory path!
+        assert!(valid_project_dir(Some("oathproof")).is_none());
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            valid_project_dir(Some(tmp.path().to_str().unwrap())),
+            tmp.path().to_str()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_output_with_timeout_drains_large_stdout_without_pipe_deadlock() {
+        // Write 200 KB (> 64 KB Linux pipe buffer) and verify it finishes immediately.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "head -c 200000 /dev/zero | tr '\\0' 'x'"]);
+        let out = run_output_with_timeout(cmd, Duration::from_secs(3), "large stdout")
+            .unwrap()
+            .expect("must not deadlock or time out");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 200_000);
+
+        // Hanging process is killed cleanly at timeout.
+        let mut slow = Command::new("sleep");
+        slow.arg("5");
+        let timed_out =
+            run_output_with_timeout(slow, Duration::from_millis(80), "slow cmd").unwrap();
+        assert!(timed_out.is_none());
     }
 }

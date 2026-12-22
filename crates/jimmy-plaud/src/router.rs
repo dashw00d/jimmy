@@ -1152,6 +1152,7 @@ mod tests {
             project: Some(project.into()),
             folder: Some(project.into()),
             branch: None,
+            started_at: None,
             active_at: Some("2026-12-21T02:00:00Z".into()),
             asking: None,
             unread: false,

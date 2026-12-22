@@ -13,7 +13,7 @@
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-64748b)](#install)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-[Download Latest Release](https://github.com/dashw00d/jimmy/releases/latest) · [Tray Icon Guide](#system-tray--status-guide) · [Zero-Config Onboarding](#zero-config-onboarding) · [Features](#features) · [CLI & Server](#usage-examples)
+[Download Latest Release](https://github.com/dashw00d/jimmy/releases/latest) · [Tray Icon Guide](#system-tray--status-guide) · [Meeting Recorder](#meeting-recorder) · [Zero-Config Onboarding](#zero-config-onboarding) · [Features](#features) · [CLI & Server](#usage-examples)
 
 </div>
 
@@ -49,8 +49,22 @@ Jimmy's traffic-light tray icon answers **"Can I talk right now?"** at a glance 
 | <img src="docs/assets/tray-hearing.png" width="44" alt="Hearing You" /> | **Hearing You** | Green + `\|‖\|` bars — actively picking up your voice; plays a soft courtesy *boop* ~0.6s after you pause so you know your chunk was transcribed. |
 | <img src="docs/assets/tray-thinking.png" width="44" alt="Thinking" /> | **Thinking** | Warm amber + `•••` — Voice Jimmy is routing or preparing your spoken answer. |
 | <img src="docs/assets/tray-speaking.png" width="44" alt="Speaking" /> | **Speaking** | Sky blue + `•))` — Jimmy is speaking aloud. Interrupt naturally anytime; Jimmy tracks word position and resumes where it left off. |
-| <img src="docs/assets/tray-multi.png" width="44" alt="Multi-State" /> | **Concurrent Badges** | Gold corner `▸` = background **Action Jimmy** executing a queued task; Orange corner `!` = paused speech or unresolved go-ahead waiting on you. |
+| <img src="docs/assets/tray-multi.png" width="44" alt="Multi-State" /> | **Concurrent Badges** | Red top-left `●` = recording meeting (mic + system audio); Gold bottom-right `▸` = background **Action Jimmy** executing a queued task; Orange bottom-left `!` = paused speech or unresolved go-ahead waiting on you. |
 | <img src="docs/assets/tray-muted.png" width="44" alt="Mic Muted" /> | **Mic Muted** | Red slash — mic off. Toggle anytime with **`Ctrl+Alt+M`** or left-clicking the tray icon. |
+
+## Meeting Recorder
+
+Record 1-on-1 Discord calls, Zoom/Meet sessions, or quick voice syncs hands-free with automatic dual-track speaker separation (your microphone vs. computer audio) and structured Markdown notes:
+
+- **Start recording:** Say **"Hey Jimmy, start meeting"** (or **"start meeting with Alex"**, **"record this conversation"**, **"record this call"**), or click **Start Meeting Recording** in the system tray menu.
+- **Captures both sides cleanly:** Records your echo-cancelled microphone (`You` → `mic.wav`) and incoming computer/Discord loopback audio (`Other` or named participant → `system.wav`) simultaneously on **Linux (PipeWire)** and **Windows (WASAPI)**, keeping tracks time-aligned even if you mute your mic mid-call.
+- **Stays quiet during the call:** Displays a crimson top-left **`●`** REC badge on the tray icon and automatically holds proactive updates, Action Jimmy announcements, and reminders so Jimmy never talks over your meeting.
+- **Stop & auto-summarize:** Say **"Hey Jimmy, stop meeting"** (or **"stop recording"** / tray menu). Jimmy finalizes a stereo `mixed.wav` (Left = `You`, Right = `Other`), transcribes both tracks offline on **CPU with Parakeet TDT 0.6B** (0 MB VRAM, deduplicating any speaker bleed), and saves a timestamped **`meeting.md`** + **`meeting.json`** with title, executive summary, key points, decisions, action items, open questions, and `[MM:SS]` diarized transcript under `~/.local/share/jimmy/notes/meetings/<id>/` (`%LOCALAPPDATA%\jimmy\notes\meetings\<id>\` on Windows) before reading a quick spoken recap aloud.
+
+```sh
+jimmy notes meetings              # list recorded meetings
+jimmy notes meetings --show last  # print the latest Markdown meeting note
+```
 
 ## Install
 
@@ -79,6 +93,7 @@ This downloads the latest release for Linux or macOS, checks its SHA-256, and in
 - **Natural Hands-Free UX:** Instant `"Hey Jimmy"` wake reply (customizable `--wake` names + local `<name> repeat`), generous 4s pause tolerance with a **~0.6s post-speech courtesy bleep**, 12s follow-up window, safe non-F-key global hotkeys (**`Ctrl+Alt+M`** mute, **Hold `Mouse3`** push-to-talk), and word-level interruption resume.
 - **24/7 Plexa Voice Operator + Standalone Assistant:** Automatically connects to **Plexa** when installed (live session routing, `/swarm` launches, SHA-256 deduplicated proactive finished/`needs_you` updates, unresolved go-ahead reminders) or runs cleanly in **Standalone Assistant** mode with **Claude Code (`sonnet`)**, **Codex**, **OpenCode**, or **Agy**.
 - **Echo Cancellation & Bluetooth Smarts (Linux):** Built-in **PipeWire WebRTC AEC3** with automatic Bluetooth A2DP play-delay calibration cancels TV, game, and speaker audio out of your mic, plus automatic fallback when a Bluetooth headset is in playback-only A2DP mode.
+- **Dual-Track Meeting Recorder (`"Hey Jimmy, start meeting"`):** Simultaneously captures your microphone (`You`) and computer/Discord loopback audio (`Other`) on Linux (PipeWire) and Windows (WASAPI), stays quiet during calls with a crimson **`●`** tray badge, transcribes offline on CPU with bleed deduplication, and saves structured Markdown + JSON summaries, action items, and WAV tracks (`jimmy notes meetings`).
 - **Local Thought Vault & Action Log (`jimmy notes`):** Saves every spoken turn as WAV + JSON + Markdown under `~/.local/share/jimmy/notes` (`%LOCALAPPDATA%\jimmy\notes` on Windows) alongside a persistent `action-log.jsonl` and `unresolved.json` tracker.
 - **Native Tray & Keep Awake:** Windows Win32 and Linux KDE Plasma system tray apps with live backend/model switching, mute/cue toggles, and optional **Keep Awake** (`--keep-awake`, 1px virtual mouse nudge every 60s).
 - **Text-to-speech** with **Phonon 31m** (24 kHz English, custom voices via `--voice-file`, speed 0.5–2.0x).
@@ -104,6 +119,7 @@ target/release/jimmy transcribe hello.wav
 target/release/jimmy doctor --json             # full synthesis and transcription self-test
 target/release/jimmy plaud                     # local Plaud mode: say "Hey Jimmy" to route thoughts to Plexa
 target/release/jimmy notes list                # inspect local Plaud vault & inbox notes
+target/release/jimmy notes meetings            # list recorded dual-track meetings & summaries
 target/release/jimmy talk                      # say "Hey Jimmy", then ask a question
 target/release/jimmy serve --bind 127.0.0.1:7071
 ```

@@ -20,6 +20,7 @@ pub enum ControlAction {
     SetMute(bool),
     PttStart,
     PttStop,
+    RunWatchdog,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1055,6 +1056,10 @@ mod platform {
                     "ptt-stop" => {
                         on_action(ControlAction::PttStop);
                         "stopped\n"
+                    }
+                    "watchdog" => {
+                        on_action(ControlAction::RunWatchdog);
+                        "triggered\n"
                     }
                     "status" => {
                         if mic_muted.load(Ordering::Acquire) {

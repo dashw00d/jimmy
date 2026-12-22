@@ -13,14 +13,23 @@ use clap::{Args, Subcommand, ValueEnum};
 use jimmy_plaud::{
     ACTION_AGENT_INSTRUCTIONS, ActionKind, ActionLog, ActionLogEntry, ActionStatus,
     ActionTaskResult, ActionWorkerHandle, AgyRouter, BackendKind, BackendRole, BackendSpec,
-    CliPlexaClient, DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_OPERATOR_MODEL, DEFAULT_STALE_HOURS,
-    DetectedBackend, DetectedEnvironment, DualAgentOperator, MissingCliBackend, NoteRecord,
-    NoteStatus, OperatorBackend, OperatorConfig, PlaudConfig, PlaudEngine, PlexaClient,
-    PlexaEventKind, PlexaEventUpdate, PlexaEventWatcher, PlexaOperator,
+    CliPlexaClient, DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_INTERRUPT_POLL, DEFAULT_INTERRUPT_WAIT,
+    DEFAULT_OPERATOR_MODEL, DEFAULT_STALE_HOURS, DEFAULT_UNRESOLVED_STALE_SECS,
+    DEFAULT_WATCHDOG_WINDOW_HOURS, DetectedBackend, DetectedEnvironment, DualAgentOperator,
+    MEETING_SUMMARIZER_INSTRUCTIONS, MeetingRecord, MeetingRecorder, MeetingVault, MicTap,
+    MissingCliBackend, NoteRecord, NoteStatus, OperatorBackend, OperatorConfig, PlaudConfig,
+    PlaudEngine, PlexaClient, PlexaEventKind, PlexaEventUpdate, PlexaEventWatcher, PlexaOperator,
     STANDALONE_ACTION_INSTRUCTIONS, STANDALONE_VOICE_INSTRUCTIONS, StreamCallbacks,
-    UnresolvedTracker, VOICE_AGENT_INSTRUCTIONS, Vault, build_operator_backend,
-    extract_touched_sessions, looks_like_waiting_for_approval, spawn_plexa_event_watcher,
+    UnresolvedTracker, VOICE_AGENT_INSTRUCTIONS, Vault, WATCHDOG_SYSTEM_INSTRUCTIONS,
+    WatchdogConfig, WatchdogDecisionKind, WatchdogSweepReport, build_operator_backend,
+    extract_touched_sessions, interrupt_and_send_with_retry, looks_like_waiting_for_approval,
+    run_watchdog_sweep, save_meeting_record, spawn_plexa_event_watcher,
+    summarize_meeting_transcript, transcribe_meeting_tracks,
 };
+
+/// Shared offline CPU speech-to-text callback used to transcribe dual-track
+/// meeting recordings in the background without loading a second model.
+pub type MeetingTranscriber = Arc<dyn Fn(&[i16]) -> Result<String> + Send + Sync>;
 use jimmy_proto::{ClientEvent, Configure, EndReason, Mode, ServerEvent, Turn};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -88,6 +97,9 @@ pub struct PlaudArgs {
     /// Disable automatic spoken summaries when Plexa agents finish or ask for input (enabled by default).
     #[arg(long)]
     pub no_auto_updates: bool,
+    /// Disable Auto-Pilot mode (by default, Jimmy automatically approves routine permission prompts and keeps agents working, escalating only for destructive actions or real human judgment).
+    #[arg(long, env = "JIMMY_NO_AUTO_PILOT")]
+    pub no_auto_pilot: bool,
     /// Which sessions trigger automatic finish/needs-you updates (`all` or `touched`).
     #[arg(long, value_enum, default_value_t = UpdateScope::All)]
     pub auto_updates_scope: UpdateScope,
@@ -115,8 +127,8 @@ pub struct PlaudArgs {
     /// Optional Markdown/text file of extra personal instructions for Jimmy (defaults to ~/.config/jimmy/operator.md if present).
     #[arg(long, env = "JIMMY_OPERATOR_INSTRUCTIONS")]
     pub instructions_file: Option<PathBuf>,
-    /// Rotate the persistent `agy` operator process after this many turns to keep latency snappy.
-    #[arg(long, default_value_t = 25)]
+    /// Rotate the persistent `agy` operator process after this many turns to keep context fresh and latency snappy.
+    #[arg(long, default_value_t = 12)]
     pub max_operator_turns: u32,
     /// Disable automatic background update checks against official GitHub Releases.
     #[arg(long, env = "JIMMY_NO_SELF_UPDATE")]
@@ -149,6 +161,9 @@ impl PlaudArgs {
             stop_word: std::env::var("JIMMY_STOP_WORD")
                 .unwrap_or_else(|_| "over and out,send it".into()),
             no_auto_updates: false,
+            no_auto_pilot: std::env::var("JIMMY_NO_AUTO_PILOT")
+                .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+                .unwrap_or(false),
             auto_updates_scope: UpdateScope::All,
             include_subagents: false,
             stale_hours: std::env::var("JIMMY_STALE_HOURS")
@@ -163,7 +178,7 @@ impl PlaudArgs {
             instructions_file: std::env::var("JIMMY_OPERATOR_INSTRUCTIONS")
                 .ok()
                 .map(PathBuf::from),
-            max_operator_turns: 25,
+            max_operator_turns: 12,
             no_self_update: std::env::var("JIMMY_NO_SELF_UPDATE")
                 .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
                 .unwrap_or(false),
@@ -211,6 +226,182 @@ pub fn save_assistant_prefs(backend: Option<BackendKind>, model: Option<String>)
     if fs::write(&tmp, encoded).is_ok() {
         let _ = fs::rename(&tmp, &path);
     }
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct WatchdogArgs {
+    /// Run the watchdog sweep directly in this process instead of signaling the running `jimmy-plaud` daemon.
+    #[arg(long)]
+    pub standalone: bool,
+    /// Require the running `jimmy-plaud` daemon (do not fall back to standalone mode if the socket is unavailable).
+    #[arg(long, conflicts_with = "standalone")]
+    pub daemon_only: bool,
+    /// Preview which sessions would be evaluated/poked without sending anything to Plexa or updating watchdog state.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Ignore the per-session same-turn cache and min-idle grace window (useful for manual verification).
+    #[arg(long)]
+    pub force: bool,
+    /// Only inspect sessions active within this many hours (default: 4).
+    #[arg(long, default_value_t = DEFAULT_WATCHDOG_WINDOW_HOURS)]
+    pub window_hours: u64,
+    /// Maximum number of candidate sessions to inspect in one sweep.
+    #[arg(long, default_value_t = 4)]
+    pub max_sessions: usize,
+    /// Relay/assistant CLI backend for standalone sweeps (`auto`, `agy`, `claude`, `codex`, `opencode`).
+    #[arg(long, env = "JIMMY_BACKEND")]
+    pub backend: Option<String>,
+    /// Assistant model for standalone sweeps.
+    #[arg(long, env = "JIMMY_ROUTER_MODEL")]
+    pub router_model: Option<String>,
+    /// Override the local Plaud notes directory (stores `watchdog-state.json`, `action-log.jsonl`, `unresolved.json`).
+    #[arg(long, env = "JIMMY_NOTES_DIR")]
+    pub notes_dir: Option<PathBuf>,
+}
+
+pub fn run_watchdog_cli(
+    args: WatchdogArgs,
+    config_notes_dir: Option<PathBuf>,
+    config_router_model: Option<String>,
+    json: bool,
+) -> Result<()> {
+    // Primary path: poke the live `jimmy-plaud` daemon over its Unix control socket
+    // so it shares Auto-Pilot state, warm LLM process, and voice/meeting coordination.
+    if !args.standalone && !args.dry_run && !args.force {
+        match hotkey::send_control("watchdog") {
+            Ok(status) => {
+                if json {
+                    print_json(&serde_json::json!({
+                        "mode": "daemon",
+                        "status": status,
+                    }))?;
+                } else {
+                    println!("jimmy watchdog: {status} (via running jimmy-plaud daemon)");
+                }
+                return Ok(());
+            }
+            Err(err) if args.daemon_only => return Err(err),
+            Err(_) => {
+                if !json {
+                    eprintln!(
+                        "jimmy watchdog: daemon socket unavailable — running standalone Auto-Pilot sweep..."
+                    );
+                }
+            }
+        }
+    }
+
+    let vault = resolve_vault(args.notes_dir, config_notes_dir)?;
+    let action_log = ActionLog::for_vault(vault.root());
+    let unresolved = UnresolvedTracker::for_vault(vault.root());
+    let detected = DetectedEnvironment::probe();
+    if !detected.has_plexa() {
+        if json {
+            print_json(&serde_json::json!({
+                "mode": "standalone",
+                "skipped": true,
+                "reason": "Plexa CLI not found",
+            }))?;
+        } else {
+            println!("jimmy watchdog: Plexa CLI not detected; nothing to sweep.");
+        }
+        return Ok(());
+    }
+    let plexa_bin = detected
+        .plexa_bin
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "plexa".into());
+    let saved = load_assistant_prefs();
+    let explicit_backend = args
+        .backend
+        .as_deref()
+        .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("auto"))
+        .map(|raw| {
+            BackendKind::parse(raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unknown --backend \"{raw}\" (expected: auto, agy, claude, codex, or opencode)"
+                )
+            })
+        })
+        .transpose()?;
+    let chosen = detected.choose_backend(explicit_backend.or(saved.backend));
+    let explicit_model = args
+        .router_model
+        .or(config_router_model)
+        .filter(|s| !s.trim().is_empty());
+    let saved_model = if chosen.as_ref().map(|b| b.kind) == saved.backend {
+        saved.model.filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
+    let model = explicit_model
+        .or(saved_model)
+        .unwrap_or_else(|| {
+            chosen
+                .as_ref()
+                .map(|b| b.kind.default_model().to_owned())
+                .unwrap_or_else(|| DEFAULT_OPERATOR_MODEL.to_owned())
+        });
+    let mut backend: Box<dyn OperatorBackend> = match chosen {
+        Some(det) => build_operator_backend(BackendSpec {
+            kind: det.kind,
+            program: det.program,
+            model,
+            notes_dir: vault.root().to_path_buf(),
+            cwd_name: ".watchdog-cwd".into(),
+            system_instructions: WATCHDOG_SYSTEM_INSTRUCTIONS.to_owned(),
+            custom_instructions_file: None,
+            max_turns: 8,
+            timeout: Duration::from_secs(60),
+            role: BackendRole::Voice,
+        }),
+        None => Box::new(MissingCliBackend::new(
+            "No AI CLI detected (install Claude Code, Codex, OpenCode, or Agy).",
+        )),
+    };
+    let cfg = WatchdogConfig {
+        window_hours: args.window_hours.max(1),
+        max_candidates_per_sweep: args.max_sessions.max(1),
+        dry_run: args.dry_run,
+        force: args.force,
+        ..WatchdogConfig::default()
+    };
+    let plexa = CliPlexaClient::new(plexa_bin);
+    let cancel = AtomicBool::new(false);
+    let report = run_watchdog_sweep(
+        &plexa,
+        &mut *backend,
+        vault.root(),
+        &action_log,
+        &unresolved,
+        &cfg,
+        &cancel,
+    )?;
+    if json {
+        print_json(&serde_json::json!({
+            "mode": "standalone",
+            "report": report,
+        }))?;
+    } else {
+        println!("{}", report.summary_line());
+        for o in &report.outcomes {
+            let tag = if o.safety_blocked {
+                " [SAFETY-BLOCKED]"
+            } else if o.executed {
+                " [EXECUTED]"
+            } else if report.dry_run {
+                " [DRY-RUN]"
+            } else {
+                ""
+            };
+            println!(
+                "  - #{} {} — \"{}\" [{}] => {:?}{tag}: {}",
+                o.session_number, o.project, o.title, o.status, o.decision, o.reason
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -326,6 +517,17 @@ pub enum NotesCommand {
         /// Dismiss all currently open unresolved items.
         #[arg(long)]
         clear: bool,
+        #[arg(long, env = "JIMMY_NOTES_DIR")]
+        notes_dir: Option<PathBuf>,
+    },
+    /// List or view recorded dual-track meetings (mic + system audio transcripts & summaries).
+    Meetings {
+        /// Show the full Markdown note for a meeting ID, prefix, or "last".
+        #[arg(long)]
+        show: Option<String>,
+        /// Maximum number of meetings to list (newest first, 0 = all).
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
         #[arg(long, env = "JIMMY_NOTES_DIR")]
         notes_dir: Option<PathBuf>,
     },
@@ -695,12 +897,73 @@ impl PlaudBrain {
         }
     }
 
+    fn set_auto_pilot(&mut self, enabled: bool) {
+        if let Self::DualAgent(dual) = self {
+            dual.config.auto_pilot = enabled;
+            dual.op.set_auto_pilot(enabled);
+        }
+    }
+
     fn reset_context(&mut self) {
         match self {
             Self::DualAgent(dual) => dual.op.reset_context(),
             Self::Operator { op, .. } => op.reset_context(),
             _ => {}
         }
+    }
+
+    fn run_watchdog_sweep(
+        &mut self,
+        cfg: &WatchdogConfig,
+        cancel: &AtomicBool,
+    ) -> Result<WatchdogSweepReport> {
+        match self {
+            Self::DualAgent(dual) => dual.op.run_watchdog_sweep(cfg, cancel),
+            _ => Ok(WatchdogSweepReport {
+                dry_run: cfg.dry_run,
+                ..WatchdogSweepReport::default()
+            }),
+        }
+    }
+
+    fn build_meeting_summarizer(&self) -> Option<Box<dyn OperatorBackend>> {
+        let vault_root = self.vault().root().to_path_buf();
+        let (detected, model, instructions_file) = match self {
+            Self::DualAgent(dual) => {
+                let det = dual
+                    .backend_kind
+                    .and_then(|k| dual.env.find_backend(k).cloned())
+                    .or_else(|| dual.env.choose_backend(None));
+                (
+                    det,
+                    dual.config.model.clone(),
+                    dual.instructions_file.clone(),
+                )
+            }
+            Self::DualAgentInit(init) => (
+                init.backend.clone(),
+                init.voice_model.clone(),
+                init.instructions_file.clone(),
+            ),
+            _ => {
+                let env = DetectedEnvironment::probe();
+                let det = env.choose_backend(self.backend_kind());
+                (det, self.model_name().to_owned(), None)
+            }
+        };
+        let det = detected?;
+        Some(build_operator_backend(BackendSpec {
+            kind: det.kind,
+            program: det.program,
+            model,
+            notes_dir: vault_root,
+            cwd_name: ".meeting-cwd".into(),
+            system_instructions: MEETING_SUMMARIZER_INSTRUCTIONS.to_owned(),
+            custom_instructions_file: instructions_file,
+            max_turns: 4,
+            timeout: Duration::from_secs(120),
+            role: BackendRole::Voice,
+        }))
     }
 }
 
@@ -720,6 +983,7 @@ pub struct PlaudStarter {
     pub json: bool,
     pub dry_run: bool,
     pub auto_updates: bool,
+    pub auto_pilot: bool,
     pub update_scope: UpdateScope,
     pub include_subagents: bool,
     pub stale_hours: u64,
@@ -729,6 +993,8 @@ pub struct PlaudStarter {
     pub auto_install_updates: bool,
     pub mic_muted: Arc<AtomicBool>,
     pub stop: Arc<AtomicBool>,
+    pub mic_tap: Arc<MicTap>,
+    pub meeting_transcriber: Option<MeetingTranscriber>,
 }
 
 impl PlaudStarter {
@@ -840,6 +1106,7 @@ impl PlaudStarter {
                 flags: TrayStatusFlags::default(),
                 mic_muted: self.mic_muted.load(Ordering::Acquire),
                 updates_muted: !self.auto_updates,
+                auto_pilot: self.auto_pilot,
                 tts_muted: self.no_tts,
                 cue_enabled: self.cue_enabled.load(Ordering::Acquire),
                 keep_awake: self.keep_awake,
@@ -975,6 +1242,12 @@ enum PlaudMsg {
         turn_open: bool,
     },
     ActionTaskResult(Box<ActionTaskResult>),
+    MeetingReady(Result<Box<MeetingRecord>, String>),
+    InstantNotice {
+        summary: String,
+        topic: Option<String>,
+        session: Option<u32>,
+    },
     PlexaUpdate(PlexaEventUpdate),
     AppUpdateFound {
         info: Box<crate::updater::UpdateInfo>,
@@ -1024,6 +1297,14 @@ const EXCHANGE_HOLD_SECS: u64 = 90;
 const BARE_WAKE_HOLD_SECS: u64 = 30;
 const AWAITING_FINAL_SECS: u64 = 15;
 const PTT_COOLDOWN_SECS: u64 = 3;
+/// If `jimmy_speaking` was queued but `ServerEvent::SpeakStart` never arrived
+/// (e.g. `jimmy-core` silently rejected a stale `Some(turn)` on a race), auto-
+/// recover after 8s so proactive updates and watchdog sweeps can NEVER freeze.
+const MAX_UNSTARTED_SPEAK_SECS: u64 = 8;
+/// Hard ceiling for any single TTS utterance missing `SpeakEnd`.
+const MAX_SPEAKING_SECS: u64 = 120;
+/// Hard ceiling for `user_speaking` missing `SpeechEnd`/`Final`.
+const MAX_USER_SPEAKING_SECS: u64 = 320;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExchangeKind {
@@ -1040,7 +1321,10 @@ enum ExchangeKind {
 #[derive(Debug, Default)]
 struct ExchangeTracker {
     user_speaking: bool,
+    user_speaking_since: Option<Instant>,
     jimmy_speaking: bool,
+    speak_started: bool,
+    speaking_since: Option<Instant>,
     awaiting_final_until: Option<Instant>,
     followup_until: Option<Instant>,
     hold_until: Option<Instant>,
@@ -1058,11 +1342,34 @@ impl ExchangeTracker {
             || self.hold_until.is_some_and(|u| now < u)
     }
 
+    fn speaking_deadline(&self) -> Option<Instant> {
+        if !self.jimmy_speaking {
+            return None;
+        }
+        let secs = if self.speak_started {
+            MAX_SPEAKING_SECS
+        } else {
+            MAX_UNSTARTED_SPEAK_SECS
+        };
+        self.speaking_since
+            .map(|since| since + Duration::from_secs(secs))
+    }
+
+    fn user_speaking_deadline(&self) -> Option<Instant> {
+        if !self.user_speaking {
+            return None;
+        }
+        self.user_speaking_since
+            .map(|since| since + Duration::from_secs(MAX_USER_SPEAKING_SECS))
+    }
+
     fn next_deadline(&self, now: Instant) -> Option<Instant> {
         [
             self.awaiting_final_until,
             self.followup_until,
             self.hold_until,
+            self.speaking_deadline(),
+            self.user_speaking_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -1070,8 +1377,36 @@ impl ExchangeTracker {
         .min()
     }
 
-    /// Expires elapsed timers. Returns `true` if `followup_until` just expired.
-    fn expire(&mut self, now: Instant) -> bool {
+    /// Expires elapsed timers and recovers any wedged speaking/listening latch.
+    /// Returns `(followup_expired, recovered_stuck_speaking)`.
+    fn expire(&mut self, now: Instant) -> (bool, bool) {
+        let mut recovered_speaking = false;
+        if self.jimmy_speaking {
+            let since = *self.speaking_since.get_or_insert(now);
+            let limit = if self.speak_started {
+                MAX_SPEAKING_SECS
+            } else {
+                MAX_UNSTARTED_SPEAK_SECS
+            };
+            if now.saturating_duration_since(since) >= Duration::from_secs(limit) {
+                self.jimmy_speaking = false;
+                self.speak_started = false;
+                self.speaking_since = None;
+                recovered_speaking = true;
+            }
+        } else {
+            self.speaking_since = None;
+            self.speak_started = false;
+        }
+        if self.user_speaking {
+            let since = *self.user_speaking_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= Duration::from_secs(MAX_USER_SPEAKING_SECS) {
+                self.user_speaking = false;
+                self.user_speaking_since = None;
+            }
+        } else {
+            self.user_speaking_since = None;
+        }
         if self.awaiting_final_until.is_some_and(|u| now >= u) {
             self.awaiting_final_until = None;
         }
@@ -1088,11 +1423,18 @@ impl ExchangeTracker {
             self.had_user_turn = false;
             self.quick_wrap = false;
         }
-        followup_expired
+        (followup_expired, recovered_speaking)
+    }
+
+    fn mark_speak_queued(&mut self, now: Instant) {
+        self.jimmy_speaking = true;
+        self.speak_started = false;
+        self.speaking_since = Some(now);
     }
 
     fn on_user_start(&mut self) {
         self.user_speaking = true;
+        self.user_speaking_since = Some(Instant::now());
         self.awaiting_final_until = None;
         self.followup_until = None;
         self.hold_until = None;
@@ -1104,11 +1446,13 @@ impl ExchangeTracker {
 
     fn on_user_end(&mut self, now: Instant) {
         self.user_speaking = false;
+        self.user_speaking_since = None;
         self.awaiting_final_until = Some(now + Duration::from_secs(AWAITING_FINAL_SECS));
     }
 
     fn on_empty_or_filler_final(&mut self, now: Instant) {
         self.user_speaking = false;
+        self.user_speaking_since = None;
         self.awaiting_final_until = None;
         match self.kind {
             Some(ExchangeKind::Ongoing) => {
@@ -1123,6 +1467,7 @@ impl ExchangeTracker {
 
     fn on_bare_wake_final(&mut self) {
         self.user_speaking = false;
+        self.user_speaking_since = None;
         self.awaiting_final_until = None;
         if self.kind != Some(ExchangeKind::Ongoing) {
             self.kind = Some(ExchangeKind::BareWake);
@@ -1131,6 +1476,7 @@ impl ExchangeTracker {
 
     fn on_repeat_last(&mut self) {
         self.user_speaking = false;
+        self.user_speaking_since = None;
         self.awaiting_final_until = None;
         if self.kind != Some(ExchangeKind::Ongoing) {
             self.kind = Some(ExchangeKind::Completed);
@@ -1139,6 +1485,7 @@ impl ExchangeTracker {
 
     fn on_user_turn_complete(&mut self, exchange_complete: bool) {
         self.user_speaking = false;
+        self.user_speaking_since = None;
         self.awaiting_final_until = None;
         self.had_user_turn = true;
         self.kind = Some(if exchange_complete {
@@ -1150,6 +1497,7 @@ impl ExchangeTracker {
 
     fn on_explicit_wrap_up(&mut self) {
         self.user_speaking = false;
+        self.user_speaking_since = None;
         self.awaiting_final_until = None;
         self.kind = Some(ExchangeKind::Completed);
         self.quick_wrap = true;
@@ -1163,6 +1511,8 @@ impl ExchangeTracker {
 
     fn on_speak_start(&mut self) {
         self.jimmy_speaking = true;
+        self.speak_started = true;
+        self.speaking_since = Some(Instant::now());
         self.awaiting_final_until = None;
         self.followup_until = None;
         self.hold_until = None;
@@ -1180,6 +1530,8 @@ impl ExchangeTracker {
         has_pending_updates: bool,
     ) -> bool {
         self.jimmy_speaking = false;
+        self.speak_started = false;
+        self.speaking_since = None;
         self.awaiting_final_until = None;
         if mic_muted {
             self.reset_idle();
@@ -1221,6 +1573,7 @@ impl ExchangeTracker {
 
     fn on_stt_error(&mut self) {
         self.user_speaking = false;
+        self.user_speaking_since = None;
         self.awaiting_final_until = None;
         if !self.had_user_turn && !self.jimmy_speaking {
             self.kind = None;
@@ -1229,7 +1582,10 @@ impl ExchangeTracker {
 
     fn reset_idle(&mut self) {
         self.user_speaking = false;
+        self.user_speaking_since = None;
         self.jimmy_speaking = false;
+        self.speak_started = false;
+        self.speaking_since = None;
         self.awaiting_final_until = None;
         self.followup_until = None;
         self.hold_until = None;
@@ -1383,10 +1739,25 @@ fn snap_resume_word_index(words: &[&str], candidate: usize) -> usize {
     if backed < 3 { 0 } else { backed }
 }
 
+/// Drop normal queued proactive updates that wait longer than 10 minutes
+/// (and interrupted updates older than 20 minutes) so stale alerts never
+/// trickle out long after the moment has passed.
+const MAX_QUEUED_UPDATE_AGE: Duration = Duration::from_secs(10 * 60);
+const MAX_INTERRUPTED_UPDATE_AGE: Duration = Duration::from_secs(20 * 60);
+/// Drop `session.finished` proactive updates if the live session's `active_at`
+/// is older than 15 minutes (guards against Plexa restart replays of idle tabs).
+const MAX_FINISHED_SESSION_AGE_SECS: i64 = 15 * 60;
+/// Run periodic garbage collection every 60 seconds, and auto-recycle Voice
+/// Jimmy's LLM context after 15 minutes of user inactivity so old conversations
+/// never pollute what is happening right now.
+const GC_INTERVAL: Duration = Duration::from_secs(60);
+const IDLE_CONTEXT_GC_SECS: u64 = 15 * 60;
+
 #[derive(Debug, Clone)]
 struct QueuedUpdate {
     log_id: String,
     update: PlexaEventUpdate,
+    enqueued_at: Instant,
     /// Cached summary + exact spoken-word position marker if interrupted mid-speech.
     progress: Option<SpokenProgress>,
     /// True once this update was interrupted mid-speech and re-queued.
@@ -1540,6 +1911,48 @@ impl UpdateDeliveryState {
         self.in_flight = None;
     }
 
+    /// Garbage-collects stale queued updates past their TTL and old in-memory
+    /// `last_announced` entries. Returns the number of dropped queued updates.
+    fn prune_stale(&mut self, now: Instant) -> usize {
+        let before = self.pending.len();
+        self.pending.retain(|q| {
+            let max_age = if q.was_interrupted {
+                MAX_INTERRUPTED_UPDATE_AGE
+            } else {
+                MAX_QUEUED_UPDATE_AGE
+            };
+            now.saturating_duration_since(q.enqueued_at) < max_age
+        });
+        let dropped = before.saturating_sub(self.pending.len());
+        self.last_announced
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < Duration::from_secs(30 * 60));
+        dropped
+    }
+
+    /// Removes pending queued updates for a specific session (optionally only
+    /// `NeedsYou` prompts) — e.g. when Ryan dismisses a session's unresolved alert.
+    fn purge_session(&mut self, session_number: u32, needs_you_only: bool) -> usize {
+        let before = self.pending.len();
+        self.pending.retain(|q| {
+            if q.update.session_number != session_number {
+                return true;
+            }
+            if needs_you_only {
+                q.update.kind != PlexaEventKind::NeedsYou
+            } else {
+                false
+            }
+        });
+        before.saturating_sub(self.pending.len())
+    }
+
+    fn purge_all_needs_you(&mut self) -> usize {
+        let before = self.pending.len();
+        self.pending
+            .retain(|q| q.update.kind != PlexaEventKind::NeedsYou);
+        before.saturating_sub(self.pending.len())
+    }
+
     /// Enqueues a new Plexa event if not already delivered (by SHA-256 content
     /// hash or recent empty-detail poll echo) or identical to an already-speaking
     /// or already-queued update. Returns `true` if queued/updated.
@@ -1589,6 +2002,7 @@ impl UpdateDeliveryState {
             }
             if incoming_hash.is_some() {
                 existing.update = update;
+                existing.enqueued_at = now;
                 // Newer detail supersedes any cached summary/position from an earlier interruption.
                 existing.progress = None;
                 return true;
@@ -1603,6 +2017,7 @@ impl UpdateDeliveryState {
         self.pending.push_back(QueuedUpdate {
             log_id: ActionLogEntry::new_id("upd"),
             update,
+            enqueued_at: now,
             progress: None,
             was_interrupted: false,
         });
@@ -1676,12 +2091,14 @@ impl UpdateDeliveryState {
             Some(newer) => QueuedUpdate {
                 log_id: active.log_id,
                 update: newer,
+                enqueued_at: now,
                 progress: None,
                 was_interrupted: true,
             },
             None => QueuedUpdate {
                 log_id: active.log_id,
                 update: active.update,
+                enqueued_at: now,
                 progress: Some(active.progress),
                 was_interrupted: true,
             },
@@ -1694,6 +2111,57 @@ impl UpdateDeliveryState {
         let key = (update.session_number, update.kind);
         self.last_announced.insert(key, (now, update.detail.clone()));
         self.record_delivered_hash(update);
+    }
+}
+
+/// Loop-prevention guard for Auto-Pilot ("keep the models working"):
+/// caps auto-approvals to at most 5 per session in any 10-minute window and
+/// blocks approving the exact same prompt text twice within 120 seconds so a
+/// stuck or looping agent escalates to Ryan instead of spinning silently.
+#[derive(Debug, Default)]
+struct AutoPilotGuard {
+    recent_by_session: HashMap<u32, VecDeque<Instant>>,
+    recent_prompts: HashMap<(u32, String), Instant>,
+}
+
+impl AutoPilotGuard {
+    const MAX_PER_10_MIN: usize = 5;
+    const WINDOW: Duration = Duration::from_secs(10 * 60);
+    const SAME_PROMPT_COOLDOWN: Duration = Duration::from_secs(120);
+
+    fn allow_and_record(&mut self, session: u32, prompt_text: &str, now: Instant) -> bool {
+        let norm_key: String = prompt_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(240)
+            .collect();
+        self.recent_prompts
+            .retain(|_, at| now.saturating_duration_since(*at) < Self::SAME_PROMPT_COOLDOWN);
+        if !norm_key.is_empty()
+            && self
+                .recent_prompts
+                .get(&(session, norm_key.clone()))
+                .is_some_and(|at| now.saturating_duration_since(*at) < Self::SAME_PROMPT_COOLDOWN)
+        {
+            return false;
+        }
+        let history = self.recent_by_session.entry(session).or_default();
+        while history
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= Self::WINDOW)
+        {
+            history.pop_front();
+        }
+        if history.len() >= Self::MAX_PER_10_MIN {
+            return false;
+        }
+        history.push_back(now);
+        if !norm_key.is_empty() {
+            self.recent_prompts.insert((session, norm_key), now);
+        }
+        true
     }
 }
 
@@ -1766,7 +2234,9 @@ fn msg_priority(msg: &PlaudMsg) -> u8 {
         PlaudMsg::Tray(_) => 2,
         PlaudMsg::MicStateChanged { .. } => 3,
         PlaudMsg::Event { .. } => 4,
-        PlaudMsg::ActionTaskResult(_) => 5,
+        PlaudMsg::ActionTaskResult(_)
+        | PlaudMsg::MeetingReady(_)
+        | PlaudMsg::InstantNotice { .. } => 5,
         PlaudMsg::PlexaUpdate(_) => 6,
         PlaudMsg::AppUpdateFound { .. } | PlaudMsg::AppUpdateCheckFailed { .. } => 7,
     }
@@ -1807,20 +2277,29 @@ fn run_worker(
         json,
         dry_run,
         auto_updates,
+        mut auto_pilot,
         mut update_scope,
         include_subagents: _,
-        stale_hours: _,
+        mut stale_hours,
         instructions_path: _,
         hotword_refresh_secs,
         no_self_update: _,
         auto_install_updates,
         mic_muted,
         stop,
+        mic_tap,
+        meeting_transcriber,
     } = starter;
 
     let action_log = ActionLog::for_vault(brain.vault().root());
     let unresolved = UnresolvedTracker::for_vault(brain.vault().root());
     let mut last_activity_at = Instant::now();
+    let mut last_user_voice_at = Instant::now();
+    let mut last_context_activity_at = Instant::now();
+    let mut context_dirty = false;
+    let mut last_gc_at = Instant::now();
+    let mut watchdog_requested = false;
+    let mut active_meeting: Option<MeetingRecorder> = None;
 
     let refresh_every = (hotword_refresh_secs > 0).then(|| Duration::from_secs(hotword_refresh_secs));
     let mut next_refresh = Instant::now();
@@ -1828,6 +2307,7 @@ fn run_worker(
     let mut updates = UpdateDeliveryState::with_persistence(
         brain.vault().root().join("announced-updates.json"),
     );
+    let mut auto_pilot_guard = AutoPilotGuard::default();
     let mut task_results = TaskResultDeliveryState::default();
     let mut active_reply: Option<SpokenProgress> = None;
     let mut paused_reply: Option<SpokenProgress> = None;
@@ -2073,6 +2553,19 @@ fn run_worker(
                             exchange.on_user_end(Instant::now());
                             send(ClientEvent::ListenStop);
                         }
+                        ControlAction::RunWatchdog => {
+                            if !auto_pilot {
+                                if !json {
+                                    eprintln!("jimmy: watchdog trigger ignored (Auto-Pilot is OFF)");
+                                }
+                            } else if !brain.is_plexa_enabled() {
+                                if !json {
+                                    eprintln!("jimmy: watchdog trigger ignored (Plexa not enabled)");
+                                }
+                            } else {
+                                watchdog_requested = true;
+                            }
+                        }
                     },
                     PlaudMsg::Tray(cmd) => match cmd {
                         TrayCommand::SetMicMuted(muted) => {
@@ -2128,6 +2621,16 @@ fn run_worker(
                                 eprintln!(
                                     "jimmy: auto-updates {}",
                                     if muted { "muted" } else { "enabled" }
+                                );
+                            }
+                        }
+                        TrayCommand::SetAutoPilot(enabled) => {
+                            auto_pilot = enabled;
+                            brain.set_auto_pilot(enabled);
+                            if !json {
+                                eprintln!(
+                                    "jimmy: auto-pilot (keep models working) {}",
+                                    if enabled { "enabled" } else { "disabled" }
                                 );
                             }
                         }
@@ -2270,6 +2773,7 @@ fn run_worker(
                             let _ = brain.warm_up();
                         }
                         TrayCommand::SetStaleHours(hours) => {
+                            stale_hours = hours;
                             brain.set_stale_hours(hours);
                             if !json {
                                 eprintln!("jimmy: stale session filter -> {hours}h");
@@ -2283,17 +2787,32 @@ fn run_worker(
                         }
                         TrayCommand::ResetContext => {
                             brain.reset_context();
+                            updates.clear();
+                            let _ = unresolved.prune_stale_now(DEFAULT_UNRESOLVED_STALE_SECS);
+                            context_dirty = false;
                             exchange.reset_idle();
+                            let open_unresolved = unresolved.open_count();
+                            if let Some(t) = &tray {
+                                t.update(move |s| {
+                                    s.queued_updates = 0;
+                                    s.unresolved_count = open_unresolved;
+                                });
+                            }
                             if !json {
-                                eprintln!("jimmy: operator context reset");
+                                eprintln!("jimmy: operator context & queued updates garbage-collected");
                             }
                         }
                         TrayCommand::DismissAllUnresolved => {
                             let count = unresolved
                                 .dismiss_all("dismissed from tray menu")
                                 .unwrap_or(0);
+                            updates.purge_all_needs_you();
+                            let queued = updates.len();
                             if let Some(t) = &tray {
-                                t.update(|s| s.unresolved_count = 0);
+                                t.update(move |s| {
+                                    s.unresolved_count = 0;
+                                    s.queued_updates = queued;
+                                });
                             }
                             if !json {
                                 eprintln!("jimmy: dismissed {count} unresolved item(s)");
@@ -2337,6 +2856,35 @@ fn run_worker(
                                         });
                                     }
                                 });
+                            }
+                        }
+                        TrayCommand::ToggleMeetingRecording => {
+                            let reply = if active_meeting.is_some() {
+                                finish_meeting_recording(
+                                    &mut active_meeting,
+                                    &brain,
+                                    &meeting_transcriber,
+                                    &self_tx,
+                                    &tray,
+                                    json,
+                                )
+                            } else {
+                                begin_meeting_recording(
+                                    &mut active_meeting,
+                                    brain.vault().root(),
+                                    &mic_tap,
+                                    None,
+                                    &tray,
+                                    json,
+                                )
+                            };
+                            if !no_tts {
+                                exchange.jimmy_speaking = true;
+                                send(ClientEvent::SpeakAppend {
+                                    text: reply,
+                                    turn: None,
+                                });
+                                send(ClientEvent::SpeakFlush { turn: None });
                             }
                         }
                         TrayCommand::Quit => break 'worker,
@@ -2438,6 +2986,85 @@ fn run_worker(
                             });
                             task_results.enqueue(res.summary, topic, res.needs_user);
                         }
+                    }
+                    PlaudMsg::MeetingReady(result) => match result {
+                        Ok(record) => {
+                            let spoken = if record.summary.spoken_summary.trim().is_empty() {
+                                format!(
+                                    "Saved meeting notes for {} ({} turns).",
+                                    record.title,
+                                    record.transcript.len()
+                                )
+                            } else {
+                                record.summary.spoken_summary.clone()
+                            };
+                            if json {
+                                let _ = print_json(&serde_json::json!({
+                                    "type": "plaud.meeting_saved",
+                                    "id": record.id,
+                                    "title": record.title,
+                                    "duration_secs": record.duration_secs,
+                                    "has_system_audio": record.has_system_audio,
+                                    "turns": record.transcript.len(),
+                                    "action_items": record.summary.action_items.len(),
+                                    "markdown_path": record.markdown_path,
+                                    "spoken_summary": spoken,
+                                }));
+                            } else {
+                                eprintln!(
+                                    "jimmy: meeting saved — \"{}\" ({}, {} turns, {} action items) -> {}",
+                                    record.title,
+                                    format_meeting_duration(record.duration_secs),
+                                    record.transcript.len(),
+                                    record.summary.action_items.len(),
+                                    record.markdown_path.display()
+                                );
+                            }
+                            if let Some(t) = &tray {
+                                let title = format!("Meeting: {}", record.title);
+                                t.update(move |s| s.last_summary = Some(title));
+                            }
+                            task_results.enqueue(spoken, Some(record.title.clone()), false);
+                        }
+                        Err(err) => {
+                            if json {
+                                let _ = print_json(&serde_json::json!({
+                                    "type": "plaud.meeting_error",
+                                    "error": err,
+                                }));
+                            } else {
+                                eprintln!("jimmy: meeting transcription failed ({err})");
+                            }
+                            task_results.enqueue(
+                                "I saved the raw meeting audio, but ran into an error summarizing it."
+                                    .into(),
+                                Some("meeting summary".into()),
+                                false,
+                            );
+                        }
+                    },
+                    PlaudMsg::InstantNotice {
+                        summary,
+                        topic,
+                        session,
+                    } => {
+                        if let Some(n) = session {
+                            touched_sessions.insert(n);
+                        }
+                        if json {
+                            let _ = print_json(&serde_json::json!({
+                                "type": "plaud.instant_notice",
+                                "session": session,
+                                "summary": summary,
+                            }));
+                        } else {
+                            eprintln!("Jimmy (instant): {summary}");
+                        }
+                        if let Some(t) = &tray {
+                            let s_copy = summary.clone();
+                            t.update(move |st| st.last_summary = Some(s_copy));
+                        }
+                        task_results.enqueue(summary, topic, false);
                     }
                     PlaudMsg::PlexaUpdate(update) => {
                         // Persist `needs_you` go-aheads immediately on disk so
@@ -2801,6 +3428,7 @@ fn run_worker(
                             if !json {
                                 eprintln!("You: {text}");
                             }
+                            last_user_voice_at = now;
                             if is_bare_wake_phrase(text, &wake_phrase) {
                                 const BARE_WAKE_REPLIES: &[&str] =
                                     &["Yes?", "Listening.", "What's up?", "Go ahead."];
@@ -2855,6 +3483,7 @@ fn run_worker(
                                             let n = unresolved
                                                 .dismiss_all("dismissed by user voice command")
                                                 .unwrap_or(0);
+                                            updates.purge_all_needs_you();
                                             last_reminded_unresolved.clear();
                                             if n > 0 {
                                                 format!(
@@ -2871,6 +3500,7 @@ fn run_worker(
                                                 num,
                                                 "dismissed by user voice command",
                                             );
+                                            updates.purge_session(num, true);
                                             last_reminded_unresolved.retain(|&x| x != num);
                                             format!(
                                                 "Got it, dismissed session {num} — I won't bring it up again."
@@ -2893,6 +3523,7 @@ fn run_worker(
                                                     num,
                                                     "dismissed by user voice command",
                                                 );
+                                                updates.purge_session(num, true);
                                             }
                                             match targets.as_slice() {
                                                 [] => "All clear — nothing is unresolved right now."
@@ -2907,9 +3538,11 @@ fn run_worker(
                                             }
                                         };
                                         let remaining = unresolved.open_count();
+                                        let queued = updates.len();
                                         if let Some(t) = &tray {
                                             t.update(move |s| {
                                                 s.unresolved_count = remaining;
+                                                s.queued_updates = queued;
                                                 s.activity = TrayActivity::Listening;
                                             });
                                         }
@@ -2943,6 +3576,64 @@ fn run_worker(
                                         continue;
                                     }
                                     LocalVoiceCmd::DismissUnresolved { .. } => {}
+                                    LocalVoiceCmd::ResetContext => {
+                                        let cleared_updates = updates.len();
+                                        updates.clear();
+                                        paused_reply = None;
+                                        let pruned_unres = unresolved
+                                            .prune_stale_now(DEFAULT_UNRESOLVED_STALE_SECS)
+                                            .unwrap_or(0);
+                                        brain.reset_context();
+                                        let _ = brain.warm_up();
+                                        context_dirty = false;
+                                        exchange.reset_idle();
+                                        let remaining = unresolved.open_count();
+                                        if let Some(t) = &tray {
+                                            t.update(move |s| {
+                                                s.queued_updates = 0;
+                                                s.unresolved_count = remaining;
+                                                s.flags.interrupted = false;
+                                                s.activity = TrayActivity::Listening;
+                                            });
+                                        }
+                                        let reply = if cleared_updates > 0 || pruned_unres > 0 {
+                                            format!(
+                                                "Cleared {cleared_updates} queued {} and reset my context — ready for what's happening now.",
+                                                if cleared_updates == 1 { "update" } else { "updates" }
+                                            )
+                                        } else {
+                                            "Context cleared and refreshed — ready for what's happening now."
+                                                .into()
+                                        };
+                                        if json {
+                                            let _ = print_json(&serde_json::json!({
+                                                "type": "plaud.gc",
+                                                "cleared_updates": cleared_updates,
+                                                "pruned_unresolved": pruned_unres,
+                                                "reply": reply,
+                                            }));
+                                        } else {
+                                            eprintln!("Jimmy (GC): {reply}");
+                                        }
+                                        if !no_tts {
+                                            exchange.jimmy_speaking = true;
+                                            send(ClientEvent::SpeakAppend {
+                                                text: reply,
+                                                turn: Some(turn),
+                                            });
+                                            send(ClientEvent::SpeakFlush { turn: Some(turn) });
+                                        } else {
+                                            exchange.on_speak_end(
+                                                Instant::now(),
+                                                EndReason::Done,
+                                                mode,
+                                                followup_ms,
+                                                mic_muted.load(Ordering::Acquire),
+                                                false,
+                                            );
+                                        }
+                                        continue;
+                                    }
                                     LocalVoiceCmd::HoldOn => {
                                         // User interrupted to pause Jimmy and gather their thought;
                                         // hold any queued updates for up to 90s while they speak.
@@ -2957,12 +3648,12 @@ fn run_worker(
                                             eprintln!("Jimmy (hold): {reply}");
                                         }
                                         if !no_tts {
-                                            exchange.jimmy_speaking = true;
+                                            exchange.mark_speak_queued(Instant::now());
                                             send(ClientEvent::SpeakAppend {
                                                 text: reply.to_owned(),
-                                                turn: Some(turn),
+                                                turn: None,
                                             });
-                                            send(ClientEvent::SpeakFlush { turn: Some(turn) });
+                                            send(ClientEvent::SpeakFlush { turn: None });
                                         } else {
                                             exchange.on_speak_end(
                                                 Instant::now(),
@@ -3066,12 +3757,12 @@ fn run_worker(
                                             eprintln!("Jimmy (canned): {reply}");
                                         }
                                         if !no_tts {
-                                            exchange.jimmy_speaking = true;
+                                            exchange.mark_speak_queued(Instant::now());
                                             send(ClientEvent::SpeakAppend {
                                                 text: reply.to_owned(),
-                                                turn: Some(turn),
+                                                turn: None,
                                             });
-                                            send(ClientEvent::SpeakFlush { turn: Some(turn) });
+                                            send(ClientEvent::SpeakFlush { turn: None });
                                         } else {
                                             exchange.on_speak_end(
                                                 Instant::now(),
@@ -3112,12 +3803,12 @@ fn run_worker(
                                         }
                                         exchange.on_user_turn_complete(true);
                                         if !no_tts {
-                                            exchange.jimmy_speaking = true;
+                                            exchange.mark_speak_queued(Instant::now());
                                             send(ClientEvent::SpeakAppend {
                                                 text: reply.to_owned(),
-                                                turn: Some(turn),
+                                                turn: None,
                                             });
-                                            send(ClientEvent::SpeakFlush { turn: Some(turn) });
+                                            send(ClientEvent::SpeakFlush { turn: None });
                                         } else {
                                             exchange.on_speak_end(
                                                 Instant::now(),
@@ -3141,12 +3832,55 @@ fn run_worker(
                                             eprintln!("Jimmy: {reply}");
                                         }
                                         if !no_tts {
-                                            exchange.jimmy_speaking = true;
+                                            exchange.mark_speak_queued(Instant::now());
                                             send(ClientEvent::SpeakAppend {
                                                 text: reply.to_owned(),
-                                                turn: Some(turn),
+                                                turn: None,
                                             });
-                                            send(ClientEvent::SpeakFlush { turn: Some(turn) });
+                                            send(ClientEvent::SpeakFlush { turn: None });
+                                        } else {
+                                            exchange.on_speak_end(
+                                                Instant::now(),
+                                                EndReason::Done,
+                                                mode,
+                                                followup_ms,
+                                                mic_muted.load(Ordering::Acquire),
+                                                !updates.is_empty(),
+                                            );
+                                        }
+                                        continue;
+                                    }
+                                    LocalVoiceCmd::SetAutoPilot(enabled) => {
+                                        auto_pilot = enabled;
+                                        brain.set_auto_pilot(enabled);
+                                        if let Some(t) = &tray {
+                                            t.update(move |s| {
+                                                s.auto_pilot = enabled;
+                                                s.activity = TrayActivity::Listening;
+                                            });
+                                        }
+                                        let reply = if enabled {
+                                            "Auto-pilot is on — I'll approve routine permissions and keep the models working unless something genuinely needs you."
+                                        } else {
+                                            "Auto-pilot is off — I'll ask you before approving agent prompts."
+                                        };
+                                        if json {
+                                            let _ = print_json(&serde_json::json!({
+                                                "type": "plaud.auto_pilot",
+                                                "enabled": enabled,
+                                                "reply": reply,
+                                            }));
+                                        } else {
+                                            eprintln!("Jimmy: {reply}");
+                                        }
+                                        exchange.on_user_turn_complete(true);
+                                        if !no_tts {
+                                            exchange.mark_speak_queued(Instant::now());
+                                            send(ClientEvent::SpeakAppend {
+                                                text: reply.to_owned(),
+                                                turn: None,
+                                            });
+                                            send(ClientEvent::SpeakFlush { turn: None });
                                         } else {
                                             exchange.on_speak_end(
                                                 Instant::now(),
@@ -3194,6 +3928,180 @@ fn run_worker(
                                         } else {
                                             eprintln!("Jimmy: {reply}");
                                         }
+                                        exchange.on_user_turn_complete(true);
+                                        if !no_tts {
+                                            exchange.jimmy_speaking = true;
+                                            send(ClientEvent::SpeakAppend {
+                                                text: reply,
+                                                turn: Some(turn),
+                                            });
+                                            send(ClientEvent::SpeakFlush { turn: Some(turn) });
+                                        } else {
+                                            exchange.on_speak_end(
+                                                Instant::now(),
+                                                EndReason::Done,
+                                                mode,
+                                                followup_ms,
+                                                mic_muted.load(Ordering::Acquire),
+                                                !updates.is_empty(),
+                                            );
+                                        }
+                                        continue;
+                                    }
+                                    LocalVoiceCmd::InterruptSession {
+                                        session,
+                                        clear_queue,
+                                    } if brain.is_plexa_enabled() => {
+                                        if dry_run {
+                                            let reply = format!(
+                                                "Dry-run mode is on, so I didn't interrupt session {session}."
+                                            );
+                                            if !json {
+                                                eprintln!("Jimmy (dry-run): {reply}");
+                                            }
+                                            exchange.on_user_turn_complete(true);
+                                            if !no_tts {
+                                                exchange.jimmy_speaking = true;
+                                                send(ClientEvent::SpeakAppend {
+                                                    text: reply,
+                                                    turn: Some(turn),
+                                                });
+                                                send(ClientEvent::SpeakFlush { turn: Some(turn) });
+                                            }
+                                            continue;
+                                        }
+                                        let plexa_bin = brain.plexa_bin();
+                                        let done_tx = self_tx.clone();
+                                        let log = action_log.clone();
+                                        let raw = text.to_owned();
+                                        let ts_ms = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .unwrap_or_default()
+                                            .as_millis();
+                                        let req_id = format!("int-{ts_ms}-{session}");
+                                        if !json {
+                                            eprintln!(
+                                                "jimmy: instant interrupt session #{session}{}",
+                                                if clear_queue { " (+ clear queue)" } else { "" }
+                                            );
+                                        }
+                                        thread::Builder::new()
+                                            .name(format!("jimmy-instant-interrupt-{session}"))
+                                            .spawn(move || {
+                                                let client = CliPlexaClient::new(plexa_bin);
+                                                let mut entry =
+                                                    ActionLogEntry::new_user_request(&req_id, &raw);
+                                                entry.id = req_id.clone();
+                                                entry.target_sessions = vec![session];
+                                                let summary = match interrupt_and_send_with_retry(
+                                                    &client,
+                                                    session,
+                                                    None,
+                                                    None,
+                                                    clear_queue,
+                                                    DEFAULT_INTERRUPT_POLL,
+                                                    DEFAULT_INTERRUPT_WAIT,
+                                                ) {
+                                                    Ok(rep) => {
+                                                        entry.status = ActionStatus::Sent;
+                                                        entry.commands = rep.commands;
+                                                        entry.reply =
+                                                            Some(rep.spoken_summary.clone());
+                                                        let _ = log.upsert(entry);
+                                                        rep.spoken_summary
+                                                    }
+                                                    Err(err) => {
+                                                        let msg = format!(
+                                                            "Couldn't interrupt session {session}: {err:#}"
+                                                        );
+                                                        entry.status = ActionStatus::Failed;
+                                                        entry.error = Some(msg.clone());
+                                                        let _ = log.upsert(entry);
+                                                        msg
+                                                    }
+                                                };
+                                                let _ = done_tx.send(PlaudMsg::InstantNotice {
+                                                    summary,
+                                                    topic: Some(format!("session {session}")),
+                                                    session: Some(session),
+                                                });
+                                            })
+                                            .ok();
+                                        let ack = if clear_queue {
+                                            format!(
+                                                "Interrupting session {session} and clearing its queue."
+                                            )
+                                        } else {
+                                            format!("Interrupting session {session}.")
+                                        };
+                                        exchange.on_user_turn_complete(true);
+                                        if !no_tts {
+                                            exchange.jimmy_speaking = true;
+                                            send(ClientEvent::SpeakAppend {
+                                                text: ack,
+                                                turn: Some(turn),
+                                            });
+                                            send(ClientEvent::SpeakFlush { turn: Some(turn) });
+                                        } else {
+                                            exchange.on_speak_end(
+                                                Instant::now(),
+                                                EndReason::Done,
+                                                mode,
+                                                followup_ms,
+                                                mic_muted.load(Ordering::Acquire),
+                                                !updates.is_empty(),
+                                            );
+                                        }
+                                        continue;
+                                    }
+                                    LocalVoiceCmd::InterruptSession { .. } => {}
+                                    LocalVoiceCmd::StartMeeting { with } => {
+                                        let reply = if active_meeting.is_some() {
+                                            "I'm already recording a meeting. Say stop meeting whenever you're done."
+                                                .to_owned()
+                                        } else {
+                                            begin_meeting_recording(
+                                                &mut active_meeting,
+                                                brain.vault().root(),
+                                                &mic_tap,
+                                                with,
+                                                &tray,
+                                                json,
+                                            )
+                                        };
+                                        exchange.on_user_turn_complete(true);
+                                        if !no_tts {
+                                            exchange.jimmy_speaking = true;
+                                            send(ClientEvent::SpeakAppend {
+                                                text: reply,
+                                                turn: Some(turn),
+                                            });
+                                            send(ClientEvent::SpeakFlush { turn: Some(turn) });
+                                        } else {
+                                            exchange.on_speak_end(
+                                                Instant::now(),
+                                                EndReason::Done,
+                                                mode,
+                                                followup_ms,
+                                                mic_muted.load(Ordering::Acquire),
+                                                !updates.is_empty(),
+                                            );
+                                        }
+                                        continue;
+                                    }
+                                    LocalVoiceCmd::StopMeeting => {
+                                        let reply = if active_meeting.is_none() {
+                                            "I'm not recording a meeting right now.".to_owned()
+                                        } else {
+                                            finish_meeting_recording(
+                                                &mut active_meeting,
+                                                &brain,
+                                                &meeting_transcriber,
+                                                &self_tx,
+                                                &tray,
+                                                json,
+                                            )
+                                        };
                                         exchange.on_user_turn_complete(true);
                                         if !no_tts {
                                             exchange.jimmy_speaking = true;
@@ -3355,6 +4263,8 @@ fn run_worker(
                             let pending_tasks = brain.pending_task_count();
                             let open_unresolved = unresolved.open_count();
                             last_activity_at = Instant::now();
+                            last_context_activity_at = Instant::now();
+                            context_dirty = true;
                             if let Some(t) = &tray {
                                 t.update(move |s| {
                                     s.queued_tasks = pending_tasks;
@@ -3380,8 +4290,35 @@ fn run_worker(
         // 2. Expire follow-up / conversation hold / interrupt-flash timers.
         let now = Instant::now();
         let mut tray_flag_expired = false;
-        if exchange.expire(now) {
+        let (followup_expired, recovered_speaking) = exchange.expire(now);
+        if followup_expired || recovered_speaking {
             tray_flag_expired = true;
+        }
+        if recovered_speaking {
+            active_reply = None;
+            if let Some(delivered) = updates.mark_delivered(now) {
+                record_update_log(
+                    &action_log,
+                    &delivered.log_id,
+                    &delivered.update,
+                    Some(delivered.progress.full_text.clone()),
+                    ActionStatus::Delivered,
+                );
+            }
+            let _ = task_results.mark_delivered();
+            if !json {
+                eprintln!(
+                    "jimmy: recovered wedged speaking state (SpeakStart/SpeakEnd missing) — releasing queued updates & watchdog"
+                );
+            }
+            if let Some(t) = &tray {
+                t.update(|s| {
+                    s.flags.speaking = false;
+                    if s.activity == TrayActivity::Speaking {
+                        s.activity = TrayActivity::Listening;
+                    }
+                });
+            }
         }
         if interrupt_flash_until.is_some_and(|u| now >= u) {
             interrupt_flash_until = None;
@@ -3404,8 +4341,56 @@ fn run_worker(
             });
         }
 
-        // 2b. Apply staged app self-update only when completely idle.
+        // 2a. Periodic Garbage Collection (every 60s):
+        //     - Expire stale queued proactive updates (>10m normal / >20m interrupted).
+        //     - Expire stale unresolved items (>2h old) & prune old history.
+        //     - Auto-recycle Voice Jimmy's LLM context after 15m of idle silence
+        //       so old conversations never bleed into what is happening right now.
+        if now.saturating_duration_since(last_gc_at) >= GC_INTERVAL {
+            last_gc_at = now;
+            let dropped_updates = updates.prune_stale(now);
+            let pruned_unres = unresolved
+                .prune_stale_now(DEFAULT_UNRESOLVED_STALE_SECS)
+                .unwrap_or(0);
+            if dropped_updates > 0 || pruned_unres > 0 {
+                let queued = updates.len();
+                let open_unres = unresolved.open_count();
+                if let Some(t) = &tray {
+                    t.update(move |s| {
+                        s.queued_updates = queued;
+                        s.unresolved_count = open_unres;
+                    });
+                }
+                if !json {
+                    eprintln!(
+                        "jimmy: GC pruned {dropped_updates} stale queued update(s) and {pruned_unres} stale unresolved item(s)"
+                    );
+                }
+            }
+            if context_dirty
+                && active_meeting.is_none()
+                && !exchange.blocks_updates(now)
+                && updates.is_empty()
+                && updates.in_flight.is_none()
+                && task_results.is_empty()
+                && task_results.in_flight.is_none()
+                && last_context_activity_at.elapsed() >= Duration::from_secs(IDLE_CONTEXT_GC_SECS)
+            {
+                brain.reset_context();
+                let _ = brain.warm_up();
+                context_dirty = false;
+                if !json {
+                    eprintln!(
+                        "jimmy: GC recycled idle Voice Jimmy context after {}m quiet gap",
+                        IDLE_CONTEXT_GC_SECS / 60
+                    );
+                }
+            }
+        }
+
+        // 2b. Apply staged app self-update only when completely idle (and never mid-meeting!).
         if install_app_update_when_idle
+            && active_meeting.is_none()
             && !exchange.blocks_updates(now)
             && let Some(info) = available_app_update.take()
         {
@@ -3448,7 +4433,11 @@ fn run_worker(
         let line_busy = exchange.user_speaking
             || exchange.jimmy_speaking
             || exchange.awaiting_final_until.is_some_and(|u| now < u);
+        // Stay completely quiet during an active meeting recording so Jimmy
+        // never talks over a Discord call or live conversation.
+        let meeting_quiet = active_meeting.is_some();
         if !line_busy
+            && !meeting_quiet
             && task_results.in_flight.is_none()
             && updates.in_flight.is_none()
             && let Some(mut item) = task_results.pop_next()
@@ -3481,6 +4470,7 @@ fn run_worker(
         //    result is in flight/queued, and no follow-up/hold window is open.
         //    Backend updates can NEVER interrupt TTS playback — only user speech can.
         if !exchange.blocks_updates(now)
+            && !meeting_quiet
             && updates.in_flight.is_none()
             && task_results.is_empty()
             && task_results.in_flight.is_none()
@@ -3491,13 +4481,97 @@ fn run_worker(
             if let Some(t) = &tray {
                 t.update(move |s| s.queued_updates = queued);
             }
+            // Pre-delivery freshness & live truth gate: NEVER announce an expired
+            // alert, a ghost `needs_you` ("sign in") that already settled to idle,
+            // a dismissed session, or a stale hours-old idle `Finished` replay!
+            let max_age = if item.was_interrupted {
+                MAX_INTERRUPTED_UPDATE_AGE
+            } else {
+                MAX_QUEUED_UPDATE_AGE
+            };
+            if now.saturating_duration_since(item.enqueued_at) >= max_age {
+                if !json {
+                    eprintln!(
+                        "jimmy: GC dropped expired queued update #{} {} ({:?})",
+                        item.update.session_number, item.update.project_name, item.update.kind
+                    );
+                }
+                continue;
+            }
+            if item.update.kind == PlexaEventKind::NeedsYou
+                && unresolved.is_dismissed_active(item.update.session_number)
+            {
+                if !json {
+                    eprintln!(
+                        "jimmy: skipped dismissed NeedsYou alert for #{} {}",
+                        item.update.session_number, item.update.project_name
+                    );
+                }
+                continue;
+            }
+            if brain.is_plexa_enabled() {
+                let client = CliPlexaClient::new(brain.plexa_bin());
+                if let Ok(live_sessions) = client.list_sessions() {
+                    let live = live_sessions
+                        .iter()
+                        .find(|s| s.number == item.update.session_number);
+                    let drop_reason: Option<&'static str> = match (item.update.kind, live) {
+                        (_, None) => Some("session closed"),
+                        (PlexaEventKind::NeedsYou, Some(s)) if !s.needs_attention() => {
+                            Some("prompt already cleared (session is no longer needs_you)")
+                        }
+                        (PlexaEventKind::NeedsYou, Some(s))
+                            if !s.is_fresh_in_snapshot_now(
+                                &live_sessions,
+                                if stale_hours == 0 { 24 } else { stale_hours },
+                            ) =>
+                        {
+                            Some("stale or restart-boot needs_you session")
+                        }
+                        (PlexaEventKind::NeedsYou, Some(s)) => {
+                            let proj = {
+                                let p = s.project_path();
+                                (!p.is_empty()).then_some(p)
+                            };
+                            match client.pending_prompt(s.number, proj) {
+                                Ok(Some(fresh_prompt)) => {
+                                    // Always speak the LIVE prompt, never stale cached text.
+                                    item.update.detail = fresh_prompt;
+                                    None
+                                }
+                                Ok(None) => Some("no live pending prompt on session"),
+                                Err(_) => None,
+                            }
+                        }
+                        (PlexaEventKind::Finished, Some(s)) if s.is_working() => {
+                            Some("session already moved on to a new turn")
+                        }
+                        (PlexaEventKind::Finished, Some(s))
+                            if !s.is_active_within_secs(MAX_FINISHED_SESSION_AGE_SECS) =>
+                        {
+                            Some("stale idle session (inactive > 15m)")
+                        }
+                        _ => None,
+                    };
+                    if let Some(reason) = drop_reason {
+                        if !json {
+                            eprintln!(
+                                "jimmy: GC skipped stale Plexa update #{} {} ({:?}) — {reason}",
+                                item.update.session_number,
+                                item.update.project_name,
+                                item.update.kind
+                            );
+                        }
+                        continue;
+                    }
+                }
+            }
             // Resolve empty-detail poller events to the actual latest session
             // message BEFORE deduplication & LLM summarization so repeated
             // `session.finished` events with identical text are never read twice.
             if item.progress.is_none() {
                 if item.update.detail.trim().is_empty() {
-                    let plexa_bin =
-                        std::env::var("JIMMY_PLEXA_BIN").unwrap_or_else(|_| "plexa".into());
+                    let plexa_bin = brain.plexa_bin();
                     if let Ok(Some(last)) = CliPlexaClient::new(plexa_bin)
                         .last_message(item.update.session_number, Some(&item.update.project))
                     {
@@ -3580,9 +4654,14 @@ fn run_worker(
                 let cancel = Arc::new(AtomicBool::new(false));
                 *active_cancel.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some((CancelKind::ProactiveUpdate, cancel.clone()));
+                let ryan_likely_awake =
+                    last_user_voice_at.elapsed() < Duration::from_secs(45 * 60);
                 let (summary, needs_go_ahead) = handle_proactive_update(
                     &mut brain,
                     &item.update,
+                    &mut auto_pilot_guard,
+                    auto_pilot,
+                    ryan_likely_awake && !mic_muted.load(Ordering::Acquire),
                     &cancel,
                     no_tts,
                     json,
@@ -3683,10 +4762,11 @@ fn run_worker(
         }
 
         // 3b. Gently bring up open Unresolved / Pending-Go-Ahead items during
-        //     quiet idle gaps between updates (at least 90s after recent activity,
-        //     3 min after first recorded, every 5 min thereafter until Ryan acts
-        //     on them or explicitly dismisses them).
+        //     quiet idle gaps between updates — ALWAYS re-verifying live Plexa
+        //     state first so stale stored reminders NEVER fire once a session
+        //     has moved on, closed, or resolved its prompt!
         if !exchange.blocks_updates(now)
+            && !meeting_quiet
             && updates.is_empty()
             && updates.in_flight.is_none()
             && task_results.is_empty()
@@ -3695,9 +4775,62 @@ fn run_worker(
             && !no_tts
             && !mic_muted.load(Ordering::Acquire)
             && last_activity_at.elapsed() >= Duration::from_secs(90)
-            && let Ok(due) = unresolved.due_for_reminder_now(180, 300)
+            && let Ok(mut due) = unresolved.due_for_reminder_now(180, 300)
             && !due.is_empty()
         {
+            if brain.is_plexa_enabled() {
+                let client = CliPlexaClient::new(brain.plexa_bin());
+                if let Ok(live_sessions) = client.list_sessions() {
+                    let _ = unresolved.sync_with_sessions(&live_sessions);
+                    let _ = unresolved.prune_stale_now(DEFAULT_UNRESOLVED_STALE_SECS);
+                    due = unresolved.due_for_reminder_now(180, 300).unwrap_or_default();
+                    due.retain(|item| {
+                        let Some(live) = live_sessions
+                            .iter()
+                            .find(|s| s.number == item.session_number)
+                        else {
+                            return false;
+                        };
+                        if live.is_working() {
+                            return false;
+                        }
+                        if item.from_needs_you {
+                            let effective_stale = if stale_hours == 0 { 24 } else { stale_hours };
+                            if !live.needs_attention()
+                                || !live.is_fresh_in_snapshot_now(
+                                    &live_sessions,
+                                    effective_stale,
+                                )
+                            {
+                                let _ = unresolved
+                                    .dismiss(live.number, "expired (stale needs_you)");
+                                return false;
+                            }
+                            let proj = {
+                                let p = live.project_path();
+                                (!p.is_empty()).then_some(p)
+                            };
+                            if let Ok(None) = client.pending_prompt(live.number, proj) {
+                                let _ = unresolved
+                                    .mark_acted_on(live.number, "live prompt no longer active");
+                                return false;
+                            }
+                        } else if !live.is_active_within_secs(DEFAULT_UNRESOLVED_STALE_SECS) {
+                            let _ = unresolved.dismiss(live.number, "expired (stale idle)");
+                            return false;
+                        }
+                        true
+                    });
+                    let open_now = unresolved.open_count();
+                    if let Some(t) = &tray {
+                        t.update(move |s| s.unresolved_count = open_now);
+                    }
+                }
+            }
+            if due.is_empty() {
+                last_activity_at = now;
+                continue;
+            }
             let nums: Vec<u32> = due.iter().map(|i| i.session_number).collect();
             let _ = unresolved.mark_reminded_now(&nums);
             last_reminded_unresolved = nums.clone();
@@ -3727,6 +4860,182 @@ fn run_worker(
             }
         }
 
+        // 3c. Periodic Auto-Pilot Watchdog sweep (triggered by `jimmy watchdog` /
+        //     `jimmy-watchdog.timer` over the control socket). Runs quietly when
+        //     idle, yields immediately if Ryan starts talking, pokes/answers safe
+        //     stalled agents silently, and queues genuine escalations into
+        //     `unresolved.json` without waking Ryan overnight.
+        if watchdog_requested
+            && auto_pilot
+            && brain.is_plexa_enabled()
+            && !exchange.blocks_updates(now)
+            && !meeting_quiet
+            && updates.in_flight.is_none()
+            && task_results.is_empty()
+            && task_results.in_flight.is_none()
+        {
+            watchdog_requested = false;
+            let wd_cfg = WatchdogConfig::from_stale_hours(stale_hours, dry_run);
+            let cancel = Arc::new(AtomicBool::new(false));
+            *active_cancel.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((CancelKind::ProactiveUpdate, cancel.clone()));
+            let sweep_res = brain.run_watchdog_sweep(&wd_cfg, &cancel);
+            *active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+            match sweep_res {
+                Ok(report) => {
+                    if json {
+                        let _ = print_json(&serde_json::json!({
+                            "type": "plaud.watchdog_sweep",
+                            "report": report,
+                        }));
+                    } else if report.candidates_selected > 0 {
+                        eprintln!("jimmy: {}", report.summary_line());
+                        for o in &report.outcomes {
+                            eprintln!(
+                                "  [WATCHDOG -> #{} {} · {}] {:?}: {}",
+                                o.session_number, o.project, o.title, o.decision, o.reason
+                            );
+                        }
+                    }
+                    let open_unres = unresolved.open_count();
+                    let last_poke_summary = report
+                        .outcomes
+                        .iter()
+                        .find(|o| {
+                            o.executed
+                                && matches!(
+                                    o.decision,
+                                    WatchdogDecisionKind::Poked | WatchdogDecisionKind::Answered
+                                )
+                        })
+                        .map(|o| format!("Watchdog poked #{} {}: {}", o.session_number, o.project, o.reason));
+                    if let Some(t) = &tray {
+                        t.update(move |s| {
+                            s.unresolved_count = open_unres;
+                            if let Some(sum) = last_poke_summary {
+                                s.last_summary = Some(sum);
+                            }
+                        });
+                    }
+                    // If Ryan spoke recently (<45 min, likely awake), give ONE
+                    // crisp spoken heads-up when watchdog poked an agent to keep
+                    // it working, discovered a shell-stuck completion, or hit a
+                    // brand-new escalation. Overnight (>=45 min quiet), keep
+                    // everything silent (logged to action-log + unresolved.json).
+                    let ryan_likely_awake =
+                        last_user_voice_at.elapsed() < Duration::from_secs(45 * 60);
+                    if ryan_likely_awake
+                        && !no_tts
+                        && !updates_muted
+                        && !mic_muted.load(Ordering::Acquire)
+                    {
+                        let spoken_opt = if let Some(esc) = report
+                            .outcomes
+                            .iter()
+                            .find(|o| o.decision == WatchdogDecisionKind::Escalated)
+                        {
+                            Some((
+                                "watchdog escalation",
+                                format!(
+                                    "Heads up from watchdog: {}, {} (session {}) needs your decision — {}.",
+                                    esc.project.replace(['_', '-'], " "),
+                                    esc.title,
+                                    esc.session_number,
+                                    esc.reason.trim_end_matches('.'),
+                                ),
+                            ))
+                        } else {
+                            let poked: Vec<_> = report
+                                .outcomes
+                                .iter()
+                                .filter(|o| o.executed && o.decision == WatchdogDecisionKind::Poked)
+                                .collect();
+                            if !poked.is_empty() {
+                                let text = if poked.len() == 1 {
+                                    let p = poked[0];
+                                    format!(
+                                        "Watchdog update: {}, {} (session {}) stopped early, so I prodded it to keep going — {}.",
+                                        p.project.replace(['_', '-'], " "),
+                                        p.title,
+                                        p.session_number,
+                                        p.reason.trim_end_matches('.'),
+                                    )
+                                } else {
+                                    let list: Vec<String> = poked
+                                        .iter()
+                                        .map(|p| {
+                                            format!(
+                                                "{} session {}",
+                                                p.project.replace(['_', '-'], " "),
+                                                p.session_number
+                                            )
+                                        })
+                                        .collect();
+                                    format!(
+                                        "Watchdog update: prodded {} stopped agents to keep finishing their work: {}.",
+                                        poked.len(),
+                                        list.join(", ")
+                                    )
+                                };
+                                Some(("watchdog poke", text))
+                            } else {
+                                report
+                                    .outcomes
+                                    .iter()
+                                    .find(|o| {
+                                        o.was_shell_stuck_working
+                                            && o.decision == WatchdogDecisionKind::DoneNoNextStep
+                                    })
+                                    .map(|done| {
+                                        (
+                                            "watchdog completion",
+                                            format!(
+                                                "Heads up: {}, {} (session {}) finished its turn cleanly (it just left a background shell open) — {}.",
+                                                done.project.replace(['_', '-'], " "),
+                                                done.title,
+                                                done.session_number,
+                                                done.reason.trim_end_matches('.'),
+                                            ),
+                                        )
+                                    })
+                            }
+                        };
+                        if let Some((topic, spoken)) = spoken_opt {
+                            if !json {
+                                eprintln!("Jimmy ({topic}): {spoken}");
+                            }
+                            let mut prog =
+                                SpokenProgress::new(spoken.clone(), Some(topic.into()));
+                            prog.mark_started(Instant::now());
+                            active_reply = Some(prog);
+                            exchange.on_proactive_start();
+                            exchange.mark_speak_queued(Instant::now());
+                            last_activity_at = Instant::now();
+                            send(ClientEvent::SpeakAppend {
+                                text: spoken,
+                                turn: None,
+                            });
+                            send(ClientEvent::SpeakFlush { turn: None });
+                        }
+                    }
+                }
+                Err(err) if !cancel.load(Ordering::Acquire) => {
+                    if !json {
+                        eprintln!("jimmy: watchdog sweep failed ({err:#})");
+                    }
+                }
+                Err(_) => {
+                    // Interrupted by Ryan speaking — re-arm so the sweep finishes
+                    // cleanly once the conversation ends.
+                    if cancel.load(Ordering::Acquire) {
+                        watchdog_requested = true;
+                    }
+                }
+            }
+            continue;
+        }
+
         // 4. Wait until the next event, hotword refresh, unresolved reminder, or hold/cooldown expiry.
         let mut timeout = match refresh_every {
             Some(period) if ready_announced => {
@@ -3741,6 +5050,9 @@ fn run_worker(
             }
             _ => Duration::from_secs(60),
         };
+        if watchdog_requested {
+            timeout = timeout.min(Duration::from_secs(10));
+        }
         if unresolved.open_count() > 0 {
             timeout = timeout.min(Duration::from_secs(30));
         }
@@ -3763,6 +5075,204 @@ fn run_worker(
                 }
             }
         }
+    }
+
+    // Finalize any active meeting WAV files cleanly on shutdown so no audio is lost.
+    if let Some(recorder) = active_meeting.take()
+        && let Ok(rec) = recorder.stop()
+        && !json
+    {
+        eprintln!(
+            "jimmy: finalized in-progress meeting recording on shutdown ({:.1}s -> {})",
+            rec.duration_secs,
+            rec.dir.display()
+        );
+    }
+}
+
+fn begin_meeting_recording(
+    active_meeting: &mut Option<MeetingRecorder>,
+    vault_root: &Path,
+    mic_tap: &Arc<MicTap>,
+    with: Option<String>,
+    tray: &Option<TrayHandle>,
+    json: bool,
+) -> String {
+    let title = with
+        .as_deref()
+        .map(|who| format!("Meeting with {who}"))
+        .or_else(|| Some("Recorded Meeting".into()));
+    let loopback = match jimmy_audio::LoopbackCapture::open() {
+        Ok(mut lb) => Some(Box::new(move |buf: &mut [i16]| lb.read(buf))
+            as Box<dyn FnMut(&mut [i16]) -> Result<usize> + Send>),
+        Err(err) => {
+            if !json {
+                eprintln!(
+                    "jimmy: system audio loopback unavailable ({err:#}); recording microphone track only"
+                );
+            }
+            None
+        }
+    };
+    let has_loopback = loopback.is_some();
+    let started = match loopback {
+        Some(pump) => MeetingRecorder::start(
+            vault_root,
+            mic_tap.clone(),
+            title,
+            with.clone(),
+            Some(pump),
+        ),
+        None => MeetingRecorder::start(
+            vault_root,
+            mic_tap.clone(),
+            title,
+            with.clone(),
+            None::<fn(&mut [i16]) -> Result<usize>>,
+        ),
+    };
+    match started {
+        Ok(recorder) => {
+            let meeting_id = recorder.id().to_owned();
+            let meeting_dir = recorder.dir().to_path_buf();
+            *active_meeting = Some(recorder);
+            if let Some(t) = tray {
+                t.update(|s| {
+                    s.flags.meeting_recording = true;
+                    s.activity = TrayActivity::Listening;
+                });
+            }
+            let reply = match (has_loopback, with.as_deref()) {
+                (true, Some(who)) => format!(
+                    "Recording meeting with {who} — capturing both your mic and system audio. I'll stay quiet until you say stop meeting."
+                ),
+                (true, None) => {
+                    "Recording meeting — capturing both your mic and system audio. I'll stay quiet until you say stop meeting."
+                        .into()
+                }
+                (false, Some(who)) => format!(
+                    "Recording meeting with {who} on your mic only — system audio loopback wasn't available. Say stop meeting when you're done."
+                ),
+                (false, None) => {
+                    "Recording meeting on your mic only — system audio loopback wasn't available. Say stop meeting when you're done."
+                        .into()
+                }
+            };
+            if json {
+                let _ = print_json(&serde_json::json!({
+                    "type": "plaud.meeting_started",
+                    "id": meeting_id,
+                    "dir": meeting_dir,
+                    "has_system_audio": has_loopback,
+                    "other_participant": with,
+                    "reply": reply,
+                }));
+            } else {
+                eprintln!(
+                    "jimmy: meeting recording started ({meeting_id}, {} -> {})",
+                    if has_loopback {
+                        "mic + system loopback"
+                    } else {
+                        "mic only"
+                    },
+                    meeting_dir.display()
+                );
+            }
+            reply
+        }
+        Err(err) => {
+            if !json {
+                eprintln!("jimmy: failed to start meeting recording ({err:#})");
+            }
+            "Sorry, I couldn't start the meeting recording.".into()
+        }
+    }
+}
+
+fn finish_meeting_recording(
+    active_meeting: &mut Option<MeetingRecorder>,
+    brain: &PlaudBrain,
+    meeting_transcriber: &Option<MeetingTranscriber>,
+    tx: &mpsc::Sender<PlaudMsg>,
+    tray: &Option<TrayHandle>,
+    json: bool,
+) -> String {
+    let Some(recorder) = active_meeting.take() else {
+        return "I'm not recording a meeting right now.".into();
+    };
+    if let Some(t) = tray {
+        t.update(|s| {
+            s.flags.meeting_recording = false;
+            s.activity = TrayActivity::Listening;
+        });
+    }
+    let recorded = match recorder.stop() {
+        Ok(rec) => rec,
+        Err(err) => {
+            if !json {
+                eprintln!("jimmy: failed to finalize meeting recording ({err:#})");
+            }
+            return "Sorry, I hit an error stopping the meeting recording.".into();
+        }
+    };
+    let dur_label = format_meeting_duration(recorded.duration_secs);
+    let reply = format!(
+        "Meeting stopped — {dur_label} recorded. I'm transcribing and summarizing it in the background now."
+    );
+    if json {
+        let _ = print_json(&serde_json::json!({
+            "type": "plaud.meeting_stopped",
+            "id": recorded.id,
+            "duration_secs": recorded.duration_secs,
+            "has_system_audio": recorded.system_wav.is_some(),
+            "dir": recorded.dir,
+            "reply": reply,
+        }));
+    } else {
+        eprintln!(
+            "jimmy: meeting stopped ({}, {dur_label}) — transcribing in background...",
+            recorded.id
+        );
+    }
+
+    let transcriber = meeting_transcriber.clone();
+    let mut summarizer = brain.build_meeting_summarizer();
+    let done_tx = tx.clone();
+    thread::spawn(move || {
+        let outcome = (|| -> Result<MeetingRecord> {
+            let turns = if let Some(transcribe_fn) = transcriber {
+                transcribe_meeting_tracks(&recorded, |pcm| transcribe_fn(pcm))?
+            } else {
+                Vec::new()
+            };
+            let summary = summarize_meeting_transcript(
+                &recorded,
+                &turns,
+                summarizer.as_deref_mut(),
+                &AtomicBool::new(false),
+            );
+            save_meeting_record(&recorded, turns, summary)
+        })();
+        let msg = match outcome {
+            Ok(rec) => PlaudMsg::MeetingReady(Ok(Box::new(rec))),
+            Err(err) => PlaudMsg::MeetingReady(Err(format!("{err:#}"))),
+        };
+        let _ = done_tx.send(msg);
+    });
+
+    reply
+}
+
+fn format_meeting_duration(secs: f32) -> String {
+    let total = secs.round().max(0.0) as u64;
+    let mins = total / 60;
+    let rem = total % 60;
+    if mins == 0 {
+        format!("{rem} second{}", if rem == 1 { "" } else { "s" })
+    } else if rem == 0 {
+        format!("{mins} minute{}", if mins == 1 { "" } else { "s" })
+    } else {
+        format!("{mins}m {rem}s")
     }
 }
 
@@ -3794,14 +5304,24 @@ fn record_update_log(
     let _ = log.upsert(entry);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum LocalVoiceCmd {
     SetWatchMode {
         muted: bool,
         scope: Option<UpdateScope>,
     },
+    SetAutoPilot(bool),
     SetKeepAwake(bool),
     SetAec(bool),
+    StartMeeting {
+        with: Option<String>,
+    },
+    StopMeeting,
+    InterruptSession {
+        session: u32,
+        clear_queue: bool,
+    },
+    ResetContext,
     DeliverUpdates,
     HoldOn,
     RepeatLast,
@@ -4130,23 +5650,233 @@ fn parse_dismiss_unresolved_phrase(norm: &str) -> Option<LocalVoiceCmd> {
 }
 
 fn parse_spoken_session_number(s: &str) -> Option<u32> {
-    let first = s.split_whitespace().next()?;
-    if let Ok(n) = first.parse::<u32>() {
-        return Some(n);
+    parse_spoken_session_number_with_rest(s).map(|(n, _)| n)
+}
+
+fn parse_spoken_session_number_with_rest(s: &str) -> Option<(u32, String)> {
+    let words: Vec<&str> = s.split_whitespace().collect();
+    let first = *words.first()?;
+    if let Ok(n) = first.parse::<u32>()
+        && n > 0
+    {
+        return Some((n, words[1..].join(" ")));
     }
-    match first {
-        "one" => Some(1),
-        "two" | "to" | "too" => Some(2),
-        "three" => Some(3),
-        "four" => Some(4),
-        "five" => Some(5),
-        "six" => Some(6),
-        "seven" => Some(7),
-        "eight" => Some(8),
-        "nine" => Some(9),
-        "ten" => Some(10),
-        _ => None,
+    let unit = |w: &str| -> Option<u32> {
+        match w {
+            "one" => Some(1),
+            "two" | "to" | "too" => Some(2),
+            "three" => Some(3),
+            "four" => Some(4),
+            "five" => Some(5),
+            "six" => Some(6),
+            "seven" => Some(7),
+            "eight" => Some(8),
+            "nine" => Some(9),
+            _ => None,
+        }
+    };
+    let teen = |w: &str| -> Option<u32> {
+        match w {
+            "ten" => Some(10),
+            "eleven" => Some(11),
+            "twelve" => Some(12),
+            "thirteen" => Some(13),
+            "fourteen" => Some(14),
+            "fifteen" => Some(15),
+            "sixteen" => Some(16),
+            "seventeen" => Some(17),
+            "eighteen" => Some(18),
+            "nineteen" => Some(19),
+            _ => None,
+        }
+    };
+    let tens = |w: &str| -> Option<u32> {
+        match w {
+            "twenty" => Some(20),
+            "thirty" => Some(30),
+            "forty" | "fourty" => Some(40),
+            "fifty" => Some(50),
+            "sixty" => Some(60),
+            "seventy" => Some(70),
+            "eighty" => Some(80),
+            "ninety" => Some(90),
+            _ => None,
+        }
+    };
+    if let Some(t) = tens(first) {
+        if let Some(&next) = words.get(1)
+            && let Some(u) = unit(next)
+        {
+            return Some((t + u, words[2..].join(" ")));
+        }
+        return Some((t, words[1..].join(" ")));
     }
+    if let Some(n) = teen(first).or_else(|| unit(first)) {
+        return Some((n, words[1..].join(" ")));
+    }
+    None
+}
+
+/// Parses standalone zero-latency interrupt commands like `"interrupt session 50"`,
+/// `"stop session fifty"`, `"interrupt 50 right now"`, or
+/// `"interrupt session 50 and clear its queue"`.
+///
+/// Intentionally returns `None` when follow-up instructions follow the session
+/// number (e.g. `"interrupt session 50 and tell it to fix the hands"`), so Voice
+/// Jimmy handles the full brief with atomic `action: "interrupt_send"`.
+fn parse_interrupt_session_command(norm: &str) -> Option<LocalVoiceCmd> {
+    let mut default_clear_queue = false;
+    let rest = if let Some(r) = norm
+        .strip_prefix("clear queue on session ")
+        .or_else(|| norm.strip_prefix("clear the queue on session "))
+        .or_else(|| norm.strip_prefix("cancel queued messages on session "))
+        .or_else(|| norm.strip_prefix("clear queued messages on session "))
+        .or_else(|| norm.strip_prefix("cancel queue on session "))
+    {
+        default_clear_queue = true;
+        r
+    } else {
+        norm.strip_prefix("interrupt session ")
+            .or_else(|| norm.strip_prefix("interrupt "))
+            .or_else(|| norm.strip_prefix("stop session "))
+            .or_else(|| norm.strip_prefix("stop what session "))
+            .or_else(|| norm.strip_prefix("pause session "))
+            .or_else(|| norm.strip_prefix("halt session "))
+            .or_else(|| norm.strip_prefix("abort session "))
+            .or_else(|| norm.strip_prefix("cancel session "))?
+    };
+
+    let (session, tail) = parse_spoken_session_number_with_rest(rest.trim())?;
+    let tail = tail.trim();
+    let clear_queue = default_clear_queue
+        || matches!(
+            tail,
+            "and clear queue"
+                | "and clear its queue"
+                | "and clear the queue"
+                | "and cancel queue"
+                | "and cancel its queue"
+                | "and cancel the queue"
+                | "queue"
+                | "s queue"
+        );
+    let standalone_ok = clear_queue
+        || matches!(
+            tail,
+            "" | "now"
+                | "right now"
+                | "please"
+                | "immediately"
+                | "turn"
+                | "s turn"
+                | "current turn"
+                | "s current turn"
+                | "is doing"
+                | "is doing now"
+                | "is doing right now"
+        );
+    standalone_ok.then_some(LocalVoiceCmd::InterruptSession {
+        session,
+        clear_queue,
+    })
+}
+
+fn parse_meeting_command(norm: &str) -> Option<LocalVoiceCmd> {
+    if matches!(
+        norm,
+        "stop meeting"
+            | "end meeting"
+            | "finish meeting"
+            | "stop the meeting"
+            | "end the meeting"
+            | "finish the meeting"
+            | "stop recording"
+            | "end recording"
+            | "finish recording"
+            | "stop recording meeting"
+            | "stop recording the meeting"
+            | "stop recording this meeting"
+            | "stop recording this conversation"
+            | "stop recording this call"
+            | "stop meeting recording"
+            | "end meeting recording"
+            | "meeting over"
+            | "meeting is over"
+            | "meeting done"
+            | "meeting mode off"
+            | "wrap up meeting"
+            | "wrap up the meeting"
+    ) {
+        return Some(LocalVoiceCmd::StopMeeting);
+    }
+    if matches!(
+        norm,
+        "start meeting"
+            | "start a meeting"
+            | "start the meeting"
+            | "begin meeting"
+            | "begin a meeting"
+            | "record meeting"
+            | "record a meeting"
+            | "record the meeting"
+            | "record this meeting"
+            | "record this conversation"
+            | "record this call"
+            | "record conversation"
+            | "record call"
+            | "start recording"
+            | "start recording meeting"
+            | "start recording the meeting"
+            | "start recording this meeting"
+            | "start recording this conversation"
+            | "start recording this call"
+            | "start meeting recording"
+            | "meeting mode"
+            | "meeting mode on"
+    ) {
+        return Some(LocalVoiceCmd::StartMeeting { with: None });
+    }
+    for prefix in [
+        "start meeting with ",
+        "start a meeting with ",
+        "begin meeting with ",
+        "record meeting with ",
+        "record a meeting with ",
+        "record conversation with ",
+        "record my conversation with ",
+        "record this conversation with ",
+        "record call with ",
+        "record this call with ",
+        "start recording with ",
+        "start recording meeting with ",
+    ] {
+        if let Some(rest) = norm.strip_prefix(prefix) {
+            let trimmed = rest
+                .trim()
+                .trim_end_matches(" please")
+                .trim_end_matches(" now")
+                .trim();
+            if !trimmed.is_empty() && trimmed.len() <= 40 {
+                let pretty = trimmed
+                    .split_whitespace()
+                    .map(|w| {
+                        let mut chars = w.chars();
+                        match chars.next() {
+                            Some(first) => {
+                                let mut s = first.to_uppercase().to_string();
+                                s.push_str(chars.as_str());
+                                s
+                            }
+                            None => String::new(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return Some(LocalVoiceCmd::StartMeeting { with: Some(pretty) });
+            }
+        }
+    }
+    None
 }
 
 fn parse_local_voice_command(
@@ -4156,6 +5886,12 @@ fn parse_local_voice_command(
 ) -> Option<LocalVoiceCmd> {
     let raw_norm = normalize_phrase(text);
     let norm = strip_leading_wake_or_name(&raw_norm, wake_phrase);
+    if let Some(meeting_cmd) = parse_meeting_command(&norm) {
+        return Some(meeting_cmd);
+    }
+    if let Some(interrupt_cmd) = parse_interrupt_session_command(&norm) {
+        return Some(interrupt_cmd);
+    }
     if has_pending_updates
         && matches!(
             norm.as_str(),
@@ -4320,13 +6056,55 @@ fn parse_local_voice_command(
         | "stop keep awake"
         | "allow sleep"
         | "let it sleep" => Some(LocalVoiceCmd::SetKeepAwake(false)),
+        "auto pilot"
+        | "autopilot"
+        | "auto pilot on"
+        | "autopilot on"
+        | "turn on auto pilot"
+        | "turn on autopilot"
+        | "enable auto pilot"
+        | "enable autopilot"
+        | "auto approval"
+        | "auto approval on"
+        | "turn on auto approval"
+        | "enable auto approval"
+        | "keep models working"
+        | "whip mode"
+        | "whip mode on" => Some(LocalVoiceCmd::SetAutoPilot(true)),
+        "auto pilot off"
+        | "autopilot off"
+        | "turn off auto pilot"
+        | "turn off autopilot"
+        | "disable auto pilot"
+        | "disable autopilot"
+        | "auto approval off"
+        | "turn off auto approval"
+        | "disable auto approval"
+        | "stop auto approving"
+        | "whip mode off" => Some(LocalVoiceCmd::SetAutoPilot(false)),
+        "clear your context"
+        | "clear context"
+        | "reset your context"
+        | "reset context"
+        | "fresh context"
+        | "garbage collect"
+        | "garbage collect yourself"
+        | "clear old updates"
+        | "clear queued updates"
+        | "flush updates"
+        | "flush old updates"
+        | "start fresh" => Some(LocalVoiceCmd::ResetContext),
         _ => None,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_proactive_update(
     brain: &mut PlaudBrain,
     update: &PlexaEventUpdate,
+    auto_pilot_guard: &mut AutoPilotGuard,
+    auto_pilot: bool,
+    speak_auto_pokes: bool,
     cancel: &AtomicBool,
     no_tts: bool,
     json: bool,
@@ -4334,38 +6112,145 @@ fn handle_proactive_update(
 ) -> (Option<String>, bool) {
     match brain {
         PlaudBrain::DualAgent(dual) => {
-            match dual.op.summarize_event_update_detailed(update, cancel) {
-                Ok((Some(reply), needs_go_ahead)) => {
+            match dual.op.summarize_event_update_outcome(update, cancel) {
+                Ok(outcome) => {
                     if cancel.load(Ordering::Acquire) {
                         return (None, false);
                     }
-                    if json {
-                        let _ = print_json(&serde_json::json!({
-                            "type": "plaud.update",
-                            "kind": format!("{:?}", update.kind).to_ascii_lowercase(),
-                            "session": update.session_number,
-                            "project": update.project_name,
-                            "needs_go_ahead": needs_go_ahead,
-                            "summary": reply,
-                        }));
-                    } else {
-                        eprintln!(
-                            "Plexa update (#{} {}{}): {reply}",
+                    if let Some(act) = outcome.auto_action
+                        && auto_pilot
+                    {
+                        let now = Instant::now();
+                        let guard_key = if !update.detail.trim().is_empty() {
+                            update.detail.as_str()
+                        } else {
+                            act.reason.as_str()
+                        };
+                        if auto_pilot_guard.allow_and_record(
                             update.session_number,
-                            update.project_name,
-                            if needs_go_ahead { " · UNRESOLVED" } else { "" }
-                        );
+                            guard_key,
+                            now,
+                        ) {
+                            match dual.op.execute_auto_pilot_action(update, &act) {
+                                Ok(reason) => {
+                                    if json {
+                                        let _ = print_json(&serde_json::json!({
+                                            "type": "plaud.auto_pilot_action",
+                                            "session": update.session_number,
+                                            "project": update.project_name,
+                                            "title": update.title,
+                                            "action": act.action,
+                                            "reason": reason,
+                                        }));
+                                    } else {
+                                        eprintln!(
+                                            "Jimmy [AUTO-PILOT -> #{} {} · {}]: {reason}",
+                                            update.session_number,
+                                            update.project_name,
+                                            update.title
+                                        );
+                                    }
+                                    // Keep tiny routine `answer` permission clicks silent,
+                                    // but when Auto-Pilot prods a stopped/finished agent
+                                    // back to work while Ryan is awake, speak a crisp
+                                    // 1-sentence update so he always knows what moved!
+                                    if act.action == "send" && speak_auto_pokes && !no_tts {
+                                        let notice = format!(
+                                            "Quick update: {}, {} (session {}) paused with open work, so I prodded it to keep going — {}.",
+                                            update.project_name.replace(['_', '-'], " "),
+                                            update.title,
+                                            update.session_number,
+                                            reason.trim_end_matches('.'),
+                                        );
+                                        if !json {
+                                            eprintln!(
+                                                "Plexa update (#{} {} · AUTO-PILOT): {notice}",
+                                                update.session_number, update.project_name
+                                            );
+                                        }
+                                        send(ClientEvent::SpeakAppend {
+                                            text: notice.clone(),
+                                            turn: None,
+                                        });
+                                        send(ClientEvent::SpeakFlush { turn: None });
+                                        return (Some(notice), false);
+                                    }
+                                    return (None, false);
+                                }
+                                Err(err) => {
+                                    let escalation = format!(
+                                        "Heads up, {}, {} (session {}) paused and my auto-approval failed ({err:#}) — needs your look.",
+                                        update.project_name, update.title, update.session_number
+                                    );
+                                    if !json {
+                                        eprintln!("Jimmy [AUTO-PILOT FAILED]: {escalation}");
+                                    }
+                                    if !no_tts {
+                                        send(ClientEvent::SpeakAppend {
+                                            text: escalation.clone(),
+                                            turn: None,
+                                        });
+                                        send(ClientEvent::SpeakFlush { turn: None });
+                                    }
+                                    return (Some(escalation), true);
+                                }
+                            }
+                        } else {
+                            let escalation = format!(
+                                "Heads up, {}, {} (session {}) keeps pausing on the same prompt and needs your look.",
+                                update.project_name, update.title, update.session_number
+                            );
+                            if json {
+                                let _ = print_json(&serde_json::json!({
+                                    "type": "plaud.auto_pilot_escalated",
+                                    "session": update.session_number,
+                                    "project": update.project_name,
+                                    "summary": escalation,
+                                }));
+                            } else {
+                                eprintln!("Jimmy [AUTO-PILOT LOOP GUARD]: {escalation}");
+                            }
+                            if !no_tts {
+                                send(ClientEvent::SpeakAppend {
+                                    text: escalation.clone(),
+                                    turn: None,
+                                });
+                                send(ClientEvent::SpeakFlush { turn: None });
+                            }
+                            return (Some(escalation), true);
+                        }
                     }
-                    if !no_tts {
-                        send(ClientEvent::SpeakAppend {
-                            text: reply.clone(),
-                            turn: None,
-                        });
-                        send(ClientEvent::SpeakFlush { turn: None });
+                    if let Some(reply) = outcome.spoken_reply {
+                        let needs_go_ahead = outcome.needs_go_ahead;
+                        if json {
+                            let _ = print_json(&serde_json::json!({
+                                "type": "plaud.update",
+                                "kind": format!("{:?}", update.kind).to_ascii_lowercase(),
+                                "session": update.session_number,
+                                "project": update.project_name,
+                                "needs_go_ahead": needs_go_ahead,
+                                "summary": reply,
+                            }));
+                        } else {
+                            eprintln!(
+                                "Plexa update (#{} {}{}): {reply}",
+                                update.session_number,
+                                update.project_name,
+                                if needs_go_ahead { " · UNRESOLVED" } else { "" }
+                            );
+                        }
+                        if !no_tts {
+                            send(ClientEvent::SpeakAppend {
+                                text: reply.clone(),
+                                turn: None,
+                            });
+                            send(ClientEvent::SpeakFlush { turn: None });
+                        }
+                        (Some(reply), needs_go_ahead)
+                    } else {
+                        (None, false)
                     }
-                    (Some(reply), needs_go_ahead)
                 }
-                Ok((None, _)) => (None, false),
                 Err(err) if !cancel.load(Ordering::Acquire) && !json => {
                     eprintln!("jimmy: auto-update summary skipped ({err:#})");
                     (None, false)
@@ -5149,6 +7034,51 @@ pub fn run_notes(
                 }
             }
         }
+        NotesCommand::Meetings {
+            show,
+            limit,
+            notes_dir,
+        } => {
+            let vault = resolve_vault(notes_dir, config_notes_dir)?;
+            let mv = MeetingVault::for_vault(vault.root());
+            if let Some(id) = show {
+                let rec = mv.get(&id)?;
+                if json {
+                    print_json(&rec)?;
+                } else if let Ok(md) = fs::read_to_string(&rec.markdown_path) {
+                    println!("{md}");
+                } else {
+                    println!("{} ({})", rec.title, rec.id);
+                    println!("{}", rec.summary.executive_summary);
+                }
+                return Ok(());
+            }
+            let meetings = mv.list(limit)?;
+            if json {
+                print_json(&meetings)?;
+            } else if meetings.is_empty() {
+                println!("No recorded meetings in {}.", mv.dir().display());
+                println!("Say \"Hey Jimmy, start meeting\" (or use the tray menu) to record one.");
+            } else {
+                for m in &meetings {
+                    let tracks = if m.has_system_audio {
+                        "mic+sys"
+                    } else {
+                        "mic-only"
+                    };
+                    println!(
+                        "{}  [{:8}]  {:>6}  {}  ({} turns, {} actions) -> {}",
+                        m.id,
+                        tracks,
+                        format_meeting_duration(m.duration_secs),
+                        m.title,
+                        m.transcript.len(),
+                        m.summary.action_items.len(),
+                        m.markdown_path.display()
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -5472,6 +7402,29 @@ mod tests {
     }
 
     #[test]
+    fn exchange_tracker_recovers_wedged_speaking_when_speak_start_never_arrives() {
+        let t0 = Instant::now();
+        let mut ex = ExchangeTracker::default();
+        ex.on_explicit_wrap_up();
+        // Exact 22:07:30 bug: queued TTS ("You're welcome.") whose SpeakStart/SpeakEnd
+        // was silently dropped by a stale-turn race.
+        ex.mark_speak_queued(t0);
+        assert!(ex.blocks_updates(t0 + Duration::from_secs(2)));
+        assert!(
+            ex.next_deadline(t0).is_some(),
+            "must schedule wake deadline so recv_timeout wakes up to recover"
+        );
+        let (_, recovered_early) = ex.expire(t0 + Duration::from_secs(3));
+        assert!(!recovered_early);
+        let (_, recovered) = ex.expire(t0 + Duration::from_secs(MAX_UNSTARTED_SPEAK_SECS + 1));
+        assert!(recovered, "must auto-recover wedged speaking latch after 8s");
+        assert!(
+            !ex.blocks_updates(t0 + Duration::from_secs(MAX_UNSTARTED_SPEAK_SECS + 1)),
+            "queued proactive updates and watchdog sweeps must resume immediately"
+        );
+    }
+
+    #[test]
     fn classifies_exchange_completion_and_message_priority() {
         assert!(is_exchange_complete(true, "Sent that to session 78.", false));
         assert!(!is_exchange_complete(
@@ -5742,6 +7695,102 @@ mod tests {
                 all: true
             })
         );
+        assert_eq!(
+            parse_local_voice_command("Hey Jimmy, start meeting", "hey jimmy", false),
+            Some(LocalVoiceCmd::StartMeeting { with: None })
+        );
+        assert_eq!(
+            parse_local_voice_command("Record this conversation", "hey jimmy", false),
+            Some(LocalVoiceCmd::StartMeeting { with: None })
+        );
+        assert_eq!(
+            parse_local_voice_command("Hey Jimmy start meeting with Alex please", "hey jimmy", false),
+            Some(LocalVoiceCmd::StartMeeting {
+                with: Some("Alex".into())
+            })
+        );
+        assert_eq!(
+            parse_local_voice_command("Hey Jimmy stop meeting", "hey jimmy", false),
+            Some(LocalVoiceCmd::StopMeeting)
+        );
+        assert_eq!(
+            parse_local_voice_command("Stop recording this call", "hey jimmy", false),
+            Some(LocalVoiceCmd::StopMeeting)
+        );
+        assert_eq!(
+            parse_local_voice_command("Hey Jimmy, interrupt session 50", "hey jimmy", false),
+            Some(LocalVoiceCmd::InterruptSession {
+                session: 50,
+                clear_queue: false
+            })
+        );
+        assert_eq!(
+            parse_local_voice_command("Stop session fifty two right now", "hey jimmy", false),
+            Some(LocalVoiceCmd::InterruptSession {
+                session: 52,
+                clear_queue: false
+            })
+        );
+        assert_eq!(
+            parse_local_voice_command(
+                "Interrupt session 50 and clear its queue",
+                "hey jimmy",
+                false
+            ),
+            Some(LocalVoiceCmd::InterruptSession {
+                session: 50,
+                clear_queue: true
+            })
+        );
+        assert_eq!(
+            parse_local_voice_command(
+                "Interrupt session 50 and tell it to fix the hands",
+                "hey jimmy",
+                false
+            ),
+            None,
+            "interrupt + new instructions must flow to Voice Jimmy for atomic interrupt_send"
+        );
+        assert_eq!(
+            parse_local_voice_command("Hey Jimmy, clear your context", "hey jimmy", false),
+            Some(LocalVoiceCmd::ResetContext)
+        );
+        assert_eq!(
+            parse_local_voice_command("Garbage collect", "hey jimmy", false),
+            Some(LocalVoiceCmd::ResetContext)
+        );
+        assert_eq!(
+            parse_local_voice_command("Hey Jimmy, auto pilot on", "hey jimmy", false),
+            Some(LocalVoiceCmd::SetAutoPilot(true))
+        );
+        assert_eq!(
+            parse_local_voice_command("Turn off auto approval", "hey jimmy", false),
+            Some(LocalVoiceCmd::SetAutoPilot(false))
+        );
+    }
+
+    #[test]
+    fn auto_pilot_guard_prevents_identical_prompt_loops_and_caps_rate() {
+        let t0 = Instant::now();
+        let mut g = AutoPilotGuard::default();
+        assert!(g.allow_and_record(54, "Allow bash cargo test?", t0));
+        // Exact same prompt 10s later -> blocked to prevent stuck retry loop!
+        assert!(!g.allow_and_record(
+            54,
+            "Allow bash cargo test?",
+            t0 + Duration::from_secs(10)
+        ));
+        // Different routine prompts up to cap (5 in 10m) succeed, 6th escalates!
+        assert!(g.allow_and_record(54, "Prompt 2", t0 + Duration::from_secs(15)));
+        assert!(g.allow_and_record(54, "Prompt 3", t0 + Duration::from_secs(20)));
+        assert!(g.allow_and_record(54, "Prompt 4", t0 + Duration::from_secs(25)));
+        assert!(g.allow_and_record(54, "Prompt 5", t0 + Duration::from_secs(30)));
+        assert!(
+            !g.allow_and_record(54, "Prompt 6", t0 + Duration::from_secs(35)),
+            "6th auto-approval in 10 min must escalate to Ryan"
+        );
+        // Different session has its own independent budget.
+        assert!(g.allow_and_record(50, "Allow render?", t0 + Duration::from_secs(36)));
     }
 
     #[test]
@@ -5871,5 +7920,18 @@ mod tests {
             ),
             "different session number with same text must have a distinct hash"
         );
+
+        // 5. GC prunes queued updates past TTL and purges dismissed NeedsYou alerts!
+        let mut gc = UpdateDeliveryState::default();
+        assert!(gc.enqueue(mk(51, PlexaEventKind::NeedsYou, "Sign in"), t0));
+        assert!(gc.enqueue(mk(28, PlexaEventKind::Finished, "4h old lag report"), t0));
+        assert_eq!(gc.purge_session(51, true), 1);
+        assert_eq!(gc.len(), 1);
+        assert_eq!(
+            gc.prune_stale(t0 + MAX_QUEUED_UPDATE_AGE + Duration::from_secs(1)),
+            1,
+            "queued updates older than TTL must be garbage-collected"
+        );
+        assert!(gc.is_empty());
     }
 }

@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -19,6 +20,10 @@ use std::{
 
 const UNRESOLVED_FILENAME: &str = "unresolved.json";
 const MAX_HISTORY_ITEMS: usize = 200;
+/// Auto-expire non-`needs_you` Open unresolved items older than 2 hours so
+/// stale go-ahead reminders from earlier work sessions never haunt Ryan later.
+pub const DEFAULT_UNRESOLVED_STALE_SECS: i64 = 2 * 3_600;
+const MAX_CLOSED_HISTORY_AGE_SECS: i64 = 24 * 3_600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,6 +65,11 @@ pub struct UnresolvedItem {
     /// genuinely new turn (`working` transition, closed, or acted on).
     #[serde(default)]
     pub dismissed_until_new_turn: bool,
+    /// When `true`, this item originated from a live `session.needs_you` prompt
+    /// (rather than a `session.finished` summary) so it auto-closes immediately
+    /// if the session settles back to `idle` without a live prompt.
+    #[serde(default)]
+    pub from_needs_you: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -132,6 +142,7 @@ impl UnresolvedTracker {
                 existing.remind_count = 0;
                 existing.resolution_note = None;
                 existing.dismissed_until_new_turn = false;
+                existing.from_needs_you = false;
                 existing.clone()
             }
         } else {
@@ -148,6 +159,7 @@ impl UnresolvedTracker {
                 remind_count: 0,
                 resolution_note: None,
                 dismissed_until_new_turn: false,
+                from_needs_you: false,
             };
             items.push(item.clone());
             item
@@ -166,6 +178,19 @@ impl UnresolvedTracker {
         items.iter().any(|i| {
             i.id == id && i.status == UnresolvedStatus::Dismissed && i.dismissed_until_new_turn
         })
+    }
+
+    /// Returns all session numbers currently latched as dismissed until their
+    /// next working turn.
+    pub fn active_dismissed_sessions(&self) -> HashSet<u32> {
+        let Ok(items) = self.load() else {
+            return HashSet::new();
+        };
+        items
+            .into_iter()
+            .filter(|i| i.status == UnresolvedStatus::Dismissed && i.dismissed_until_new_turn)
+            .map(|i| i.session_number)
+            .collect()
     }
 
     /// Marks an item for `session_number` as `ActedOn` (e.g. Ryan sent a
@@ -245,29 +270,46 @@ impl UnresolvedTracker {
         self.list(false).map(|v| v.len()).unwrap_or(0)
     }
 
+    /// Synchronizes unresolved state against a live `plexa list` snapshot using
+    /// [`crate::operator::DEFAULT_STALE_HOURS`].
+    pub fn sync_with_sessions(&self, sessions: &[PlexaSession]) -> Result<(usize, usize)> {
+        self.sync_with_sessions_and_stale_hours(sessions, crate::operator::DEFAULT_STALE_HOURS)
+    }
+
     /// Synchronizes unresolved state against a live `plexa list` snapshot:
     /// - Marks any `Open` item as `ActedOn` once that session resumes `working`
     ///   or closes, and lifts `dismissed_until_new_turn` once a dismissed session
     ///   actually starts a brand-new `working` turn (or closes).
-    /// - Registers any active `needs_you` session that is not already `Open`
+    /// - Auto-closes any `from_needs_you` item whose live session already settled
+    ///   back to `idle` (eliminates transient sign-in / restart ghost prompts).
+    /// - Auto-expires stale Open items (including stale / restart-boot `needs_you`
+    ///   tabs outside `stale_hours`).
+    /// - Registers any fresh, active `needs_you` session that is not already `Open`
     ///   AND was not explicitly dismissed for its current turn.
     ///
     /// Returns `(newly_opened, auto_resolved)`.
-    pub fn sync_with_sessions(&self, sessions: &[PlexaSession]) -> Result<(usize, usize)> {
+    pub fn sync_with_sessions_and_stale_hours(
+        &self,
+        sessions: &[PlexaSession],
+        stale_hours: u64,
+    ) -> Result<(usize, usize)> {
         let mut items = self.load()?;
-        let now = Utc::now().to_rfc3339();
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let effective_stale_hours = if stale_hours == 0 { 24 } else { stale_hours };
         let mut opened = 0usize;
         let mut resolved = 0usize;
         let mut mutated = false;
 
-        // Pass 1: auto-resolve Open items and lift dismiss latches once a session
-        // genuinely moves on to a new working turn (or closes).
+        // Pass 1: auto-resolve Open items, close vanished `needs_you` ghost prompts,
+        // expire stale >2h or stale-needs_you items, and lift dismiss latches on genuinely new turns.
         for item in &mut items {
             match sessions.iter().find(|s| s.number == item.session_number) {
                 Some(live) if live.is_working() => {
                     if item.status == UnresolvedStatus::Open {
                         item.status = UnresolvedStatus::ActedOn;
                         item.dismissed_until_new_turn = false;
+                        item.from_needs_you = false;
                         item.updated_at = now.clone();
                         item.resolution_note = Some("session resumed working".into());
                         resolved += 1;
@@ -278,10 +320,49 @@ impl UnresolvedTracker {
                         mutated = true;
                     }
                 }
+                Some(live)
+                    if live.needs_attention()
+                        && item.status == UnresolvedStatus::Open
+                        && !live.is_fresh_in_snapshot(sessions, now_dt, effective_stale_hours) =>
+                {
+                    item.status = UnresolvedStatus::Dismissed;
+                    item.from_needs_you = false;
+                    item.updated_at = now.clone();
+                    item.resolution_note = Some("expired (stale needs_you)".into());
+                    resolved += 1;
+                    mutated = true;
+                }
+                Some(live) if !live.needs_attention() && item.status == UnresolvedStatus::Open => {
+                    // If a transient `needs_you` prompt (like a startup sign-in flash)
+                    // already cleared back to `idle`, auto-close it immediately!
+                    let is_stale_age = DateTime::parse_from_rfc3339(&item.created_at)
+                        .ok()
+                        .is_some_and(|dt| {
+                            now_dt
+                                .signed_duration_since(dt.with_timezone(&Utc))
+                                .num_seconds()
+                                >= DEFAULT_UNRESOLVED_STALE_SECS
+                        });
+                    if item.from_needs_you {
+                        item.status = UnresolvedStatus::ActedOn;
+                        item.from_needs_you = false;
+                        item.updated_at = now.clone();
+                        item.resolution_note = Some("prompt already cleared (session idle)".into());
+                        resolved += 1;
+                        mutated = true;
+                    } else if is_stale_age {
+                        item.status = UnresolvedStatus::Dismissed;
+                        item.updated_at = now.clone();
+                        item.resolution_note = Some("expired (stale)".into());
+                        resolved += 1;
+                        mutated = true;
+                    }
+                }
                 None if !sessions.is_empty() => {
                     if item.status == UnresolvedStatus::Open {
                         item.status = UnresolvedStatus::ActedOn;
                         item.dismissed_until_new_turn = false;
+                        item.from_needs_you = false;
                         item.updated_at = now.clone();
                         item.resolution_note = Some("session closed".into());
                         resolved += 1;
@@ -296,9 +377,13 @@ impl UnresolvedTracker {
             }
         }
 
-        // Pass 2: open any live `needs_you` session that isn't already Open or
-        // latched Dismissed for its current waiting prompt.
-        for s in sessions.iter().filter(|s| s.is_routable() && s.needs_attention()) {
+        // Pass 2: open any fresh live `needs_you` session that isn't already Open
+        // or latched Dismissed for its current waiting prompt.
+        for s in sessions.iter().filter(|s| {
+            s.is_routable()
+                && s.needs_attention()
+                && s.is_fresh_in_snapshot(sessions, now_dt, effective_stale_hours)
+        }) {
             let id = format!("unres-{}", s.number);
             let prompt = s
                 .asking_text()
@@ -321,6 +406,7 @@ impl UnresolvedTracker {
                     existing.remind_count = 0;
                     existing.resolution_note = None;
                     existing.dismissed_until_new_turn = false;
+                    existing.from_needs_you = true;
                     opened += 1;
                     mutated = true;
                 }
@@ -338,6 +424,7 @@ impl UnresolvedTracker {
                     remind_count: 0,
                     resolution_note: None,
                     dismissed_until_new_turn: false,
+                    from_needs_you: true,
                 });
                 opened += 1;
                 mutated = true;
@@ -348,6 +435,56 @@ impl UnresolvedTracker {
             self.save(&mut items)?;
         }
         Ok((opened, resolved))
+    }
+
+    /// Convenience wrapper around [`Self::prune_stale`] using `Utc::now()`.
+    pub fn prune_stale_now(&self, max_open_age_secs: i64) -> Result<usize> {
+        self.prune_stale(Utc::now(), max_open_age_secs)
+    }
+
+    /// Garbage-collects stale unresolved items: expires `Open` items older than
+    /// `max_open_age_secs` and drops old non-latched history entries older than
+    /// 24 hours. Returns the number of expired/pruned items.
+    pub fn prune_stale(&self, now: DateTime<Utc>, max_open_age_secs: i64) -> Result<usize> {
+        let mut items = self.load()?;
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let now_str = now.to_rfc3339();
+        let mut changed = 0usize;
+        for item in &mut items {
+            if item.status == UnresolvedStatus::Open
+                && let Ok(created) = DateTime::parse_from_rfc3339(&item.created_at)
+                && now
+                    .signed_duration_since(created.with_timezone(&Utc))
+                    .num_seconds()
+                    >= max_open_age_secs
+            {
+                item.status = UnresolvedStatus::Dismissed;
+                item.from_needs_you = false;
+                item.updated_at = now_str.clone();
+                item.resolution_note = Some("expired (stale)".into());
+                changed += 1;
+            }
+        }
+        let before = items.len();
+        items.retain(|item| {
+            if item.status == UnresolvedStatus::Open || item.dismissed_until_new_turn {
+                return true;
+            }
+            DateTime::parse_from_rfc3339(&item.updated_at)
+                .ok()
+                .is_none_or(|dt| {
+                    now.signed_duration_since(dt.with_timezone(&Utc))
+                        .num_seconds()
+                        < MAX_CLOSED_HISTORY_AGE_SECS
+                })
+        });
+        changed += before.saturating_sub(items.len());
+        if changed > 0 {
+            self.save(&mut items)?;
+        }
+        Ok(changed)
     }
 
     /// Returns `Open` items that are ready to be gently surfaced between updates.
@@ -444,31 +581,43 @@ impl UnresolvedTracker {
             } else {
                 String::new()
             };
+            let title_part = if !item.title.trim().is_empty() {
+                format!(" — \"{}\"", item.title.trim())
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "  - [#{} {}]{rem} {}\n",
+                "  - [#{} {}{title_part}]{rem} {}\n",
                 item.session_number, item.project, item.summary
             ));
         }
         out
     }
 
-    /// Builds a natural, concise spoken reminder for one or more due items.
+    /// Builds a natural, concise spoken reminder naming both project + session
+    /// title (so Ryan can spot the tab in Plexa's UI immediately).
     pub fn format_spoken_reminder(items: &[UnresolvedItem]) -> String {
+        let label_for = |i: &UnresolvedItem| -> String {
+            let proj = i.project.replace(['_', '-'], " ");
+            let title = i.title.trim();
+            if title.is_empty() || title.eq_ignore_ascii_case(&i.project) {
+                format!("{proj} session {}", i.session_number)
+            } else {
+                format!("{proj}, {title} (session {})", i.session_number)
+            }
+        };
         match items {
             [] => String::new(),
             [only] => {
                 let sum = only.summary.trim().trim_end_matches('.');
                 format!(
-                    "Quick reminder, still unresolved: {} session {} is waiting on your go-ahead — {}. Tell me to go ahead or say dismiss to stop bringing it up.",
-                    only.project, only.session_number, sum
+                    "Quick reminder, still unresolved: {} is waiting on your go-ahead — {}. Tell me to go ahead or say dismiss to stop bringing it up.",
+                    label_for(only),
+                    sum
                 )
             }
             many => {
-                let labels: Vec<String> = many
-                    .iter()
-                    .take(4)
-                    .map(|i| format!("{} session {}", i.project, i.session_number))
-                    .collect();
+                let labels: Vec<String> = many.iter().take(4).map(label_for).collect();
                 let joined = if labels.len() == 2 {
                     format!("{} and {}", labels[0], labels[1])
                 } else {
@@ -610,6 +759,7 @@ mod tests {
             project: Some("/hq/projects/oathproof".into()),
             folder: None,
             branch: None,
+            started_at: None,
             active_at: None,
             asking: asking.map(|s| serde_json::Value::String(s.into())),
             unread: false,
@@ -633,7 +783,9 @@ mod tests {
             .unwrap();
         assert_eq!(item.status, UnresolvedStatus::Open);
         assert_eq!(tracker.open_count(), 1);
-        assert!(tracker.format_for_prompt().contains("[#85 oathproof]"));
+        let prompt = tracker.format_for_prompt();
+        assert!(prompt.contains("[#85 oathproof"), "{prompt}");
+        assert!(prompt.contains("Forge Engine Symlinks"), "{prompt}");
 
         // Immediately after creation, not due yet (180s initial delay).
         let now = Utc::now();
@@ -644,7 +796,8 @@ mod tests {
         let due1 = tracker.due_for_reminder(t1, 180, 300).unwrap();
         assert_eq!(due1.len(), 1);
         let spoken = UnresolvedTracker::format_spoken_reminder(&due1);
-        assert!(spoken.contains("oathproof session 85"));
+        assert!(spoken.contains("Forge Engine Symlinks"), "{spoken}");
+        assert!(spoken.contains("session 85"), "{spoken}");
         tracker.mark_reminded(&[85], t1).unwrap();
 
         // 1 minute after reminder, not due yet (300s repeat interval).
@@ -738,5 +891,49 @@ mod tests {
         assert!(!looks_like_waiting_for_approval(
             "Session 80 ran all 115 tests and deployed live."
         ));
+    }
+
+    #[test]
+    fn gc_closes_transient_needs_you_and_expires_stale_open_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = UnresolvedTracker::for_vault(dir.path());
+
+        // 1. Transient `needs_you` ("Sign in") on session 51 opens on sync, then settles back to `idle`
+        //    -> must auto-close immediately on the next sync!
+        let (opened, _) = tracker
+            .sync_with_sessions(&[mock_session(51, "needs_you", Some("Sign in"))])
+            .unwrap();
+        assert_eq!(opened, 1);
+        assert_eq!(tracker.open_count(), 1);
+
+        let (_, resolved) = tracker
+            .sync_with_sessions(&[mock_session(51, "idle", None)])
+            .unwrap();
+        assert_eq!(resolved, 1);
+        assert_eq!(
+            tracker.open_count(),
+            0,
+            "transient sign-in prompt that settled to idle must auto-close"
+        );
+
+        // 2. Old open item (> 2 hours) expires cleanly on `prune_stale`, while dismissed latch survives!
+        tracker
+            .record_open(48, "oathproof", "Old Audit", "Waiting for go-ahead?")
+            .unwrap();
+        tracker
+            .record_open(2, "venueoutlook", "Dismissed Item", "Approve plan")
+            .unwrap();
+        tracker.dismiss(2, "user dismissed").unwrap();
+
+        let future = Utc::now() + ChronoDuration::seconds(DEFAULT_UNRESOLVED_STALE_SECS + 60);
+        let pruned = tracker
+            .prune_stale(future, DEFAULT_UNRESOLVED_STALE_SECS)
+            .unwrap();
+        assert!(pruned >= 1);
+        assert_eq!(tracker.open_count(), 0, "stale >2h open item must expire");
+        assert!(
+            tracker.is_dismissed_active(2),
+            "active dismissed_until_new_turn latch must survive GC"
+        );
     }
 }

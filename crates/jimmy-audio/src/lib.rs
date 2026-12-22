@@ -1,6 +1,8 @@
 //! Native audio and WAV I/O. CPAL callbacks only convert samples and touch SPSC rings.
 mod aec;
+mod loopback;
 pub use aec::pipewire_aec_available;
+pub use loopback::{LoopbackCapture, system_loopback_available};
 
 use anyhow::{Context, Result, bail, ensure};
 use cpal::{
