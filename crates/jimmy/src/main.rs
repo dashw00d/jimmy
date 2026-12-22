@@ -1,6 +1,10 @@
+mod agents;
 mod app;
+mod app_server;
+mod board;
 mod chat;
 mod hotkey;
+mod hub;
 mod keep_awake;
 mod local;
 mod models;
@@ -345,13 +349,15 @@ fn run() -> Result<()> {
         Command::App(args) => {
             app::run(
                 args,
-                models,
-                stt_choice,
-                voice_file.map(Path::to_path_buf),
-                speech,
-                settings.recognition,
-                options.notes_dir,
-                options.router_model,
+                app::AppSetup {
+                    models,
+                    stt: stt_choice,
+                    voice_file: voice_file.map(Path::to_path_buf),
+                    speech,
+                    recognition: settings.recognition,
+                    notes_dir: options.notes_dir,
+                    model: options.router_model,
+                },
             )?;
         }
         Command::Chat(args) => {
@@ -556,6 +562,13 @@ fn run() -> Result<()> {
                 mic_tap: jimmy_plaud::MicTap::new(),
                 meeting_transcriber: Some(meeting_transcriber),
                 voice_match,
+                app: if args.no_app {
+                    plaud::AppHost::Off
+                } else {
+                    plaud::AppHost::Daemon {
+                        port: args.app_port,
+                    }
+                },
             };
             local::run(
                 stt,
