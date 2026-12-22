@@ -7,11 +7,15 @@
 //! resuming sessions, or saving ideas to the local Plaud vault.
 use crate::{
     action_log::{ActionLog, ActionLogEntry, ActionStatus},
+    approvals::ApprovalStore,
+    backends::BackendRole,
+    guard::{self, ActionGuard, GuardContext},
     plexa::{
         PlexaClient, PlexaSession, extract_hotwords, fetch_live_session_dossier_filtered,
         format_filtered_session_index,
     },
     prompt::PendingPrompt,
+    risk::{self, TurnTrust},
     unresolved::UnresolvedTracker,
     vault::{NoteRecord, NoteStatus, Vault},
     watchdog::WatchdogStore,
@@ -102,7 +106,8 @@ LOCAL PLAUD VAULT & ACTION LOG:
 SAFETY & CONFIRMATION RULES:
 - Execute immediately when intent is clear (ZERO confirmation prompt!): reading status/screens/diffs, messaging sessions (`plexa send`), interrupting active turns (`plexa interrupt`, `plexa send --cancel` + `plexa interrupt` + `plexa send`), answering prompts (`plexa answer`), spawning sessions/swarms (`plexa new`), resuming (`plexa resume`), focusing windows (`plexa show`), or saving inbox notes. Interrupting a turn is non-destructive — NEVER ask permission before interrupting a session!
 - If two or more sessions genuinely compete and peeking with `plexa last <N>` still leaves it ambiguous, ask one short clarifying question aloud and wait for Ryan's follow-up.
-- Ask Ryan for verbal confirmation FIRST (do NOT run yet) ONLY before genuinely destructive actions: `plexa close`, `plexa quit`, `plexa restart`, `plexa run stop`, deleting files, or any git push/reset/force command. Execute only after Ryan confirms in the next turn.
+- Risky work (closing, quitting or restarting things, deleting files, pushing, merging, releasing, deploying, spending money, messages to people) goes through Jimmy's safety gate: run the command as usual. If Ryan didn't clearly ask for that risk, the command prints HELD FOR APPROVAL instead of running, Ryan is asked, and it runs by itself once approved. Don't retry it, don't look for another way to do the same thing, never add a risky step Ryan didn't mention, and never say that a held step is done.
+- Before `plexa answer`, read the prompt with `plexa answer <N> --json` and pick the option Ryan meant. If that isn't clear, ask; never assume option 1.
 - NEVER edit project source code directly yourself — always delegate coding work to a Plexa session.";
 
 pub const CHAT_OPERATOR_INSTRUCTIONS: &str = "\
@@ -143,12 +148,13 @@ YOUR ROLE:
 
 4. SAFETY & CONFIRMATION RULES:
    - Execute immediately without asking permission: reading status/screens/diffs, `plexa send`, `plexa interrupt`, `plexa send --cancel`, `plexa answer`, `plexa new`, `plexa resume`, `plexa show`.
-   - Ask Ryan for confirmation FIRST (do NOT run yet) ONLY before genuinely destructive actions: `plexa close`, `plexa quit`, `plexa restart`, `plexa run stop`, deleting files, or `git push`/`reset`/`force`.
+   - Risky work (closing, quitting or restarting things, deleting files, pushing, merging, releasing, deploying, spending money, messages to people) goes through Jimmy's safety gate: run the command as usual. If Ryan didn't clearly ask for that risk, the command prints HELD FOR APPROVAL instead of running, Ryan is asked, and it runs by itself once approved. Don't retry it, don't look for another way to do the same thing, never add a risky step Ryan didn't mention, and never say that a held step is done.
+   - Before `plexa answer`, read the prompt with `plexa answer <N> --json` and pick the option Ryan meant. If that isn't clear, ask; never assume option 1.
    - NEVER edit project source code directly yourself — always delegate coding work to a Plexa session.";
 
 pub const STANDALONE_CHAT_INSTRUCTIONS: &str = "\
 You are Jimmy, a fast, helpful persistent local AI assistant (text-chat + optional voice companion app).
-Answer concisely in clean Markdown, use your tools when the user asks you to inspect files, run commands, or search the web, and always ask for confirmation before genuinely destructive actions (deleting files, git push/reset/force, stopping services).";
+Answer concisely in clean Markdown, use your tools when the user asks you to inspect files, run commands, or search the web. Risky commands (deleting files, git push/reset, deploying, stopping services) go through a safety gate: if the user didn't clearly ask for it, the command prints HELD FOR APPROVAL instead of running, and it runs by itself once the user approves it. Don't retry it or look for another way.";
 
 pub fn default_custom_instructions_path() -> Option<PathBuf> {
     directories::ProjectDirs::from("", "", "jimmy")
@@ -228,6 +234,10 @@ pub trait OperatorBackend: Send {
     fn warm_up(&mut self) -> Result<()>;
     fn is_warm(&self) -> bool;
     fn reset(&mut self);
+    /// Says what the next turn may do. Only backends that can run commands care.
+    fn set_guard_context(&mut self, _context: &GuardContext) -> Result<()> {
+        Ok(())
+    }
     fn run_turn(
         &mut self,
         prompt: &str,
@@ -275,8 +285,14 @@ pub struct AgyOperatorBackend {
     custom_instructions_file: Option<PathBuf>,
     max_turns: u32,
     timeout: Duration,
+    role: BackendRole,
+    guard: Option<ActionGuard>,
     live: Option<LiveChild>,
 }
+
+/// Every kind of permission agy knows. With these denied, a tool call fails even
+/// if permissions are skipped.
+const AGY_NO_TOOLS: &str = r#"{"permissions":{"deny":["command(*)","write_file(*)","read_file(*)","execute_url(*)","mcp(*)"]}}"#;
 
 impl AgyOperatorBackend {
     pub fn new(
@@ -296,8 +312,17 @@ impl AgyOperatorBackend {
             custom_instructions_file: None,
             max_turns: max_turns.max(1),
             timeout,
+            role: BackendRole::Action,
+            guard: None,
             live: None,
         }
+    }
+
+    /// `Voice` can only talk: its tools are denied in agy's settings and by a
+    /// hook, and a tool that runs anyway ends the turn with an error.
+    pub fn with_role(mut self, role: BackendRole) -> Self {
+        self.role = role;
+        self
     }
 
     pub fn with_cwd_name(mut self, dir_name: &str) -> Self {
@@ -315,6 +340,31 @@ impl AgyOperatorBackend {
         self
     }
 
+    /// Sets up what this role may do, before the process starts.
+    fn prepare_role(&mut self) -> Result<()> {
+        fs::create_dir_all(&self.cwd)
+            .with_context(|| format!("create operator cwd {}", self.cwd.display()))?;
+        match self.role {
+            BackendRole::Voice => {
+                let config = guard::deny_all_hook_config("This role");
+                // The settings below already deny tools; the hook is a second lock.
+                if let Err(err) = guard::write_agy_hooks(&self.cwd, &config) {
+                    eprintln!("jimmy: {err:#}");
+                }
+            }
+            BackendRole::Action if self.guard.is_none() => {
+                let plexa = env::var("JIMMY_PLEXA_BIN").unwrap_or_else(|_| "plexa".into());
+                let guard = ActionGuard::install(&self.notes_dir, &plexa)?;
+                if let Some(command) = guard.hook_command() {
+                    guard::write_agy_hooks(&self.cwd, &guard::hook_config("*", &command))?;
+                }
+                self.guard = Some(guard);
+            }
+            BackendRole::Action => {}
+        }
+        Ok(())
+    }
+
     fn ensure_started(&mut self) -> Result<&mut LiveChild> {
         let needs_restart = match &mut self.live {
             None => true,
@@ -326,14 +376,13 @@ impl AgyOperatorBackend {
             if let Some(old) = self.live.take() {
                 old.kill();
             }
+            self.prepare_role()?;
             self.live = Some(self.spawn_child()?);
         }
         Ok(self.live.as_mut().expect("live agy operator"))
     }
 
     fn spawn_child(&self) -> Result<LiveChild> {
-        fs::create_dir_all(&self.cwd)
-            .with_context(|| format!("create operator cwd {}", self.cwd.display()))?;
         let mut cmd = Command::new(&self.agy_bin);
         cmd.current_dir(&self.cwd)
             .env("JIMMY_NOTES_DIR", &self.notes_dir)
@@ -344,12 +393,21 @@ impl AgyOperatorBackend {
                 "stream-json",
                 "--model",
                 &self.model,
-                "--dangerously-skip-permissions",
                 "--disable-slash-commands",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        match (self.role, &self.guard) {
+            (BackendRole::Voice, _) => {
+                cmd.args(["--settings", AGY_NO_TOOLS]);
+            }
+            (BackendRole::Action, Some(guard)) => {
+                cmd.arg("--dangerously-skip-permissions");
+                guard.apply(&mut cmd);
+            }
+            (BackendRole::Action, None) => bail!("Action Jimmy has no guard"),
+        }
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawn persistent `{}` stream-json operator", self.agy_bin))?;
@@ -442,6 +500,16 @@ impl OperatorBackend for AgyOperatorBackend {
         }
     }
 
+    fn set_guard_context(&mut self, context: &GuardContext) -> Result<()> {
+        if self.role == BackendRole::Action {
+            self.prepare_role()?;
+        }
+        match &self.guard {
+            Some(guard) => guard.set_context(context),
+            None => Ok(()),
+        }
+    }
+
     fn run_turn(
         &mut self,
         prompt: &str,
@@ -465,6 +533,7 @@ impl OperatorBackend for AgyOperatorBackend {
         };
 
         let timeout = self.timeout;
+        let role = self.role;
         let live = self.ensure_started()?;
         let payload = json!({
             "event": "user",
@@ -528,6 +597,11 @@ impl OperatorBackend for AgyOperatorBackend {
                                     if step["state"] == "ACTIVE" {
                                         (callbacks.on_tool)(&summary);
                                     } else if step["state"] == "DONE" {
+                                        // A refused call ends as ERROR, so this one ran.
+                                        if role == BackendRole::Voice {
+                                            self.reset();
+                                            bail!("a role without tools ran one ({summary})");
+                                        }
                                         actions.push(summary);
                                     }
                                 }
@@ -675,10 +749,24 @@ impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
     }
 
     /// Runs a live voice turn (persisting WAV + Plaud note in the vault).
+    ///
+    /// Treats the turn as [`TurnTrust::Ambient`]; see
+    /// [`Self::handle_utterance_with`].
     pub fn handle_utterance(
         &mut self,
         pcm: Option<&[i16]>,
         transcript: &str,
+        cancel: &AtomicBool,
+        callbacks: StreamCallbacks<'_>,
+    ) -> Result<OperatorTurnOutcome> {
+        self.handle_utterance_with(pcm, transcript, TurnTrust::default(), cancel, callbacks)
+    }
+
+    pub fn handle_utterance_with(
+        &mut self,
+        pcm: Option<&[i16]>,
+        transcript: &str,
+        trust: TurnTrust,
         cancel: &AtomicBool,
         callbacks: StreamCallbacks<'_>,
     ) -> Result<OperatorTurnOutcome> {
@@ -694,6 +782,9 @@ impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
                 conversation_id: None,
             });
         }
+        if let Some(outcome) = self.decide_approval(transcript, trust)? {
+            return Ok(outcome);
+        }
         if is_cancel_phrase(transcript) {
             return Ok(OperatorTurnOutcome {
                 note: None,
@@ -705,13 +796,15 @@ impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
                 conversation_id: None,
             });
         }
-        self.run_context_turn(pcm, transcript, true, cancel, callbacks)
+        self.run_context_turn(pcm, transcript, trust, true, cancel, callbacks)
     }
 
     /// Runs a live CLI/app text-chat turn with full live Plexa context injection
     /// (live dossier, sessions, unresolved go-aheads, action log, watchdog state).
     /// Logs to `action-log.jsonl` and syncs `unresolved.json` without creating
     /// voice-note `.md` files unless `save_to_vault` is `true`.
+    ///
+    /// Typed text is always [`TurnTrust::Deliberate`]; don't pass speech here.
     pub fn handle_chat_turn(
         &mut self,
         message: &str,
@@ -731,13 +824,38 @@ impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
                 conversation_id: None,
             });
         }
-        self.run_context_turn(None, message, save_to_vault, cancel, callbacks)
+        let trust = TurnTrust::Deliberate;
+        if let Some(outcome) = self.decide_approval(message, trust)? {
+            return Ok(outcome);
+        }
+        self.run_context_turn(None, message, trust, save_to_vault, cancel, callbacks)
+    }
+
+    /// Handles a yes or no to something that is on hold, without the model.
+    fn decide_approval(
+        &self,
+        words: &str,
+        trust: TurnTrust,
+    ) -> Result<Option<OperatorTurnOutcome>> {
+        let started = Instant::now();
+        let store = ApprovalStore::for_vault(self.vault.root());
+        let decided = store.decide(words, trust, &self.plexa)?;
+        Ok(decided.map(|(spoken_reply, _)| OperatorTurnOutcome {
+            note: None,
+            spoken_reply,
+            actions: Vec::new(),
+            mutated_plexa: false,
+            dry_run: self.config.dry_run,
+            duration_ms: started.elapsed().as_millis() as u64,
+            conversation_id: None,
+        }))
     }
 
     fn run_context_turn(
         &mut self,
         pcm: Option<&[i16]>,
         transcript: &str,
+        trust: TurnTrust,
         save_to_vault: bool,
         cancel: &AtomicBool,
         callbacks: StreamCallbacks<'_>,
@@ -783,8 +901,17 @@ impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
             ),
             _ => String::new(),
         };
-        let unresolved_section = self.unresolved.format_for_prompt();
+        let approvals = ApprovalStore::for_vault(self.vault.root());
+        let unresolved_section =
+            self.unresolved.format_for_prompt() + &approvals.format_for_prompt();
         let watchdog_section = self.watchdog.format_for_prompt();
+        self.backend.set_guard_context(&GuardContext {
+            vault_root: self.vault.root().to_path_buf(),
+            plexa_bin: self.config.plexa_bin.clone(),
+            allowed: risk::allowed_by(transcript, trust),
+            task: None,
+        })?;
+        let began = chrono::Utc::now();
 
         let prompt = build_operator_turn_prompt(
             transcript,
@@ -803,7 +930,7 @@ impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
             self.config.dry_run,
         );
 
-        let turn = match self.backend.run_turn(&prompt, cancel, callbacks) {
+        let mut turn = match self.backend.run_turn(&prompt, cancel, callbacks) {
             Ok(turn) => turn,
             Err(err) => {
                 let is_cancel = cancel.load(Ordering::Acquire)
@@ -828,7 +955,14 @@ impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
             }
         };
 
-        let mutated = turn.actions.iter().any(|a| is_mutating_plexa_action(a));
+        // The question about a held command has to be asked word for word.
+        let held = approvals.held_since(began).unwrap_or_default();
+        if let Some(first) = held.first() {
+            let said = turn.response.split("NEEDS_USER:").next().unwrap_or("").trim();
+            turn.response = format!("{said} {}", first.ask()).trim().to_owned();
+        }
+
+        let mutated = turn.actions.iter().any(|a| is_mutating_plexa_action(a)) && held.is_empty();
         let touched = extract_touched_sessions(&turn.actions);
         if mutated && !self.config.dry_run {
             for &sess in &touched {
@@ -859,6 +993,8 @@ impl<P: PlexaClient + Sync, B: OperatorBackend> PlexaOperator<P, B> {
         log_entry.error = if !mutated { plexa_err } else { None };
         log_entry.status = if self.config.dry_run {
             ActionStatus::DryRun
+        } else if !held.is_empty() {
+            ActionStatus::AwaitingApproval
         } else if mutated {
             ActionStatus::Sent
         } else {

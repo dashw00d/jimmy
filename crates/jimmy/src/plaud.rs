@@ -13,16 +13,16 @@ use clap::{Args, Subcommand, ValueEnum};
 use jimmy_plaud::{
     ACTION_AGENT_INSTRUCTIONS, ActionKind, ActionLog, ActionLogEntry, ActionStatus,
     ActionTaskResult, ActionWorkerHandle, AgyRouter, BackendKind, BackendRole, BackendSpec,
-    CliPlexaClient, DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_INTERRUPT_POLL, DEFAULT_INTERRUPT_WAIT,
+    ApprovalStore, CliPlexaClient, DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_INTERRUPT_POLL, DEFAULT_INTERRUPT_WAIT,
     DEFAULT_OPERATOR_MODEL, DEFAULT_STALE_HOURS, DEFAULT_UNRESOLVED_STALE_SECS,
     DEFAULT_WATCHDOG_WINDOW_HOURS, DetectedBackend, DetectedEnvironment, DualAgentOperator,
     MEETING_SUMMARIZER_INSTRUCTIONS, MeetingRecord, MeetingRecorder, MeetingVault, MicTap,
     MissingCliBackend, NoteRecord, NoteStatus, OperatorBackend, OperatorConfig, PlaudConfig,
     PendingPrompt, PlaudEngine, PlexaClient, PlexaEventKind, PlexaEventUpdate, PlexaEventWatcher, PlexaOperator,
-    STANDALONE_ACTION_INSTRUCTIONS, STANDALONE_VOICE_INSTRUCTIONS, StreamCallbacks,
+    STANDALONE_ACTION_INSTRUCTIONS, STANDALONE_VOICE_INSTRUCTIONS, StreamCallbacks, TurnTrust,
     UnresolvedTracker, VOICE_AGENT_INSTRUCTIONS, Vault, WATCHDOG_SYSTEM_INSTRUCTIONS,
     WatchdogConfig, WatchdogDecisionKind, WatchdogSweepReport, build_operator_backend,
-    extract_touched_sessions, interrupt_and_send_with_retry, looks_like_waiting_for_approval,
+    extract_touched_sessions, guard, interrupt_and_send_with_retry, looks_like_waiting_for_approval,
     run_watchdog_sweep, save_meeting_record, spawn_plexa_event_watcher,
     summarize_meeting_transcript, transcribe_meeting_tracks,
 };
@@ -520,6 +520,29 @@ pub enum NotesCommand {
         #[arg(long, env = "JIMMY_NOTES_DIR")]
         notes_dir: Option<PathBuf>,
     },
+    /// Show what waits for your approval, and approve or deny it.
+    Approvals {
+        /// Run this held action now.
+        #[arg(long, value_name = "ID", conflicts_with = "deny")]
+        approve: Option<String>,
+        /// Drop this held action.
+        #[arg(long, value_name = "ID")]
+        deny: Option<String>,
+        /// Include what was already decided or expired.
+        #[arg(long)]
+        all: bool,
+        #[arg(long, env = "JIMMY_NOTES_DIR")]
+        notes_dir: Option<PathBuf>,
+    },
+    /// Run a command for Action Jimmy, or hold it for approval.
+    #[command(hide = true)]
+    Guard {
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
+    /// Answer an AI CLI's pre-tool hook, read from standard input.
+    #[command(hide = true)]
+    GuardHook,
     /// List or view recorded dual-track meetings (mic + system audio transcripts & summaries).
     Meetings {
         /// Show the full Markdown note for a meeting ID, prefix, or "last".
@@ -4214,6 +4237,8 @@ fn run_worker(
                                 turn,
                                 audio.as_deref(),
                                 text,
+                                // Risky actions need `Deliberate`; unknown is not enough.
+                                TurnTrust::default(),
                                 played_ack,
                                 &cancel,
                                 no_tts,
@@ -6401,6 +6426,7 @@ fn handle_turn(
     turn: Turn,
     audio: Option<&[i16]>,
     text: &str,
+    trust: TurnTrust,
     played_ack: bool,
     cancel: &AtomicBool,
     no_tts: bool,
@@ -6408,7 +6434,7 @@ fn handle_turn(
     send: &impl Fn(ClientEvent),
 ) -> TurnResult {
     match brain {
-        PlaudBrain::DualAgent(dual) => match dual.op.handle_utterance(audio, text, cancel) {
+        PlaudBrain::DualAgent(dual) => match dual.op.handle_utterance_with(audio, text, trust, cancel) {
             Ok(outcome) => {
                 let touched: Vec<u32> = outcome
                     .queued_tasks
@@ -6541,9 +6567,10 @@ fn handle_turn(
                 }
             };
 
-            match op.handle_utterance(
+            match op.handle_utterance_with(
                 audio,
                 text,
+                trust,
                 cancel,
                 StreamCallbacks {
                     on_delta: &mut on_delta,
@@ -6643,7 +6670,7 @@ fn handle_turn(
                 }
             }
         }
-        PlaudBrain::StrictRouter(engine) => match engine.handle_utterance(audio, text) {
+        PlaudBrain::StrictRouter(engine) => match engine.handle_utterance_with(audio, text, trust) {
             Ok(outcome) => {
                 let touched = outcome
                     .note
@@ -6854,9 +6881,10 @@ pub fn run_notes(
             };
             let mut op = PlexaOperator::new(vault, CliPlexaClient::new(plexa_bin), backend, cfg);
             let cancel = AtomicBool::new(false);
-            let outcome = op.handle_utterance(
+            let outcome = op.handle_utterance_with(
                 None,
                 &transcript,
+                TurnTrust::Deliberate,
                 &cancel,
                 StreamCallbacks {
                     on_delta: &mut |_| {},
@@ -6939,7 +6967,7 @@ pub fn run_notes(
                     extra_keywords,
                 },
             );
-            let outcome = engine.handle_utterance(None, &transcript)?;
+            let outcome = engine.handle_utterance_with(None, &transcript, TurnTrust::Deliberate)?;
             if json {
                 print_json(&outcome)?;
             } else {
@@ -7037,6 +7065,53 @@ pub fn run_notes(
                         item.remind_count,
                         item.summary
                     );
+                }
+            }
+        }
+        NotesCommand::Guard { argv } => std::process::exit(guard::run_guarded(argv)?),
+        NotesCommand::GuardHook => {
+            let mut input = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+            if let Some(reply) = guard::run_hook(&input)? {
+                println!("{reply}");
+            }
+        }
+        NotesCommand::Approvals {
+            approve,
+            deny,
+            all,
+            notes_dir,
+        } => {
+            let vault = resolve_vault(notes_dir, config_notes_dir)?;
+            let store = ApprovalStore::for_vault(vault.root());
+            if let Some(id) = approve {
+                let done = store.approve(&id, &CliPlexaClient::default())?;
+                if json {
+                    print_json(&done.approval)?;
+                } else {
+                    println!("{}", done.spoken);
+                }
+                ensure!(!done.failed, "the approved action failed");
+                return Ok(());
+            }
+            if let Some(id) = deny {
+                let denied = store.deny(&id)?;
+                if json {
+                    print_json(&denied)?;
+                } else {
+                    println!("Denied: {}", denied.description);
+                }
+                return Ok(());
+            }
+            let items = if all { store.list()? } else { store.pending()? };
+            if json {
+                print_json(&items)?;
+            } else if items.is_empty() {
+                println!("Nothing is waiting for your approval.");
+            } else {
+                for a in &items {
+                    println!("{}  [{:?}] {}", a.id, a.state, a.description);
+                    println!("{}\n", a.detail.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n"));
                 }
             }
         }

@@ -4,6 +4,7 @@ pub mod approvals;
 pub mod backends;
 pub mod delivery;
 pub mod dual_agent;
+pub mod guard;
 pub mod meeting;
 pub mod operator;
 pub mod plexa;
@@ -37,6 +38,7 @@ pub use dual_agent::{
     STANDALONE_ACTION_INSTRUCTIONS, STANDALONE_VOICE_INSTRUCTIONS, TaskQueueSnapshot,
     VOICE_AGENT_INSTRUCTIONS, VoiceTurnOutcome, parse_voice_response,
 };
+pub use guard::{ActionGuard, GuardContext};
 pub use meeting::{
     MEETING_SAMPLE_RATE, MEETING_SUMMARIZER_INSTRUCTIONS, MeetingActionItem, MeetingRecord,
     MeetingRecorder, MeetingSummary, MeetingTurn, MeetingVault, MicTap, RecordedMeeting,

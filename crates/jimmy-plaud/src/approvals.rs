@@ -394,6 +394,82 @@ impl ApprovalStore {
         Ok(all)
     }
 
+    /// Handles a turn that decides about something on hold, start to finish: for
+    /// the chat, the command line and the simple router. Returns the reply and
+    /// whether the exchange is over, or `None` when the turn is about something
+    /// else.
+    pub fn decide<P: PlexaClient + ?Sized>(
+        &self,
+        words: &str,
+        trust: TurnTrust,
+        plexa: &P,
+    ) -> Result<Option<(String, bool)>> {
+        let read = self.resolve_voice(words, trust)?;
+        if let VoiceApproval::Approve(id) = &read {
+            let spoken = match self.approve(id, plexa) {
+                Ok(done) => done.spoken,
+                Err(err) => format!("I couldn't do that: {err:#}."),
+            };
+            return Ok(Some((spoken, true)));
+        }
+        self.reply_to(&read)
+    }
+
+    /// What Action Jimmy ran into while working on something since `start`.
+    pub fn held_since(&self, start: DateTime<Utc>) -> Result<Vec<PendingApproval>> {
+        let ttl = ChronoDuration::minutes(APPROVAL_TTL_MINS);
+        let mut pending = self.pending()?;
+        // Asking again for the same thing only moves the expiry.
+        pending.retain(|a| a.origin == ApprovalOrigin::ActionJimmy && a.expires_at - ttl >= start);
+        Ok(pending)
+    }
+
+    /// The waiting actions as context for a model. Empty when there are none.
+    pub fn format_for_prompt(&self) -> String {
+        let pending = self.pending().unwrap_or_default();
+        if pending.is_empty() {
+            return String::new();
+        }
+        let lines: Vec<String> = pending
+            .iter()
+            .map(|a| format!("  - {}\n", a.description))
+            .collect();
+        format!(
+            "HELD FOR APPROVAL (not done; only the user can approve or deny these):\n{}",
+            lines.concat()
+        )
+    }
+
+    /// Carries out the denials in `read` and says what to reply, and whether that
+    /// ends the exchange. `None` when the words were about something else. The
+    /// caller runs approvals, because they can take a while.
+    pub fn reply_to(&self, read: &VoiceApproval) -> Result<Option<(String, bool)>> {
+        Ok(Some(match read {
+            VoiceApproval::NotAnApproval => return Ok(None),
+            VoiceApproval::Approve(_) => ("Okay, going ahead.".into(), true),
+            VoiceApproval::Deny(ids) => {
+                for id in ids {
+                    self.deny(id)?;
+                }
+                ("Okay, I won't do that.".into(), true)
+            }
+            VoiceApproval::NeedsConfirmWord => (
+                "A plain yes isn't enough for this one. I need the actual word, confirmed or denied.".into(),
+                false,
+            ),
+            VoiceApproval::NeedsName => ("If that was for me, say my name first.".into(), false),
+            VoiceApproval::Ambiguous => {
+                let waiting: Vec<String> =
+                    self.pending()?.into_iter().map(|a| a.description).collect();
+                let which = match waiting.len() {
+                    1 => "That doesn't match what's waiting.",
+                    _ => "Which one do you mean?",
+                };
+                (format!("{which} {}", waiting.join(" ")), false)
+            }
+        }))
+    }
+
     pub fn get(&self, id: &str) -> Result<Option<PendingApproval>> {
         Ok(self.list()?.into_iter().find(|a| a.id == id))
     }
@@ -441,7 +517,9 @@ impl ApprovalStore {
     }
 
     /// Tasks approved from anywhere, for Action Jimmy's worker to run now.
+    /// One that was approved while Jimmy wasn't running, long ago, is dropped.
     pub fn take_approved_tasks(&self) -> Result<Vec<ActionTask>> {
+        let oldest = Utc::now() - ChronoDuration::minutes(APPROVAL_TTL_MINS);
         let is_ready = |a: &PendingApproval| {
             a.state == ApprovalState::Approved && matches!(a.action, HeldAction::Task { .. })
         };
@@ -452,6 +530,10 @@ impl ApprovalStore {
         self.update(|all| {
             let mut tasks = Vec::new();
             for a in all.iter_mut().filter(|a| is_ready(a)) {
+                if a.decided_at.is_none_or(|at| at < oldest) {
+                    a.state = ApprovalState::Expired;
+                    continue;
+                }
                 a.state = ApprovalState::Done;
                 if let HeldAction::Task { task } = &a.action {
                     let mut task = (**task).clone();

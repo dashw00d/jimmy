@@ -1,9 +1,11 @@
 //! Smart voice-note router powered by Antigravity (`agy` CLI with Helium/Neon)
 //! and Plexa session discovery.
 use crate::{
+    approvals::{ApprovalOrigin, ApprovalStore, HeldAction},
     plexa::{
         PlexaClient, PlexaSession, extract_hotwords, format_delivery_message, format_session_index,
     },
+    risk::{self, TurnTrust},
     vault::{CandidateTarget, NoteRecord, NoteStatus, RoutedTarget, Vault},
 };
 use anyhow::{Context, Result, bail};
@@ -245,6 +247,7 @@ pub struct PlaudEngine<P, R> {
     router: R,
     config: PlaudConfig,
     pending: Option<PendingClarification>,
+    trust: TurnTrust,
 }
 
 impl<P: PlexaClient, R: RouterBackend> PlaudEngine<P, R> {
@@ -255,6 +258,7 @@ impl<P: PlexaClient, R: RouterBackend> PlaudEngine<P, R> {
             router,
             config,
             pending: None,
+            trust: TurnTrust::default(),
         }
     }
 
@@ -284,12 +288,23 @@ impl<P: PlexaClient, R: RouterBackend> PlaudEngine<P, R> {
         Ok((routable, hotwords))
     }
 
-    /// Handles a finalized voice turn (or typed test-route input).
+    /// Handles a finalized voice turn that may not have been meant for Jimmy.
     pub fn handle_utterance(
         &mut self,
         pcm: Option<&[i16]>,
         transcript: &str,
     ) -> Result<TurnOutcome> {
+        self.handle_utterance_with(pcm, transcript, TurnTrust::default())
+    }
+
+    /// Handles a voice turn or typed text.
+    pub fn handle_utterance_with(
+        &mut self,
+        pcm: Option<&[i16]>,
+        transcript: &str,
+        trust: TurnTrust,
+    ) -> Result<TurnOutcome> {
+        self.trust = trust;
         let transcript = transcript.trim();
         if transcript.is_empty() {
             return Ok(TurnOutcome {
@@ -299,6 +314,18 @@ impl<P: PlexaClient, R: RouterBackend> PlaudEngine<P, R> {
                 dry_run: self.config.dry_run,
                 spoken_reply: String::new(),
                 log_line: "Ignored empty utterance".into(),
+            });
+        }
+
+        let approvals = ApprovalStore::for_vault(self.vault.root());
+        if let Some((spoken_reply, _)) = approvals.decide(transcript, trust, &self.plexa)? {
+            return Ok(TurnOutcome {
+                note: None,
+                action: RouterAction::Inbox,
+                delivered: false,
+                dry_run: self.config.dry_run,
+                log_line: format!("Approval: {spoken_reply}"),
+                spoken_reply,
             });
         }
 
@@ -656,6 +683,29 @@ impl<P: PlexaClient, R: RouterBackend> PlaudEngine<P, R> {
                 dry_run: true,
                 spoken_reply: spoken,
                 log_line,
+            });
+        }
+
+        let held = ApprovalStore::for_vault(self.vault.root()).check(
+            HeldAction::send(session, message.clone(), false),
+            &risk::allowed_by(&note.raw_transcript, self.trust),
+            ApprovalOrigin::User,
+            Some(&note.id),
+        )?;
+        if let Some(approval) = held {
+            note.status = NoteStatus::Pending;
+            note.routed_session = Some(target);
+            self.vault.update(&note)?;
+            return Ok(TurnOutcome {
+                log_line: format!(
+                    "Held for approval ({}): note {} -> #{}",
+                    approval.id, note.id, session.number
+                ),
+                note: Some(note),
+                action: RouterAction::Route,
+                delivered: false,
+                dry_run: false,
+                spoken_reply: approval.ask(),
             });
         }
 
