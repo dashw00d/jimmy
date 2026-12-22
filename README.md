@@ -48,9 +48,28 @@ Jimmy's traffic-light tray icon answers **"Can I talk right now?"** at a glance 
 | <img src="docs/assets/tray-talk-now.png" width="44" alt="Talk Now" /> | **TALK NOW** | Bright green — wake word active, mid-sentence pause, or 12s follow-up window open. Just talk! |
 | <img src="docs/assets/tray-hearing.png" width="44" alt="Hearing You" /> | **Hearing You** | Green + `\|‖\|` bars — actively picking up your voice; plays a soft courtesy *boop* ~0.6s after you pause so you know your chunk was transcribed. |
 | <img src="docs/assets/tray-thinking.png" width="44" alt="Thinking" /> | **Thinking** | Warm amber + `•••` — Voice Jimmy is routing or preparing your spoken answer. |
-| <img src="docs/assets/tray-speaking.png" width="44" alt="Speaking" /> | **Speaking** | Sky blue + `•))` — Jimmy is speaking aloud. Interrupt naturally anytime; Jimmy tracks word position and resumes where it left off. |
+| <img src="docs/assets/tray-speaking.png" width="44" alt="Speaking" /> | **Speaking** | Sky blue + `•))` — Jimmy is speaking aloud. Say **"Jimmy"** or **"stop"** to interrupt; Jimmy keeps track of the word it was at. |
 | <img src="docs/assets/tray-multi.png" width="44" alt="Multi-State" /> | **Concurrent Badges** | Red top-left `●` = recording meeting (mic + system audio); Gold bottom-right `▸` = background **Action Jimmy** executing a queued task; Orange bottom-left `!` = paused speech or unresolved go-ahead waiting on you. |
 | <img src="docs/assets/tray-muted.png" width="44" alt="Mic Muted" /> | **Mic Muted** | Red slash — mic off. Toggle anytime with **`Ctrl+Alt+M`** or left-clicking the tray icon. |
+
+## Companion App
+
+```sh
+jimmy app
+```
+
+This opens one window for all of your agent sessions. While `jimmy plaud` runs, the window, your voice and `jimmy chat` in a terminal are the same Jimmy with the same conversation. Without it, `jimmy app` starts a Jimmy that only reads and writes, and the voice daemon takes over the open window when it starts.
+
+- **Needs you** collects every question, plan and permission prompt your sessions are waiting on, with buttons to answer them in place.
+- **Sessions** are listed by project with what each is doing. Open one to read its conversation, watch its screen, or see the files it changed.
+- **Messages to a session** go straight to it. No assistant reads or rewords them, and the app shows whether the session has the message or it is still queued. *Interrupt and send* stops the current turn first.
+- **Messages to Jimmy** are for questions and work across sessions, like speaking to it.
+
+Press `?` in the app for its keyboard shortcuts.
+
+The app can do anything you can do to your agents, so it only listens on this computer (port 7777, change it with `--app-port`, turn it off with `--no-app`). Every request needs a secret that is stored for your user only, and requests from other websites are refused. `jimmy app --link` prints a link that opens the app once, for a second browser.
+
+Sessions come from Plexa. Other tools can be added behind the `AgentSource` trait in [agents.rs](crates/jimmy/src/agents.rs).
 
 ## Meeting Recorder
 
