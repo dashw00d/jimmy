@@ -1029,14 +1029,6 @@ impl PlaudStarter {
     pub fn start(mut self, mode: Mode, send: impl Fn(ClientEvent) + Send + 'static) -> PlaudLink {
         let (tx, rx) = mpsc::channel();
         self.brain = self.brain.activate(tx.clone());
-        // The saved switch decides. `--no-auto-pilot` turns it off for good, so
-        // that no other program sharing it carries on.
-        let switch = AutoPilotSwitch::for_vault(self.brain.vault().root());
-        if !self.auto_pilot && switch.is_on() {
-            let _ = switch.set(false, "--no-auto-pilot");
-        }
-        self.auto_pilot = switch.is_on();
-        self.brain.set_auto_pilot(self.auto_pilot);
         let active_cancel: ActiveCancelSlot = Arc::new(Mutex::new(None));
         let stop_watcher = Arc::new(AtomicBool::new(false));
         // Only spawn the Plexa watcher when Plexa is actually installed on this machine.
@@ -2342,7 +2334,7 @@ fn run_worker(
         json,
         dry_run,
         auto_updates,
-        mut auto_pilot,
+        auto_pilot: is_auto_pilot_allowed,
         mut update_scope,
         include_subagents: _,
         mut stale_hours,
@@ -2372,7 +2364,12 @@ fn run_worker(
     let mut updates = UpdateDeliveryState::with_persistence(
         brain.vault().root().join("announced-updates.json"),
     );
-    let auto_pilot_switch = AutoPilotSwitch::for_vault(brain.vault().root());
+    let mut auto_pilot_switch = AutoPilotControl {
+        switch: AutoPilotSwitch::for_vault(brain.vault().root()),
+        is_allowed: is_auto_pilot_allowed,
+    };
+    let mut auto_pilot = false;
+    sync_auto_pilot(&auto_pilot_switch, &mut auto_pilot, &mut brain, &tray);
     let mut task_results = TaskResultDeliveryState::default();
     let mut active_reply: Option<SpokenProgress> = None;
     let mut paused_reply: Option<SpokenProgress> = None;
@@ -6185,19 +6182,35 @@ fn parse_local_voice_command(
     }
 }
 
-/// Follows the saved auto-pilot switch, which the app and the command line can
-/// change too.
+/// The saved auto-pilot switch, and whether this run takes part at all.
+struct AutoPilotControl {
+    switch: AutoPilotSwitch,
+    /// False after `--no-auto-pilot`, until the user turns auto-pilot on.
+    is_allowed: bool,
+}
+
+impl AutoPilotControl {
+    fn is_on(&self) -> bool {
+        self.is_allowed && self.switch.is_on()
+    }
+
+    fn set(&mut self, enabled: bool, changed_by: &str) -> Result<()> {
+        self.switch.set(enabled, changed_by)?;
+        self.is_allowed |= enabled;
+        Ok(())
+    }
+}
+
+/// Follows the saved auto-pilot switch, which other programs can change too.
 fn sync_auto_pilot(
-    switch: &AutoPilotSwitch,
+    switch: &AutoPilotControl,
     auto_pilot: &mut bool,
     brain: &mut PlaudBrain,
     tray: &Option<TrayHandle>,
 ) {
     let on = switch.is_on();
-    if on != *auto_pilot {
-        *auto_pilot = on;
-        brain.set_auto_pilot(on);
-    }
+    *auto_pilot = on;
+    brain.set_auto_pilot(on);
     if let Some(t) = tray {
         t.update(move |s| s.auto_pilot = on);
     }
@@ -7967,6 +7980,24 @@ mod tests {
         let second = st.pop_next().unwrap();
         assert!(second.needs_user);
         assert!(!second.progress.was_interrupted);
+    }
+
+    #[test]
+    fn the_no_auto_pilot_flag_only_affects_this_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let switch = AutoPilotSwitch::for_vault(dir.path());
+        switch.set(true, "test").unwrap();
+        let mut control = AutoPilotControl {
+            switch: AutoPilotSwitch::for_vault(dir.path()),
+            is_allowed: false,
+        };
+        assert!(!control.is_on());
+        assert!(switch.is_on(), "the saved setting is the user's");
+        control.set(false, "voice").unwrap();
+        assert!(!switch.is_on() && !control.is_on());
+        // Asking for it during the run is clear enough.
+        control.set(true, "voice").unwrap();
+        assert!(switch.is_on() && control.is_on());
     }
 
     #[test]
