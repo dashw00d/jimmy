@@ -159,6 +159,9 @@ struct State {
     prompts: HashMap<String, PromptState>,
     /// Why a source can't be reached, by source.
     offline: HashMap<&'static str, String>,
+    listed: bool,
+    /// The sessions are listed and their questions have been read once. Until
+    /// then an empty inbox only means nobody has looked.
     loaded: bool,
     inbox: Value,
 }
@@ -226,6 +229,11 @@ impl Board {
     /// Looks again at what's waiting on the user.
     pub fn check_inbox(&self) {
         let _ = self.0.jobs.send(Job::Inbox);
+    }
+
+    /// Whether the sessions have been listed at all yet.
+    pub fn loaded(&self) -> bool {
+        self.state().loaded
     }
 
     pub fn find(&self, id: &str) -> Option<(Arc<dyn AgentSource>, AgentSession)> {
@@ -348,6 +356,7 @@ impl Board {
     fn work(&self, queue: &mpsc::Receiver<Job>) {
         let mut retries: Vec<(Instant, String, u32)> = Vec::new();
         let mut refreshed = Instant::now();
+        let mut announced = false;
         loop {
             let now = Instant::now();
             let mut wake = SAFETY_REFRESH.saturating_sub(now - refreshed);
@@ -393,6 +402,15 @@ impl Board {
                 retries.push((Instant::now() + PROMPT_RETRY, id, tries));
             }
             self.publish_inbox();
+            // The first look is told whole, so a window that was open before a
+            // restart also learns what's gone.
+            if !announced && self.state().listed {
+                announced = true;
+                self.state().loaded = true;
+                let mut board = self.snapshot();
+                board["type"] = "board".into();
+                self.0.hub.emit(&board);
+            }
         }
     }
 
@@ -409,7 +427,7 @@ impl Board {
             };
             self.set_offline(source.id(), None);
             let mut state = self.state();
-            state.loaded = true;
+            state.listed = true;
             let gone: Vec<String> = state
                 .sessions
                 .values()
@@ -542,12 +560,91 @@ impl Board {
         let inbox = Value::from(items);
         if inbox != state.inbox {
             state.inbox = inbox.clone();
+            let loaded = state.loaded;
             drop(state);
-            self.0.hub.emit(&json!({"type": "inbox", "inbox": inbox}));
+            if loaded {
+                self.0.hub.emit(&json!({"type": "inbox", "inbox": inbox}));
+            }
         }
     }
 
     pub fn approvals(&self) -> &dyn Approvals {
         &*self.0.approvals
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jimmy_plaud::PlexaSession;
+
+    #[derive(Clone, Default)]
+    struct FakePlexa {
+        sessions: Vec<PlexaSession>,
+        sent: Arc<Mutex<Vec<(u32, String)>>>,
+    }
+
+    impl PlexaClient for FakePlexa {
+        fn list_sessions(&self) -> Result<Vec<PlexaSession>> {
+            Ok(self.sessions.clone())
+        }
+        fn last_message(&self, _: u32, _: Option<&str>) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn send_message(&self, session: u32, _: Option<&str>, text: &str) -> Result<()> {
+            self.sent.lock().unwrap().push((session, text.to_owned()));
+            Ok(())
+        }
+    }
+
+    /// Session 7 of `widgets` wants a go-ahead, and `live` is what runs now.
+    fn store(live: &str, dry_run: bool) -> (GoAheads<FakePlexa>, FakePlexa, tempfile::TempDir) {
+        let vault = tempfile::tempdir().unwrap();
+        UnresolvedTracker::for_vault(vault.path())
+            .record_open(7, "widgets", "Release", "Wants to publish it.")
+            .unwrap();
+        let session = json!({"number": 7, "project": format!("/work/{live}")});
+        let plexa = FakePlexa {
+            sessions: vec![serde_json::from_value(session).unwrap()],
+            ..FakePlexa::default()
+        };
+        (
+            GoAheads::new(vault.path(), plexa.clone(), dry_run),
+            plexa,
+            vault,
+        )
+    }
+
+    #[test]
+    fn a_go_ahead_is_sent_once() {
+        let (store, plexa, _vault) = store("widgets", false);
+        let held = store.pending();
+        assert_eq!(held[0].detail, "Wants to publish it.");
+        store.approve(&held[0].id).unwrap();
+        assert!(store.pending().is_empty());
+        assert!(store.approve(&held[0].id).is_err());
+        assert_eq!(
+            *plexa.sent.lock().unwrap(),
+            [(7, "Yes, go ahead.".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_go_ahead_never_reaches_another_session_or_leaves_a_dry_run() {
+        for (live, dry_run) in [("gadgets", false), ("widgets", true)] {
+            let (store, plexa, _vault) = store(live, dry_run);
+            let held = store.pending();
+            assert!(store.approve(&held[0].id).is_err());
+            assert!(plexa.sent.lock().unwrap().is_empty());
+            assert_eq!(store.pending().len(), 1, "it still waits");
+        }
+    }
+
+    #[test]
+    fn dismissing_sends_nothing() {
+        let (store, plexa, _vault) = store("widgets", false);
+        store.deny(&store.pending()[0].id).unwrap();
+        assert!(store.pending().is_empty());
+        assert!(plexa.sent.lock().unwrap().is_empty());
     }
 }

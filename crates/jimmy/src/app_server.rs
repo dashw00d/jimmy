@@ -409,6 +409,17 @@ async fn blocking(work: impl FnOnce() -> Response + Send + 'static) -> Response 
 
 type Found = (Arc<dyn AgentSource>, AgentSession);
 
+fn no_session(app: &App) -> Response {
+    if app.board.loaded() {
+        problem(StatusCode::NOT_FOUND, "That session has closed.")
+    } else {
+        problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Jimmy is still looking for your sessions. Try again in a moment.",
+        )
+    }
+}
+
 /// Looks something up about one session, a few lookups at a time.
 async fn lookup(
     app: Arc<App>,
@@ -416,7 +427,7 @@ async fn lookup(
     work: impl FnOnce(Found) -> Result<Value, SourceError> + Send + 'static,
 ) -> Response {
     let Some(found) = app.board.find(&id) else {
-        return problem(StatusCode::NOT_FOUND, "That session has closed.");
+        return no_session(&app);
     };
     let _turn = app.lookups.acquire().await;
     blocking(move || match work(found) {
@@ -830,9 +841,7 @@ fn changeable(app: &App, id: &str) -> Result<Found, Box<Response>> {
             "Dry run is on, so nothing was sent.",
         )));
     }
-    app.board
-        .find(id)
-        .ok_or_else(|| Box::new(problem(StatusCode::NOT_FOUND, "That session has closed.")))
+    app.board.find(id).ok_or_else(|| Box::new(no_session(app)))
 }
 
 fn about(session: &AgentSession) -> EntrySession {

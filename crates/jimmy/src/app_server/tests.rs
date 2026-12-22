@@ -23,6 +23,8 @@ struct FakeSource {
     calls: Mutex<Vec<String>>,
     prompt_id: Mutex<String>,
     answered: AtomicBool,
+    /// Keeps questions from being read while set.
+    slow: AtomicBool,
     lists: std::sync::atomic::AtomicUsize,
     events: Mutex<Vec<AgentEvent>>,
 }
@@ -81,6 +83,9 @@ impl AgentSource for FakeSource {
         Err(SourceError::new(ErrorKind::Offline, "Plexa isn't running."))
     }
     fn prompt(&self, key: &str) -> SourceResult<Option<Prompt>> {
+        while self.slow.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
         if key != "asks" || self.answered.load(Ordering::SeqCst) {
             return Ok(None);
         }
@@ -704,4 +709,61 @@ fn a_text_only_jimmy_makes_way_when_asked() {
     assert_eq!(rig.post("/api/handover", json!({})).0, 200);
     assert!(asked.load(Ordering::SeqCst));
     assert_eq!(rig.post("/api/settings", json!({"mode": "open"})).0, 409);
+}
+
+#[test]
+fn an_empty_inbox_is_not_reported_before_anyone_has_looked() {
+    let hub = Hub::in_memory();
+    let mut events = hub.subscribe();
+    let source = Arc::new(FakeSource::default());
+    *source.prompt_id.lock().unwrap() = "p1".into();
+    source.slow.store(true, Ordering::SeqCst);
+    let board = Board::start(
+        hub,
+        vec![source.clone()],
+        Arc::new(FakeApprovals::default()),
+    );
+    // The sessions are known by now, but not what they're asking.
+    until(|| board.find("fake:asks").is_some());
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(board.snapshot()["loaded"], false);
+
+    source.slow.store(false, Ordering::SeqCst);
+    until(|| board.loaded());
+    let mut seen = Vec::new();
+    until(|| {
+        while let Ok(event) = events.try_recv() {
+            seen.push(serde_json::from_str::<Value>(&event).unwrap());
+        }
+        seen.iter().any(|e| e["type"] == "board")
+    });
+    // Windows get the whole picture once, and no inbox before it.
+    let first = seen
+        .iter()
+        .find(|e| e["type"] == "board" || e["type"] == "inbox")
+        .unwrap();
+    assert_eq!(first["type"], "board");
+    assert_eq!(first["inbox"].as_array().unwrap().len(), 2);
+    board.stop();
+}
+
+#[test]
+fn the_page_runs_only_its_own_script() {
+    let rig = rig();
+    let host = rig.host();
+    let load = || {
+        let mut stream = TcpStream::connect(("127.0.0.1", rig.port())).unwrap();
+        let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut page = String::new();
+        stream.read_to_string(&mut page).unwrap();
+        let start = page.find("script-src 'nonce-").expect("a policy") + 18;
+        let nonce = page[start..].split('\'').next().unwrap().to_owned();
+        assert!(page.contains(&format!("<script nonce=\"{nonce}\">")));
+        assert_eq!(page.matches("<script").count(), 1);
+        assert!(page.contains("frame-ancestors 'none'"));
+        assert!(!page.contains("innerHTML"), "agent text must stay text");
+        nonce
+    };
+    assert_ne!(load(), load());
 }

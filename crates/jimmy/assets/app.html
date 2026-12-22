@@ -119,6 +119,7 @@ pre.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* Conversations */
 .feed { flex: 1 1 0; min-height: 0; overflow-y: auto; scrollbar-gutter: stable both-edges; padding: 16px 20px; position: relative; }
+#feed { min-height: 150px; }
 .feed-in { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
 .day { align-self: center; color: var(--muted); font-size: 12.5px; }
 .item { max-width: 100%; min-width: 0; }
@@ -241,7 +242,7 @@ dl.keys dt { font: 13px var(--mono); } dl.keys dd { margin: 0; }
     <form class="composer" id="chat">
       <div class="composer-in">
         <label class="sr" for="chat-text">Message Jimmy</label>
-        <textarea id="chat-text" rows="1" placeholder="Ask Jimmy something, or give it something to do"></textarea>
+        <textarea id="chat-text" rows="1" placeholder="Message Jimmy"></textarea>
         <div class="buttons">
           <span class="hint muted small">Enter to send, Shift+Enter for a new line, ? for keys</span>
           <button type="button" id="aloud" aria-pressed="false" title="Also say the answer to what you type out loud">Say answers aloud</button>
@@ -362,15 +363,22 @@ function setLive(live) {
   draw('banner', 'status');
 }
 
+function putBoard(event) {
+  S.sessions = new Map(event.sessions.map((s) => [s.id, s]));
+  S.inbox = event.inbox;
+  S.sources = event.sources;
+  S.loaded = event.loaded;
+}
+
 function receive(event) {
   switch (event.type) {
     case 'hello': {
       S.live = S.hello = true;
       S.status = event.status;
-      S.sessions = new Map(event.sessions.map((s) => [s.id, s]));
-      S.inbox = event.inbox;
       S.sources = event.sources;
-      S.loaded = event.loaded;
+      // A Jimmy that just started hasn't looked at the sessions yet. Keep what
+      // was here, and what's half-typed into it, until it has.
+      if (event.loaded || !S.sessions.size) putBoard(event);
       S.voice = event.voice;
       const newest = Math.max(0, ...S.entries.keys());
       // Older pages stay unless there's now a gap after them.
@@ -384,6 +392,7 @@ function receive(event) {
       freshen();
       break;
     }
+    case 'board': putBoard(event); draw('banner', 'list', 'inbox', 'session'); freshen(); break;
     case 'status': S.status = event.status; draw('status', 'list'); break;
     case 'entry':
       putEntry(event.entry);
@@ -996,6 +1005,14 @@ function entryNode(entry) {
 const nearEnd = (box) => box.scrollHeight - box.scrollTop - box.clientHeight < 90;
 let feedSeen = 0;
 
+/** Keeps `box` at its end when it changes size, if that's where it was. */
+function stayAtEnd(box) {
+  let atEnd = true;
+  box.addEventListener('scroll', () => { atEnd = nearEnd(box); });
+  new ResizeObserver(() => { if (atEnd) box.scrollTop = box.scrollHeight; }).observe(box);
+}
+stayAtEnd($('feed'));
+
 drawers.feed = () => {
   const feed = $('feed');
   const stick = nearEnd(feed) || !feedSeen;
@@ -1239,6 +1256,7 @@ function buildSession(id) {
         el('button', { class: 'barge', onclick: () => send(true) }, 'Interrupt and send'),
         el('button', { class: 'primary', onclick: () => send(false) }, 'Send')))));
   grow(area);
+  stayAtEnd(part('turns-box'));
   view.drawn = null;
 }
 

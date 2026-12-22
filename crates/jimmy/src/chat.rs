@@ -245,11 +245,17 @@ fn attached(client: &Client, message: Option<String>, json: bool) -> Result<()> 
         return Ok(());
     }
     let state = client.get("/api/state")?;
-    eprintln!(
-        "\x1b[1mJimmy\x1b[0m · in the running conversation · {} sessions · {} waiting on you",
-        state["sessions"].as_array().map_or(0, Vec::len),
-        state["inbox"].as_array().map_or(0, Vec::len),
-    );
+    let count = |key: &str| state[key].as_array().map_or(0, Vec::len);
+    let sessions = if state["loaded"] == true {
+        format!(
+            "{} sessions · {} waiting on you",
+            count("sessions"),
+            count("inbox")
+        )
+    } else {
+        "still looking for your sessions".into()
+    };
+    eprintln!("\x1b[1mJimmy\x1b[0m · in the running conversation · {sessions}");
     eprintln!(
         "\x1b[2m/sessions, /inbox, /exit. Ctrl+C stops an answer. `jimmy chat --standalone` starts a separate one.\x1b[0m"
     );
@@ -332,7 +338,9 @@ fn ask_attached(
             Err(tungstenite::Error::Io(err))
                 if matches!(
                     err.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
                 ) =>
             {
                 continue;
@@ -551,7 +559,9 @@ pub fn run(
     Ok(())
 }
 
-fn live_header_counts(op: &PlexaOperator<CliPlexaClient, Box<dyn OperatorBackend>>) -> (String, usize) {
+fn live_header_counts(
+    op: &PlexaOperator<CliPlexaClient, Box<dyn OperatorBackend>>,
+) -> (String, usize) {
     let unresolved = op.unresolved().open_count();
     if !op.is_plexa_enabled() {
         return ("Standalone mode (no Plexa)".into(), unresolved);
@@ -565,7 +575,9 @@ fn live_header_counts(op: &PlexaOperator<CliPlexaClient, Box<dyn OperatorBackend
                 .count();
             let fresh = sessions
                 .iter()
-                .filter(|s| s.is_routable() && s.is_fresh_in_snapshot_now(&sessions, op.stale_hours()))
+                .filter(|s| {
+                    s.is_routable() && s.is_fresh_in_snapshot_now(&sessions, op.stale_hours())
+                })
                 .count();
             (
                 format!("Plexa: {routable} sessions ({working} working, {fresh} fresh)"),
@@ -592,10 +604,14 @@ fn handle_slash_command(
         "/exit" | "/quit" | "/q" => Ok(Some(true)),
         "/help" | "/?" => {
             println!("Commands:");
-            println!("  /status              Show fresh live Plexa sessions, unresolved items, & watchdog");
+            println!(
+                "  /status              Show fresh live Plexa sessions, unresolved items, & watchdog"
+            );
             println!("  /unresolved          List open unresolved go-aheads");
             println!("  /dismiss <N|all>     Dismiss an unresolved item (or all)");
-            println!("  /log [N]             Show the last N entries from action-log.jsonl (default 10)");
+            println!(
+                "  /log [N]             Show the last N entries from action-log.jsonl (default 10)"
+            );
             println!("  /watchdog [--dry-run] Run an Auto-Pilot Watchdog sweep now");
             println!("  /model <name>        Switch assistant model for this chat");
             println!("  /stale <hours>       Change stale-session window (0 = show all)");
@@ -662,7 +678,10 @@ fn handle_slash_command(
                 .next()
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(10);
-            print!("{}", op.action_log().format_recent_within_for_prompt(limit, 0));
+            print!(
+                "{}",
+                op.action_log().format_recent_within_for_prompt(limit, 0)
+            );
             Ok(Some(false))
         }
         "/watchdog" => {
@@ -730,10 +749,7 @@ pub fn strip_markdown_for_tts(raw: &str) -> String {
             continue;
         }
         // Skip Markdown table separator lines like |---|---|
-        if trimmed
-            .chars()
-            .all(|c| matches!(c, '|' | '-' | ':' | ' '))
-        {
+        if trimmed.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) {
             continue;
         }
         let cleaned = trimmed
