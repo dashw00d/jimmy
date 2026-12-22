@@ -75,6 +75,11 @@ pub enum ClientEvent {
         #[cfg_attr(feature = "typescript", ts(optional = nullable))]
         turn: Option<Turn>,
     },
+    /// Speaks something the user did not ask for, such as a status update. It
+    /// does not open a follow-up window, and is refused with a cancelled
+    /// `speak.end` while the user is talking.
+    #[serde(rename = "speak.announce")]
+    Announce { text: String },
     #[serde(rename = "speak.stop")]
     SpeakStop {
         #[cfg_attr(feature = "typescript", ts(optional = nullable))]

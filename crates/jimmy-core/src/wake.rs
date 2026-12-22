@@ -1,0 +1,399 @@
+//! Finds the words that are meant for Jimmy: the wake phrase, its name, and
+//! requests to stop talking.
+use crate::{
+    echo::{
+        expand_spoken_tokens, is_echo_of_spoken, spoken_contains_sequence, within_one_edit,
+        word_matches_spoken,
+    },
+    normalized,
+};
+use jimmy_proto::Word;
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WakeMatch {
+    pub index: usize,
+    pub count: usize,
+    pub end: f32,
+    pub confidence: f32,
+}
+
+/// Finds the first occurrence of the wake phrase. Speech just before it, such
+/// as "um" or an unanswered sentence, must not hide it.
+pub(crate) fn find_wake(phrase: &str, words: &[Word]) -> Option<WakeMatch> {
+    let wanted: Vec<_> = phrase
+        .split_whitespace()
+        .map(normalized)
+        .filter(|word| !word.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let multi = wanted.len() >= 2;
+    let window_match = words
+        .windows(wanted.len())
+        .enumerate()
+        .find_map(|(index, heard)| {
+            let mut probability = 1.0f32;
+            for (pos, (target, word)) in wanted.iter().zip(heard).enumerate() {
+                let spoken = normalized(&word.text);
+                let alias = if multi && pos == 0 && target == "hey" {
+                    matches!(
+                        spoken.as_str(),
+                        "hey" | "hay" | "hi" | "eh" | "ok" | "okay" | "yo"
+                    )
+                } else if multi && target == "jimmy" {
+                    matches!(
+                        spoken.as_str(),
+                        "jimmy" | "jimmie" | "jimmi" | "jim" | "gimme" | "gimmy" | "jamie"
+                    )
+                } else {
+                    matches!(
+                        (target.as_str(), spoken.as_str()),
+                        ("hey", "hay") | ("jimmy", "jimmie" | "jimmi" | "jimi")
+                    )
+                };
+                if target != &spoken && !alias {
+                    return None;
+                }
+                probability = probability.min(word.probability);
+            }
+            Some(WakeMatch {
+                index,
+                count: wanted.len(),
+                end: heard.last()?.end.max(0.0),
+                confidence: probability,
+            })
+        });
+    if window_match.is_some() {
+        return window_match;
+    }
+    if multi {
+        // Handle fused single-token STT outputs like "heyjimmy" / "heyanna".
+        let fused = wanted.concat();
+        return words.iter().enumerate().find_map(|(index, word)| {
+            let spoken = normalized(&word.text);
+            let fused_match = spoken == fused
+                || (wanted[0] == "hey"
+                    && wanted.len() == 2
+                    && wanted[1] == "jimmy"
+                    && matches!(spoken.as_str(), "heyjimmy" | "heyjimmie" | "hijimmy"));
+            fused_match.then(|| WakeMatch {
+                index,
+                count: 1,
+                end: word.end.max(0.0),
+                confidence: word.probability,
+            })
+        });
+    }
+    None
+}
+
+/// Matches `<assistant_name> repeat` (e.g. `"Jimmy repeat"`, `"Anna repeat"`)
+/// directly against the trailing assistant name extracted from `wake_phrase`,
+/// so users can trigger an instant local repeat without needing `"Hey"` while
+/// keeping bare assistant names from false-waking during normal conversation.
+pub(crate) fn find_name_repeat_wake(phrase: &str, words: &[Word]) -> Option<(String, WakeMatch)> {
+    let wake_words: Vec<_> = phrase
+        .split_whitespace()
+        .map(normalized)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if wake_words.len() < 2 {
+        return None;
+    }
+    let name = wake_words.last()?.as_str();
+    words.windows(2).enumerate().find_map(|(index, pair)| {
+        let first = normalized(&pair[0].text);
+        let second = normalized(&pair[1].text);
+        let name_matches = first == name || (name == "jimmy" && first == "jimmie");
+        if !name_matches || second != "repeat" {
+            return None;
+        }
+        Some((
+            name.to_owned(),
+            WakeMatch {
+                index,
+                count: 1,
+                end: pair[0].end.max(0.0),
+                confidence: pair[0].probability.min(pair[1].probability),
+            },
+        ))
+    })
+}
+
+/// Returns `true` when `words` is a crisp standalone repeat shortcut (such as
+/// `"repeat"`, `"repeat that"`, `"anna repeat"`, `"jimmy repeat that"`), so it
+/// finalizes quickly after a brief pause instead of waiting out a long endpoint.
+pub(crate) fn is_quick_repeat_command(words: &[Word], wake_phrase: &str) -> bool {
+    let mut norm: Vec<String> = words
+        .iter()
+        .map(|w| normalized(&w.text))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let wake_name = wake_phrase
+        .split_whitespace()
+        .map(normalized)
+        .rfind(|w| !w.is_empty());
+    if let (Some(first), Some(name)) = (norm.first(), wake_name.as_deref())
+        && (first == name || (name == "jimmy" && first == "jimmie"))
+        && norm.len() > 1
+    {
+        norm.remove(0);
+    }
+    matches!(
+        norm.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+        ["repeat"] | ["repeat", "that"]
+    )
+}
+
+/// The tokens of a request to stop talking that begins with `w`, if it is one.
+fn stop_tokens<'a>(w: &'a str, next: Option<&'a str>, name: Option<&str>) -> Option<Vec<&'a str>> {
+    if let Some(next) = next
+        && (matches!(
+            (w, next),
+            ("hold", "on" | "up")
+                | ("hang", "on")
+                | ("wait", "a" | "one" | "up" | "stop" | "hold" | "minute")
+                | ("shut", "up")
+                | ("be", "quiet")
+                | ("excuse", "me")
+                | ("never", "mind")
+        ) || name.is_some_and(|name| is_name(w, name))
+            && matches!(
+                next,
+                "stop"
+                    | "pause"
+                    | "wait"
+                    | "hold"
+                    | "hang"
+                    | "quiet"
+                    | "shut"
+                    | "cancel"
+                    | "repeat"
+            ))
+    {
+        return Some(vec![w, next]);
+    }
+    matches!(w, "stop" | "pause" | "cancel" | "wait").then(|| vec![w])
+}
+
+pub(crate) fn explicit_non_echo_wake(words: &[Word], wake_phrase: &str, spoken_text: &str) -> bool {
+    let wanted: Vec<String> = wake_phrase
+        .split_whitespace()
+        .map(normalized)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return false;
+    }
+    let refs: Vec<&str> = wanted.iter().map(String::as_str).collect();
+    if spoken_contains_sequence(spoken_text, &refs) {
+        return false;
+    }
+    // Require exact wake words (not loose aliases) when overriding an echo match.
+    let norm: Vec<String> = words
+        .iter()
+        .map(|w| normalized(&w.text))
+        .filter(|w| !w.is_empty())
+        .collect();
+    norm.windows(wanted.len()).any(|win| win == wanted.as_slice())
+}
+
+/// Strips a configured trailing stop phrase (e.g. `"over"`, `"send it"`) from `words`
+/// when at least one real command word precedes it. Returns `true` if a stop phrase
+/// was matched and removed.
+pub(crate) fn strip_trailing_stop_word(words: &mut Vec<Word>, stop_words: &[String]) -> bool {
+    for phrase in stop_words {
+        let wanted: Vec<_> = phrase
+            .split_whitespace()
+            .map(normalized)
+            .filter(|w| !w.is_empty())
+            .collect();
+        if wanted.is_empty() || words.len() <= wanted.len() {
+            continue;
+        }
+        let start = words.len() - wanted.len();
+        if words[start..]
+            .iter()
+            .zip(&wanted)
+            .all(|(word, target)| normalized(&word.text) == *target)
+        {
+            words.truncate(start);
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_filler(word: &str) -> bool {
+    matches!(
+        word,
+        "um" | "umm" | "uh" | "uhh" | "hmm" | "hm" | "er" | "ah" | "mm" | "mhm" | "oh"
+    )
+}
+
+/// The assistant's own name: the last word of the wake phrase.
+pub(crate) fn wake_name(wake_phrase: &str) -> Option<String> {
+    wake_phrase
+        .split_whitespace()
+        .map(normalized)
+        .rfind(|word| !word.is_empty())
+}
+
+/// Whether a recognized word is the name. The recognizer spells it in a few
+/// ways. Real words that merely sound close ("gimme") do not count here: the
+/// name alone is a weaker signal than the full wake phrase.
+pub(crate) fn is_name(word: &str, name: &str) -> bool {
+    word == name || (name == "jimmy" && matches!(word, "jimmie" | "jimmi" | "jimi"))
+}
+
+/// What a person said to get Jimmy's attention.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Call {
+    /// The wake phrase, or the name followed by "repeat".
+    Wake(String, WakeMatch),
+    /// The name by itself.
+    Name(String, WakeMatch),
+    /// "Stop", "hold on" and the like. Carries where to trim the audio when
+    /// other sound came first.
+    Stop(Option<f32>),
+}
+
+/// Silence between two words that makes the second one a fresh start.
+const FRESH_START: f32 = 0.6;
+/// Below this the recognizer is guessing.
+const MIN_CONFIDENCE: f32 = 0.45;
+
+/// What `find_call` may accept.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Listening<'a> {
+    pub wake_phrase: &'a str,
+    /// What Jimmy is saying now, or said a moment ago.
+    pub spoken: &'a str,
+    /// Jimmy is talking: its name or a request to stop is enough to
+    /// interrupt.
+    pub talking: bool,
+    /// The microphone may be hearing Jimmy, so a wake phrase among its own
+    /// words does not count.
+    pub echoes: bool,
+    /// The name alone is enough because Jimmy just spoke up unprompted.
+    pub name_wakes: bool,
+}
+
+/// Finds a call for Jimmy in `words`.
+pub(crate) fn find_call(words: &[Word], listening: Listening) -> Option<Call> {
+    let Listening {
+        wake_phrase,
+        spoken,
+        talking,
+        echoes,
+        name_wakes,
+    } = listening;
+    let heard: Vec<String> = words.iter().map(|word| normalized(&word.text)).collect();
+    let present: Vec<String> = heard.iter().filter(|w| !w.is_empty()).cloned().collect();
+    let echoed = echoes
+        && !spoken.is_empty()
+        && is_echo_of_spoken(&present, spoken)
+        && !explicit_non_echo_wake(words, wake_phrase, spoken);
+    if !echoed {
+        if let Some(matched) = find_wake(wake_phrase, words) {
+            return Some(Call::Wake(wake_phrase.to_owned(), matched));
+        }
+        if let Some((name, matched)) = find_name_repeat_wake(wake_phrase, words) {
+            return Some(Call::Wake(name, matched));
+        }
+    }
+    if !talking && !name_wakes {
+        return None;
+    }
+    let name = wake_name(wake_phrase);
+    let spoken_tokens = expand_spoken_tokens(spoken);
+    for (index, word) in heard.iter().enumerate() {
+        if !starts_afresh(words, &heard, index, &spoken_tokens) {
+            break;
+        }
+        let sure = words[index].probability == 0.0 || words[index].probability >= MIN_CONFIDENCE;
+        if !sure {
+            continue;
+        }
+        if talking && stops(&heard[index..], name.as_deref(), spoken, &spoken_tokens) {
+            let start = words[index].start;
+            return Some(Call::Stop((index > 0 && start > 0.6).then_some(start)));
+        }
+        if let Some(name) = name.as_deref()
+            && is_name(word, name)
+            && !echoes_name(&heard[index + 1..], name, &spoken_tokens)
+        {
+            return Some(Call::Name(
+                name.to_owned(),
+                WakeMatch {
+                    index,
+                    count: 1,
+                    end: words[index].end.max(0.0),
+                    confidence: words[index].probability,
+                },
+            ));
+        }
+    }
+    None
+}
+
+/// Whether the word at `index` begins what a person said. Only fillers and
+/// Jimmy's own words may come before it, unless there was a clear pause.
+fn starts_afresh(
+    words: &[Word],
+    heard: &[String],
+    index: usize,
+    spoken_tokens: &HashSet<String>,
+) -> bool {
+    if index == 0 || words[index].start - words[index - 1].end >= FRESH_START {
+        return true;
+    }
+    let burst = (1..index)
+        .rev()
+        .find(|&i| words[i].start - words[i - 1].end >= FRESH_START)
+        .unwrap_or(0);
+    heard[burst..index]
+        .iter()
+        .all(|word| word.is_empty() || is_filler(word) || word_matches_spoken(word, spoken_tokens))
+}
+
+fn stops(heard: &[String], name: Option<&str>, spoken: &str, tokens: &HashSet<String>) -> bool {
+    let next = heard.get(1).map(String::as_str);
+    let Some(wanted) = heard.first().and_then(|first| stop_tokens(first, next, name)) else {
+        return false;
+    };
+    if wanted.len() > 1 {
+        return !spoken_contains_sequence(spoken, &wanted);
+    }
+    // One short word is easily made out of a similar one in Jimmy's own speech.
+    !word_matches_spoken(wanted[0], tokens)
+        && !tokens.iter().any(|token| within_one_edit(wanted[0], token))
+}
+
+/// Whether a heard name is likely Jimmy saying it. When its current speech
+/// contains the name, only words it did not say can prove otherwise.
+fn echoes_name(after: &[String], name: &str, spoken_tokens: &HashSet<String>) -> bool {
+    if !spoken_tokens.iter().any(|token| {
+        is_name(token, name) || (name.chars().count() >= 4 && within_one_edit(token, name))
+    }) {
+        return false;
+    }
+    let following: Vec<_> = after
+        .iter()
+        .filter(|word| !word.is_empty() && !is_filler(word))
+        .take(3)
+        .collect();
+    following.len() < 2
+        || following
+            .iter()
+            .any(|word| word_matches_spoken(word, spoken_tokens))
+}
+
+/// Whether the name came up without counting as a call, which is worth a log
+/// line when someone wonders why Jimmy did not answer.
+pub(crate) fn mentions_name(words: &[Word], wake_phrase: &str) -> bool {
+    wake_name(wake_phrase)
+        .is_some_and(|name| words.iter().any(|w| is_name(&normalized(&w.text), &name)))
+}

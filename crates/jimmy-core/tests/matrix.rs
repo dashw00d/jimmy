@@ -504,8 +504,8 @@ fn matrix_bluetooth_speaker_echo_and_agc_never_self_interrupt() {
     );
 }
 
-/// Matrix 3: Ambient sounds, short backchannels (queued without cutting off TTS),
-/// and genuine multi-word / explicit stop barge-ins during active AEC TTS playback.
+/// Matrix 3: While Jimmy talks, ambient sound and ordinary speech never stop it.
+/// The wake phrase, its name and requests to stop do.
 #[test]
 fn matrix_ambient_noise_backchannels_vs_real_barge_in() {
     const SPEAKING: &str =
@@ -592,56 +592,40 @@ fn matrix_ambient_noise_backchannels_vs_real_barge_in() {
         );
     }
 
-    // 3B: Short backchannels & 1-2 word answers:
-    //     NEVER cut off TTS, MUST queue cleanly and emit Final right after SpeakEnd(Done).
-    for short in [
+    // 3B: Ordinary speech, short or long, is not for Jimmy unless it says so.
+    for spoken in [
         "Okay",
         "Huh that's cool",
         "Yes",
         "Option two",
-        "Nice",
         "Thank you",
+        "By the way can you check session eighty four",
+        "Tell session eighty five to go ahead",
+        "I told Jimmy that already",
     ] {
-        let (mut session, _) = start_speaking_session(short, 0.94);
-        session.push_audio(&speech_pcm(700, 2_400.0));
+        let (mut session, _) = start_speaking_session(spoken, 0.94);
+        session.push_audio(&speech_pcm(1_100, 2_400.0));
         session.push_audio(&silence_pcm(1_000));
-        let during = drain_events(&mut session);
-        assert!(
-            !during.iter().any(|e| matches!(
-                e,
-                ServerEvent::SpeakEnd {
-                    reason: EndReason::Cancelled,
-                    ..
-                }
-            )),
-            "short utterance '{short}' must NOT cut off TTS: {during:?}"
-        );
+        let mut heard = drain_events(&mut session);
         let mut out = [0i16; 480];
         while session.is_speaking() {
             session.pull_audio(&mut out);
         }
-        let after = drain_events(&mut session);
+        heard.extend(drain_events(&mut session));
         assert!(
-            after.iter().any(|e| matches!(
-                e,
-                ServerEvent::SpeakEnd {
+            matches!(
+                heard.as_slice(),
+                [ServerEvent::SpeakEnd {
                     reason: EndReason::Done,
                     ..
-                }
-            )),
-            "TTS must finish cleanly on '{short}': {after:?}"
-        );
-        assert!(
-            after.iter().any(|e| matches!(
-                e,
-                ServerEvent::Final { transcript, .. } if transcript.text == short
-            )),
-            "short utterance '{short}' must be delivered as Final right after TTS finishes: {after:?}"
+                }]
+            ),
+            "'{spoken}' must leave Jimmy to finish and start nothing: {heard:?}"
         );
     }
 
-    // 3C: Real barge-ins (explicit stops & 3+ real non-echo words):
-    //     MUST immediately emit SpeakEnd(Cancelled) and deliver full intact Final.
+    // 3C: Calls MUST immediately emit SpeakEnd(Cancelled) and deliver the
+    //     whole command, without the words that only got Jimmy's attention.
     for (spoken, expected_final) in [
         ("Stop", "Stop"),
         ("Hold on", "Hold on"),
@@ -654,12 +638,12 @@ fn matrix_ambient_noise_backchannels_vs_real_barge_in() {
             "check session eighty four",
         ),
         (
-            "By the way can you check session eighty four",
-            "By the way can you check session eighty four",
+            "Jimmy can you check session eighty four",
+            "can you check session eighty four",
         ),
         (
-            "Tell session eighty five to go ahead",
-            "Tell session eighty five to go ahead",
+            "Jimmy tell session eighty five to go ahead",
+            "tell session eighty five to go ahead",
         ),
         (
             "Hold on tell session 80 to also run clippy",
@@ -977,11 +961,11 @@ fn matrix_live_bluetooth_tails_prefix_strip_and_prompting_while_responding() {
         );
     }
 
-    // 6D: Prompting Jimmy while Jimmy is actively responding to another prompt
-    //     cuts off cleanly and captures 100% of Ryan's new prompt with zero loss!
+    // 6D: Prompting Jimmy by name while it is responding to another prompt
+    //     cuts off cleanly and captures the whole new prompt.
     {
         let prompt = "By the way can you also tell session eighty five to check the camp crash";
-        let (stt, _) = LiveStt::new(prompt);
+        let (stt, _) = LiveStt::new(&format!("Jimmy {prompt}"));
         let mut session =
             Session::with_vad(stt, MockTts { frames: 8 }, EnergyVad::default(), plaud_settings());
         let _ = drain_events(&mut session);

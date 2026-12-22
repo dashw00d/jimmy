@@ -1,26 +1,48 @@
 //! Synchronous voice turn state machine, shared by native and browser hosts.
 mod agc;
+mod echo;
 mod resample;
 mod text;
 mod vad;
+mod voice;
+mod wake;
 
 pub use agc::SpeechAgc;
 pub use resample::Resampler;
 pub use text::speech_text;
 pub use vad::{EnergyVad, filter_hallucination};
+pub use voice::{Note, Speaker, TurnInfo, TurnSource, VoiceMatch};
 
 use jimmy_proto::{
     ClientEvent, Codec, Configure, EndReason, INPUT_RATE, Mode, OUTPUT_RATE, PROTOCOL, ServerEvent,
     Transcript, Turn, Word,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use text::Chunker;
+
+use echo::{
+    combined_spoken_text, echo_overlap_percent, is_echo_of_spoken, strip_leading_echo_prefix,
+};
+use voice::excerpt;
+use wake::{
+    Call, Listening, find_call, find_wake, is_filler, is_quick_repeat_command,
+    mentions_name, strip_trailing_stop_word,
+};
 
 const FRAME: usize = 320;
 const PRE_ROLL: usize = 12_800;
 const WAKE_ROLLING_MAX: usize = 51_200; // 3.2 s rolling wake/barge-in window during TTS
 const WAKE_ROLLING_KEEP: usize = 25_600; // retain newest 1.6 s when sliding window
 const DEFAULT_MAX_UTTERANCE_SECS: u32 = 25;
+/// Longest hands-free turn that is not known to be the user still talking.
+/// Without a limit a television can hold a turn open for minutes.
+const MAX_UNVERIFIED_SECS: u32 = 120;
+/// Quiet after which a hands-free host stops looking for a wake phrase in what
+/// it heard and starts over with the next sound.
+const WAKE_QUIET_MS: u32 = 900;
+/// Stretch of a turn that is checked for whose voice it is, and how often.
+const VOICE_WINDOW_MS: u32 = 3_000;
+const VOICE_STEP_MS: u32 = 2_000;
 const MAX_QUEUED_TEXT: usize = 64 * 1024;
 /// Silence after a bare wake phrase that Jimmy waits through for the command
 /// when it will not speak a wake reply.
@@ -92,6 +114,9 @@ pub struct Settings {
     pub wake_reply: bool,
     pub endpoint_ms: u32,
     pub followup_ms: u32,
+    /// How long after an announcement the name alone is enough to reply (ms).
+    /// Announcements never open the microphone by themselves.
+    pub name_window_ms: u32,
     pub partial_ms: u32,
     /// Interval between speculative wake-phrase checks while waiting for a wake word (ms).
     pub wake_pass_ms: u32,
@@ -124,6 +149,7 @@ impl Default for Settings {
             wake_reply: true,
             endpoint_ms: 600,
             followup_ms: 8_000,
+            name_window_ms: 12_000,
             partial_ms: 300,
             wake_pass_ms: 400,
             max_utterance_secs: DEFAULT_MAX_UTTERANCE_SECS,
@@ -186,10 +212,32 @@ struct Utterance {
     chunk_ack_words: usize,
     /// Sample offset already acknowledged by a mid-turn courtesy bleep.
     chunk_ack_samples: usize,
-    /// Consecutive non-explicit barge-in passes that passed strict echo/confidence
-    /// checks during active TTS, preventing single-pass residual AEC blips from
-    /// cutting off Jimmy while preserving every opening word of real user speech.
-    barge_in_confirm_count: u8,
+    source: TurnSource,
+    /// The call interrupted Jimmy, so it listens instead of asking "What's up?".
+    quiet_call: bool,
+    /// `fg_level` when the turn began. The level may drift from it only so far,
+    /// or background sound would slowly become the foreground.
+    fg_anchor: Option<f32>,
+    /// Speech arrived since the last wake pass.
+    heard_since_pass: bool,
+    /// A missed call in this stretch of sound has been noted.
+    noted: bool,
+    voice: VoiceWatch,
+}
+
+/// Follows whose voice an open turn holds.
+#[derive(Default)]
+struct VoiceWatch {
+    /// Samples of the turn that have been judged.
+    checked: usize,
+    /// Where the last stretch ended that did not sound like someone else.
+    end: usize,
+    /// Consecutive stretches in someone else's voice.
+    others: u8,
+    /// The user has been heard in this turn.
+    user: bool,
+    /// Samples up to which the turn was searched for a new wake phrase.
+    wake_checked: usize,
 }
 
 impl Utterance {
@@ -218,7 +266,12 @@ impl Utterance {
             stop_word_checked: false,
             chunk_ack_words: 0,
             chunk_ack_samples: 0,
-            barge_in_confirm_count: 0,
+            source: TurnSource::FollowUp,
+            quiet_call: false,
+            fg_anchor: None,
+            heard_since_pass: false,
+            noted: false,
+            voice: VoiceWatch::default(),
         }
     }
 
@@ -227,6 +280,15 @@ impl Utterance {
             return 50.0;
         }
         ((self.rms_sum / self.rms_frames as f64) as f32).max(50.0)
+    }
+
+    /// Takes the level of the person who called as the foreground of the turn.
+    /// A far or quiet voice sets none, so that nothing it says is filtered.
+    fn set_foreground(&mut self) -> Option<f32> {
+        self.fg_level =
+            (self.peak_rms >= 250.0).then(|| self.active_rms().clamp(250.0, 4_500.0));
+        self.fg_anchor = self.fg_level;
+        self.fg_level
     }
 
     fn is_foreground(&self, rms: f32) -> bool {
@@ -352,10 +414,18 @@ pub struct Session<S, T, V = EnergyVad> {
     speaking: bool,
     flush: bool,
     last_audio: Option<(Turn, Vec<i16>)>,
-    /// Short non-interrupting user utterances (1-2 words or quick reactions)
-    /// captured while TTS was actively playing under AEC; delivered as `Final`
-    /// right after TTS finishes so they never cut off Jimmy mid-sentence.
-    deferred_finals: VecDeque<(Transcript, Option<Vec<i16>>)>,
+    /// The current speech is an announcement nobody asked for.
+    announcing: bool,
+    /// Whether a turn was waiting for its reply when the announcement began.
+    open_before: bool,
+    /// Samples left in which the name alone counts as a wake phrase.
+    name_window: usize,
+    /// Samples left in which a longer lead-in is kept, because the user was
+    /// already talking when the reply ended.
+    carry: usize,
+    voice: Option<Box<dyn VoiceMatch>>,
+    notes: VecDeque<Note>,
+    last_turn: Option<TurnInfo>,
     /// Set to `true` right after a short post-speech pause (~600 ms) confirms new
     /// transcribed words while Jimmy still waits out a generous `endpoint_ms`
     /// pause window; polled by local audio output to play a quick courtesy bleep.
@@ -414,7 +484,13 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             speaking: false,
             flush: false,
             last_audio: None,
-            deferred_finals: VecDeque::new(),
+            announcing: false,
+            open_before: false,
+            name_window: 0,
+            carry: 0,
+            voice: None,
+            notes: VecDeque::new(),
+            last_turn: None,
             chunk_heard: false,
         }
     }
@@ -461,6 +537,21 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
 
     pub fn codec(&self) -> Codec {
         self.settings.output_codec
+    }
+
+    /// Lets the session tell the user's voice from others.
+    pub fn set_voice_match(&mut self, voice: Option<Box<dyn VoiceMatch>>) {
+        self.voice = voice;
+    }
+
+    /// Takes the next explanation of what the session decided about a sound.
+    pub fn take_note(&mut self) -> Option<Note> {
+        self.notes.pop_front()
+    }
+
+    /// Takes where the most recently finalized turn came from.
+    pub fn take_turn_info(&mut self) -> Option<TurnInfo> {
+        self.last_turn.take()
     }
 
     /// Takes the retained 16 kHz mono PCM audio for the most recently finalized
@@ -517,6 +608,9 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
                 self.ptt = true;
                 self.open_turn();
                 self.start_speech(false);
+                if let Some(utterance) = &mut self.utterance {
+                    utterance.source = TurnSource::PushToTalk;
+                }
             }
             ClientEvent::ListenStop => {
                 self.ptt = false;
@@ -537,6 +631,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
                 self.chunker.append(&text);
                 self.enqueue_text(false);
             }
+            ClientEvent::Announce { text } if !text.trim().is_empty() => self.announce(&text),
             ClientEvent::SpeakFlush { turn } if self.accepts(turn) => {
                 self.enqueue_text(true);
                 self.flush = true;
@@ -601,7 +696,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             self.error("audio_output", "Playback is unavailable");
             self.end_speak(EndReason::Error);
             self.clear_speech();
-            self.open = self.utterance.is_some() || self.ptt;
+            self.open = self.is_turn_open();
         }
     }
 
@@ -644,8 +739,10 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
                     }
                     None => {
                         if self.speaking && self.flush {
+                            // A turn still waits for its reply after an announcement.
+                            let waiting = self.announcing && self.open_before;
                             self.end_speak(EndReason::Done);
-                            self.open = self.utterance.is_some() || self.ptt;
+                            self.open = waiting || self.is_turn_open();
                             self.chunker = Chunker::default();
                         }
                         return 0;
@@ -780,6 +877,10 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         let voiced = self.vad.speech(frame);
         let followup = self.followup > 0;
         self.followup = self.followup.saturating_sub(FRAME);
+        self.name_window = self.name_window.saturating_sub(FRAME);
+        if self.carry > 0 {
+            self.carry = self.carry.saturating_sub(FRAME);
+        }
 
         // Real-time streaming Speech AGC + soft limiter (runs AFTER VAD so
         // stationary room noise can never trick VAD into false triggers).
@@ -845,13 +946,10 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             if breakout {
                 self.wait_silence = None;
             } else {
-                if self.pre_roll.len() == PRE_ROLL {
-                    self.pre_roll.drain(..FRAME);
-                }
-                self.pre_roll.extend(frame);
                 if wait.silence >= samples(500) {
                     self.wait_silence = None;
                 }
+                self.remember(frame);
                 return;
             }
         }
@@ -891,14 +989,12 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
                         use_followup && self.recent_spoken_remaining > 0;
                     if use_followup && let Some(level) = self.speaker_level {
                         utterance.fg_level = Some(level * 0.85);
+                        utterance.fg_anchor = utterance.fg_level;
                     }
                 }
             } else {
                 if listening {
-                    if self.pre_roll.len() == PRE_ROLL {
-                        self.pre_roll.drain(..FRAME);
-                    }
-                    self.pre_roll.extend(frame);
+                    self.remember(frame);
                 }
                 return;
             }
@@ -910,10 +1006,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             if !active_speech {
                 *silence += FRAME;
                 if *silence < samples(COMMAND_WAIT_MS) {
-                    if self.pre_roll.len() == PRE_ROLL {
-                        self.pre_roll.drain(..FRAME);
-                    }
-                    self.pre_roll.extend(frame);
+                    self.remember(frame);
                 } else {
                     utterance.awaiting_command = None;
                     self.finish_speech(true);
@@ -934,6 +1027,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
                 utterance.bare_wake_pending = false;
             }
             utterance.silence = 0;
+            utterance.heard_since_pass = true;
             utterance.stop_word_checked = false;
             utterance.rms_sum += f64::from(rms);
             utterance.rms_frames += 1;
@@ -946,8 +1040,13 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             if let Some(fg) = &mut utterance.fg_level {
                 // Track the foreground speaker bidirectionally and cap at 4,500
                 // so a single loud cough/syllable can never ratchet fg_level up
-                // and cut off quieter trailing clauses mid-sentence.
-                *fg = (*fg * 0.92 + rms * 0.08).clamp(250.0, 4_500.0);
+                // and cut off quieter trailing clauses mid-sentence. Staying near
+                // the level the turn began at keeps a television that talks on
+                // after the user from slowly becoming the foreground.
+                let anchor = utterance.fg_anchor.unwrap_or(*fg);
+                let low = (anchor * 0.6).clamp(250.0, 4_500.0);
+                let high = (anchor * 1.6).clamp(low, 4_500.0);
+                *fg = (*fg * 0.92 + rms * 0.08).clamp(low, high);
             }
         } else {
             utterance.silence += FRAME;
@@ -961,27 +1060,49 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             self.settings.endpoint_ms
         };
         let endpoint = !self.ptt && utterance.silence >= samples(endpoint_ms);
-        let max_samples =
-            self.settings.max_utterance_secs.clamp(5, 600) as usize * INPUT_RATE as usize;
-        let rollover = utterance.audio.len() >= max_samples;
+        let mut max_secs = self.settings.max_utterance_secs.clamp(5, 600);
+        if !self.ptt && !(utterance.voice.user && utterance.voice.others == 0) {
+            max_secs = max_secs.min(MAX_UNVERIFIED_SECS);
+        }
+        let rollover = utterance.audio.len() >= max_secs as usize * INPUT_RATE as usize;
         if utterance.wake_required {
             // In fast-wake mode (Plaud), run an immediate wake pass ~200 ms after
             // speech stops so bare "Hey Jimmy" doesn't wait for the next timer tick.
-            let pause_wake_trigger = self.settings.wake_pass_ms < 400
+            let hands_free = self.settings.wake_pass_ms < 400;
+            let pause_wake_trigger = hands_free
                 && utterance.silence == samples(200)
                 && utterance.elapsed >= samples(350);
-            if utterance.elapsed >= utterance.next_pass || endpoint || pause_wake_trigger {
+            // Nothing new was said since the last pass, so it would hear the same.
+            let stale = hands_free && !utterance.heard_since_pass && !endpoint;
+            if hands_free && utterance.silence >= samples(WAKE_QUIET_MS) {
+                self.drop_quiet_wake_audio();
+            } else if pause_wake_trigger || utterance.elapsed >= utterance.next_pass && !stale
+                || endpoint
+            {
                 self.check_wake(endpoint);
                 if endpoint {
                     self.finish_speech(true);
                 }
             }
         } else if endpoint || rollover {
+            if rollover && !endpoint && !self.ptt {
+                self.notes.push_back(Note::Ended {
+                    why: "reached the longest hands-free turn",
+                });
+            }
             self.finish_speech(endpoint);
             if rollover && self.ptt {
                 self.start_speech(false);
+                if let Some(utterance) = &mut self.utterance {
+                    utterance.source = TurnSource::PushToTalk;
+                }
             }
-        } else if utterance.followup_turn
+        } else if self.voice_due() {
+            self.watch_voice();
+        } else if self.wake_retry_due() {
+            self.check_wake_retry();
+        } else if let Some(utterance) = &self.utterance
+            && utterance.followup_turn
             && !utterance.followup_wake_checked
             && !self.ptt
             && self.settings.wake_reply
@@ -993,13 +1114,19 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             && utterance.audio.len() <= samples(3_200)
         {
             self.check_followup_bare_wake();
-        } else if !self.ptt
+        } else if let Some(utterance) = &self.utterance
+            && !self.ptt
             && !utterance.stop_word_checked
             && utterance.silence >= samples(600)
             && utterance.audio.len() > samples(600)
         {
             self.check_stop_word();
-        } else if self.settings.partial_ms > 0 && utterance.elapsed >= utterance.next_pass {
+        } else if self.settings.partial_ms > 0
+            && self
+                .utterance
+                .as_ref()
+                .is_some_and(|utterance| utterance.elapsed >= utterance.next_pass)
+        {
             self.partial();
         }
     }
@@ -1028,212 +1155,328 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         }
     }
 
+    /// Speaks something nobody asked for. It never opens the microphone: only
+    /// the wake phrase, the name or push-to-talk begin a turn afterwards.
+    fn announce(&mut self, text: &str) {
+        if self.is_turn_open() {
+            // The user has the floor. The host hears that this was not said.
+            self.events.push_back(ServerEvent::SpeakEnd {
+                turn: self.turn,
+                reason: EndReason::Cancelled,
+            });
+            return;
+        }
+        if self.queued_text + self.chunker.buffered() + text.len() > MAX_QUEUED_TEXT {
+            self.error("queue_full", "Speech queue is full");
+            return;
+        }
+        if !self.is_speaking() && self.chunker.buffered() == 0 {
+            self.announcing = true;
+            self.open_before = self.open;
+        }
+        self.open_turn();
+        self.chunker.append(text);
+        self.enqueue_text(true);
+        self.flush = true;
+    }
+
+    /// Keeps the newest sound as lead-in for the next turn, so that its first
+    /// syllable is not lost.
+    fn remember(&mut self, frame: &[i16]) {
+        let limit = if self.carry > 0 {
+            WAKE_ROLLING_MAX
+        } else {
+            PRE_ROLL
+        };
+        self.pre_roll.extend(frame);
+        let extra = self.pre_roll.len().saturating_sub(limit);
+        self.pre_roll.drain(..extra);
+    }
+
+    fn drop_quiet_wake_audio(&mut self) {
+        if let Some(utterance) = self.utterance.take() {
+            let lead = utterance.audio.len().saturating_sub(PRE_ROLL);
+            self.pre_roll.clear();
+            self.pre_roll.extend(&utterance.audio[lead..]);
+        }
+    }
+
     fn check_wake(&mut self, endpoint: bool) {
         let mut utterance = self.utterance.take().expect("wake audio");
-        let active_aec_barge = self.is_actively_playing() && self.settings.echo_cancelled;
-        let result = self
+        utterance.heard_since_pass = false;
+        let playing = self.is_actively_playing() && self.settings.echo_cancelled;
+        match self
             .stt
             .transcribe(&utterance.audio, &self.settings.recognition)
-            .map(|mut t| {
-                filter_hallucination(&utterance.audio, &mut t);
-                t
-            });
-        if let Ok(transcript) = &result {
-            let active_spoken = combined_spoken_text(&self.spoken_text, &self.recent_spoken_text);
-            let heard_words = word_list(transcript);
-            let heard_norm: Vec<String> = heard_words
-                .iter()
-                .map(|w| normalized(&w.text))
-                .filter(|w| !w.is_empty())
-                .collect();
-            let wake_candidate = find_wake(&self.settings.wake, &transcript.words)
-                .map(|m| (self.settings.wake.clone(), m, false))
-                .or_else(|| {
-                    find_name_repeat_wake(&self.settings.wake, &transcript.words)
-                        .map(|(p, m)| (p, m, true))
-                });
-            // When TTS is actively playing, ensure Jimmy's own Bluetooth/speaker
-            // echo (e.g. "Jimmy session 80..." or "...okay Jimmy...") never
-            // triggers `find_wake` unless the user clearly said a non-echo wake.
-            let wake_blocked_by_echo = active_aec_barge
-                && (utterance.raw_peak_rms > 0.0 && utterance.raw_peak_rms < 180.0
-                    || (is_echo_of_spoken(&heard_norm, &active_spoken)
-                        && !explicit_non_echo_wake(
-                            &heard_words,
-                            &self.settings.wake,
-                            &active_spoken,
-                        )));
-            if !wake_blocked_by_echo
-                && let Some((matched_phrase, matched, _is_repeat)) = wake_candidate
-            {
-                if self.open {
-                    self.cancel();
-                }
-                self.open_turn();
-                self.events.push_back(ServerEvent::Wake {
-                    turn: self.turn,
-                    phrase: matched_phrase.clone(),
-                    confidence: matched.confidence,
-                });
-                self.events
-                    .push_back(ServerEvent::SpeechStart { turn: self.turn });
-                utterance.wake_required = false;
-                // Keep the phrase as recognition context. Decoding its clipped tail
-                // in isolation can turn the last syllable into spurious command words.
-                utterance.wake_match = Some((matched_phrase, matched.end));
-                utterance.wake_end_samples = (matched.end * INPUT_RATE as f32).round() as usize;
-                utterance.bare_wake_pending = utterance.command_words(transcript).is_empty();
-                if utterance.peak_rms >= 250.0 {
-                    let level = utterance.active_rms().clamp(250.0, 4_500.0);
-                    utterance.fg_level = Some(level);
-                    self.speaker_level = Some(level);
-                } else {
-                    // Far-field / quiet wake (e.g. across the room): clear any stale
-                    // loud close-mic speaker level so the follow-up window stays open.
-                    utterance.fg_level = None;
-                    self.speaker_level = None;
-                }
-                utterance.next_pass = utterance.elapsed + samples(self.settings.partial_ms);
-                self.utterance = Some(utterance);
-                return;
-            }
-            // Strict double-locked barge-in while TTS is actively playing under AEC:
-            // - Explicit stop/pause phrases ("stop", "hold on", "wait a second",
-            //   "wait a minute", "pause", "jimmy stop") cut off TTS IMMEDIATELY.
-            // - Natural multi-word speech requires >=3 real non-echo words with
-            //   strong confidence AND either >=5 words or 2 consecutive passes,
-            //   so 1-pass distorted Bluetooth echo blips (like "phases one through"
-            //   misheard as "This is one thing") NEVER self-interrupt while real
-            //   user interruptions keep 100% of their opening words.
-            if active_aec_barge {
-                match classify_barge_in(
-                    &heard_words,
-                    &active_spoken,
-                    &self.settings.wake,
-                    utterance.raw_peak_rms,
-                    utterance.peak_rms,
-                    self.speaker_level,
-                ) {
-                    BargeInVerdict::Immediate(trim_before_secs) => {
-                        self.cancel();
-                        self.open_turn();
-                        self.events
-                            .push_back(ServerEvent::SpeechStart { turn: self.turn });
-                        if let Some(secs) = trim_before_secs {
-                            let cut =
-                                ((secs - 0.25).max(0.0) * INPUT_RATE as f32).round() as usize;
-                            if cut > 0 && cut < utterance.audio.len() {
-                                utterance.audio.drain(..cut);
-                            }
-                        }
-                        utterance.wake_required = false;
-                        utterance.wake_match = None;
-                        utterance.wake_end_samples = 0;
-                        utterance.bare_wake_pending = false;
-                        utterance.barge_in_confirm_count = 0;
-                        if utterance.peak_rms >= 250.0 {
-                            let level = utterance.active_rms().clamp(250.0, 4_500.0);
-                            utterance.fg_level = Some(level);
-                            self.speaker_level = Some(level);
-                        } else {
-                            utterance.fg_level = None;
-                            self.speaker_level = None;
-                        }
-                        utterance.next_pass = utterance.elapsed + samples(self.settings.partial_ms);
-                        self.utterance = Some(utterance);
+        {
+            Ok(mut transcript) => {
+                filter_hallucination(&utterance.audio, &mut transcript);
+                transcript.words = word_list(&transcript);
+                match self.heard_call(&utterance, &transcript, playing) {
+                    Ok(call) => {
+                        self.answer_call(utterance, call, &transcript, playing);
                         return;
                     }
-                    BargeInVerdict::ConfirmMultiWord => {
-                        utterance.barge_in_confirm_count =
-                            utterance.barge_in_confirm_count.saturating_add(1);
-                        if utterance.barge_in_confirm_count >= 2 {
-                            self.cancel();
-                            self.open_turn();
-                            self.events
-                                .push_back(ServerEvent::SpeechStart { turn: self.turn });
-                            utterance.wake_required = false;
-                            utterance.wake_match = None;
-                            utterance.wake_end_samples = 0;
-                            utterance.bare_wake_pending = false;
-                            utterance.barge_in_confirm_count = 0;
-                            if utterance.peak_rms >= 250.0 {
-                                let level = utterance.active_rms().clamp(250.0, 4_500.0);
-                                utterance.fg_level = Some(level);
-                                self.speaker_level = Some(level);
-                            } else {
-                                utterance.fg_level = None;
-                                self.speaker_level = None;
-                            }
-                            utterance.next_pass =
-                                utterance.elapsed + samples(self.settings.partial_ms);
-                            self.utterance = Some(utterance);
-                            return;
-                        }
+                    Err(Some(why)) if !utterance.noted => {
+                        utterance.noted = true;
+                        self.notes.push_back(Note::NotCalled {
+                            why,
+                            heard: excerpt(&transcript),
+                        });
                     }
-                    BargeInVerdict::None => {
-                        utterance.barge_in_confirm_count = 0;
-                    }
+                    Err(_) => {}
                 }
             }
-            // Non-interrupting short utterance completed while TTS keeps playing:
-            // queue it cleanly for delivery right after TTS finishes so brief
-            // answers ("yes", "option two", "that's cool") are never dropped and
-            // never interrupt Jimmy mid-sentence.
-            if active_aec_barge
-                && (endpoint || utterance.silence >= samples(900))
-                && let Some(deferred) = extract_deferred_short_utterance(
-                    transcript,
-                    &active_spoken,
-                    &utterance,
-                    self.speaker_level,
-                )
+            Err(error) => self.error("stt", error),
+        }
+        self.keep_listening(utterance, endpoint, playing);
+    }
+
+    /// Looks for a call in what was heard. An error may say why a mention of
+    /// the name did not count.
+    fn heard_call(
+        &self,
+        utterance: &Utterance,
+        transcript: &Transcript,
+        playing: bool,
+    ) -> Result<Call, Option<&'static str>> {
+        let words = &transcript.words;
+        let mentioned = mentions_name(words, &self.settings.wake);
+        // Judge the microphone's own level. Gain can make a trace of speaker
+        // echo as loud as a voice.
+        let raw = utterance.raw_peak_rms;
+        if playing && raw > 0.0 && raw < 180.0 {
+            return Err(mentioned.then_some("too quiet while Jimmy talks"));
+        }
+        let spoken = combined_spoken_text(&self.spoken_text, &self.recent_spoken_text);
+        let call = find_call(
+            words,
+            Listening {
+                wake_phrase: &self.settings.wake,
+                spoken: &spoken,
+                talking: playing,
+                echoes: playing || self.recent_spoken_remaining > 0,
+                name_wakes: self.name_window > 0,
+            },
+        );
+        match call {
+            // Only the name may come from far away. A quiet "stop" is likely
+            // to be a television or someone in another room.
+            Some(Call::Stop(_))
+                if utterance.peak_rms > 0.0
+                    && (utterance.peak_rms < 320.0
+                        || self
+                            .speaker_level
+                            .is_some_and(|level| utterance.peak_rms < level * 0.28)) =>
             {
-                let audio = self.settings.retain_audio.then(|| {
-                    let trim = utterance.silence.saturating_sub(samples(100));
-                    let kept = utterance.audio.len().saturating_sub(trim);
-                    utterance.audio[..kept].to_vec()
+                Err(None)
+            }
+            Some(call) => Ok(call),
+            None if playing => Err(mentioned.then_some("sounded like Jimmy's own speech")),
+            None => Err(mentioned.then_some("the name without the wake phrase")),
+        }
+    }
+
+    /// Opens a turn for a call, stopping Jimmy's speech if there is any.
+    fn answer_call(
+        &mut self,
+        mut utterance: Utterance,
+        call: Call,
+        transcript: &Transcript,
+        playing: bool,
+    ) {
+        if playing {
+            self.notes.push_back(Note::Interrupted {
+                by: match &call {
+                    Call::Wake(..) => "the wake phrase",
+                    Call::Name(..) => "its name",
+                    Call::Stop(_) => "a request to stop",
+                },
+                heard: excerpt(transcript),
+            });
+        }
+        if self.open {
+            self.cancel();
+        }
+        self.name_window = 0;
+        self.open_turn();
+        utterance.wake_required = false;
+        utterance.quiet_call = playing;
+        utterance.source = match &call {
+            Call::Wake(..) => TurnSource::Wake,
+            Call::Name(..) => TurnSource::Name,
+            Call::Stop(_) => TurnSource::Stop,
+        };
+        match call {
+            Call::Wake(phrase, matched) | Call::Name(phrase, matched) => {
+                self.events.push_back(ServerEvent::Wake {
+                    turn: self.turn,
+                    phrase: phrase.clone(),
+                    confidence: matched.confidence,
                 });
-                if self.deferred_finals.len() < 4 {
-                    self.deferred_finals.push_back((deferred, audio));
+                // Keep the phrase as recognition context. Decoding its clipped tail
+                // in isolation can turn the last syllable into spurious command words.
+                utterance.wake_match = Some((phrase, matched.end));
+                utterance.wake_end_samples = (matched.end * INPUT_RATE as f32).round() as usize;
+                utterance.bare_wake_pending = utterance.command_words(transcript).is_empty();
+            }
+            Call::Stop(trim) => {
+                if let Some(start) = trim {
+                    let cut = ((start - 0.25).max(0.0) * INPUT_RATE as f32).round() as usize;
+                    utterance.audio.drain(..cut.min(utterance.audio.len()));
                 }
-                return;
             }
         }
-        if let Err(error) = result {
-            self.error("stt", error);
-        }
-        if active_aec_barge && !endpoint {
-            // If the user finished a brief non-speech/echo burst during TTS,
-            // release the buffer cleanly rather than accumulating stale silence.
-            if utterance.silence >= samples(900) {
-                return;
-            }
-            // Never go deaf in WaitSilence while Jimmy is actively talking:
-            // maintain a rolling 3.2 s window so Ryan can interrupt at any second
-            // of a long reply without clipping his opening words.
-            if utterance.audio.len() > WAKE_ROLLING_MAX {
-                let drop = utterance.audio.len() - WAKE_ROLLING_KEEP;
-                utterance.audio.drain(..drop);
-            }
-            let step = self.settings.wake_pass_ms.clamp(200, 350);
-            utterance.next_pass = utterance.elapsed + samples(step);
-            self.utterance = Some(utterance);
-        } else if endpoint || utterance.elapsed >= samples(2_400) {
+        self.events
+            .push_back(ServerEvent::SpeechStart { turn: self.turn });
+        self.speaker_level = utterance.set_foreground();
+        utterance.next_pass = utterance.elapsed + samples(self.settings.partial_ms);
+        self.utterance = Some(utterance);
+    }
+
+    /// Goes on looking for a call after a pass that found none.
+    fn keep_listening(&mut self, mut utterance: Utterance, endpoint: bool, playing: bool) {
+        let hands_free = self.settings.wake_pass_ms < 400;
+        if endpoint || !(playing || hands_free) && utterance.elapsed >= samples(2_400) {
             self.wait_silence = (utterance.silence < samples(500)).then_some(WaitSilence {
                 silence: utterance.silence,
                 elapsed: 0,
                 level: utterance.active_rms(),
                 surge: 0,
             });
-        } else {
-            let step = if active_aec_barge {
-                self.settings.wake_pass_ms.clamp(200, 350)
-            } else {
-                self.settings.wake_pass_ms.max(200)
-            };
-            utterance.next_pass = utterance.elapsed + samples(step);
-            self.utterance = Some(utterance);
+            return;
         }
+        if playing && utterance.silence >= samples(WAKE_QUIET_MS) {
+            return;
+        }
+        if playing || hands_free {
+            // Slide a window over sound that does not stop, such as a
+            // television or a long reply, so that no moment goes unheard.
+            if utterance.audio.len() > WAKE_ROLLING_MAX {
+                let extra = utterance.audio.len() - WAKE_ROLLING_KEEP;
+                utterance.audio.drain(..extra);
+            }
+        }
+        let step = if playing {
+            self.settings.wake_pass_ms.clamp(200, 350)
+        } else if hands_free && utterance.elapsed >= samples(2_400) {
+            // The window holds each phrase for longer than this.
+            800
+        } else {
+            self.settings.wake_pass_ms.max(200)
+        };
+        utterance.next_pass = utterance.elapsed + samples(step);
+        self.utterance = Some(utterance);
+    }
+
+    fn voice_due(&self) -> bool {
+        !self.ptt
+            && self.voice.is_some()
+            && self.utterance.as_ref().is_some_and(|utterance| {
+                utterance.audio.len() >= samples(VOICE_WINDOW_MS)
+                    && utterance.audio.len() >= utterance.voice.checked + samples(VOICE_STEP_MS)
+            })
+    }
+
+    /// Notices when somebody else has taken over an open turn, and ends it
+    /// where the user stopped.
+    fn watch_voice(&mut self) {
+        let (Some(utterance), Some(voice)) = (&mut self.utterance, &mut self.voice) else {
+            return;
+        };
+        let watch = &mut utterance.voice;
+        watch.checked = utterance.audio.len();
+        let window = utterance.audio.len() - samples(VOICE_WINDOW_MS);
+        let speaker = voice.identify(&utterance.audio[window..]);
+        if !speaker.is_other() {
+            watch.others = 0;
+            watch.end = watch.checked;
+            watch.user |= speaker.is_user();
+            return;
+        }
+        watch.others += 1;
+        if watch.others < 2 {
+            return;
+        }
+        let end = watch.end.max(utterance.wake_end_samples);
+        if !watch.user && end > 0 {
+            // A short command may be over before the first full stretch.
+            let until = end.max(samples(VOICE_WINDOW_MS)).min(utterance.audio.len());
+            watch.user = voice.identify(&utterance.audio[..until]).is_user();
+        }
+        if watch.user {
+            let end = end.max(samples(VOICE_WINDOW_MS));
+            utterance.audio.truncate(end);
+            utterance.silence = 0;
+        } else if !utterance.followup_turn {
+            // Whoever called is not someone Jimmy knows. Let them finish.
+            return;
+        }
+        self.notes.push_back(Note::Ended {
+            why: "someone else was talking",
+        });
+        self.finish_speech(true);
+    }
+
+    fn wake_retry_due(&self) -> bool {
+        self.settings.wake_pass_ms < 400
+            && !self.ptt
+            && self.utterance.as_ref().is_some_and(|utterance| {
+                utterance.followup_turn
+                    && !utterance.voice.user
+                    && utterance.heard_since_pass
+                    && utterance.audio.len() >= samples(3_000)
+                    && utterance.audio.len() >= utterance.voice.wake_checked + samples(1_000)
+            })
+    }
+
+    /// Hears the wake phrase in a turn that background sound opened. Without
+    /// this the user would be talking into a turn that never ends.
+    fn check_wake_retry(&mut self) {
+        let Some(mut utterance) = self.utterance.take() else {
+            return;
+        };
+        utterance.heard_since_pass = false;
+        utterance.voice.wake_checked = utterance.audio.len();
+        let start = utterance.audio.len() - samples(2_600);
+        if let Ok(Some(mut transcript)) = self
+            .stt
+            .try_partial(&utterance.audio[start..], &self.settings.recognition)
+        {
+            filter_hallucination(&utterance.audio[start..], &mut transcript);
+            transcript.words = word_list(&transcript);
+            let words = &transcript.words;
+            if let Some(matched) = find_wake(&self.settings.wake, words)
+                && let Some(first) = words.get(matched.index)
+                && (matched.index == 0 && first.start >= 0.5
+                    || matched.index > 0 && first.start - words[matched.index - 1].end >= 0.5)
+            {
+                let cut = start + ((first.start - 0.2).max(0.0) * INPUT_RATE as f32) as usize;
+                let offset = (cut - start) as f32 / INPUT_RATE as f32;
+                utterance.audio.drain(..cut);
+                for word in &mut transcript.words {
+                    word.start -= offset;
+                    word.end -= offset;
+                }
+                let matched = wake::WakeMatch {
+                    end: (matched.end - offset).max(0.0),
+                    ..matched
+                };
+                utterance.followup_turn = false;
+                utterance.started_near_speak_end = false;
+                utterance.voice = VoiceWatch::default();
+                self.notes.push_back(Note::Ignored {
+                    why: "the wake phrase came after it",
+                    heard: "background sound in an open turn".into(),
+                });
+                self.events
+                    .push_back(ServerEvent::SpeechEnd { turn: self.turn });
+                let call = Call::Wake(self.settings.wake.clone(), matched);
+                self.answer_call(utterance, call, &transcript, false);
+                return;
+            }
+        }
+        self.utterance = Some(utterance);
     }
 
     fn partial(&mut self) {
@@ -1286,7 +1529,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             transcribe_chunked(&mut self.stt, &utterance.audio[..kept], &self.settings.recognition)
         {
             let words = word_list(&transcript);
-            if let Some(matched) = find_wake(&self.settings.wake, &words)
+            if let Some(Call::Wake(_, matched) | Call::Name(_, matched)) = self.addressed(&words)
                 && words.len() == matched.index + matched.count
             {
                 self.events.push_back(ServerEvent::Wake {
@@ -1383,6 +1626,29 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         self.utterance = Some(utterance);
     }
 
+    /// Finds Jimmy's name at the start of a follow-up, with or without the rest
+    /// of the wake phrase. The words belong to the call, not to the command.
+    fn addressed(&self, words: &[Word]) -> Option<Call> {
+        let call = find_call(
+            words,
+            Listening {
+                wake_phrase: &self.settings.wake,
+                spoken: &self.recent_spoken_text,
+                talking: false,
+                echoes: true,
+                name_wakes: true,
+            },
+        )?;
+        let early = match &call {
+            Call::Wake(_, matched) => matched.index <= 1,
+            Call::Name(_, matched) => words[..matched.index]
+                .iter()
+                .all(|word| is_filler(&normalized(&word.text))),
+            Call::Stop(_) => false,
+        };
+        early.then_some(call)
+    }
+
     fn finish_speech(&mut self, endpoint: bool) {
         self.chunk_heard = false;
         let Some(mut utterance) = self.utterance.take() else {
@@ -1391,44 +1657,58 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         if utterance.wake_required {
             return;
         }
-        let mut wake = utterance.wake_match.is_some();
-        let mut followup_wake_confidence = None;
-        let trim = if wake {
+        let trim = if utterance.wake_match.is_some() {
             utterance.silence.saturating_sub(samples(100))
         } else {
             0
         };
         let kept = utterance.audio.len().saturating_sub(trim);
-        let result = transcribe_chunked(&mut self.stt, &utterance.audio[..kept], &self.settings.recognition)
-            .map(|transcript| {
-                let mut words = utterance.command_words(&transcript);
-                if !wake
-                    && utterance.followup_turn
-                    && !self.ptt
-                    && let Some(matched) = find_wake(&self.settings.wake, &words)
-                    && matched.index <= 1
-                {
-                    utterance.wake_match = Some((self.settings.wake.clone(), matched.end));
-                    words.drain(..matched.index + matched.count);
-                    wake = true;
-                    followup_wake_confidence = Some(matched.confidence);
+        let speaker = match &mut self.voice {
+            Some(voice) => voice.identify(&utterance.audio[..kept]),
+            None => Speaker::Unsure,
+        };
+        let mut late_call = None;
+        let result = transcribe_chunked(
+            &mut self.stt,
+            &utterance.audio[..kept],
+            &self.settings.recognition,
+        )
+        .map(|mut transcript| {
+            let mut words = utterance.command_words(&transcript);
+            if utterance.followup_turn
+                && utterance.wake_match.is_none()
+                && !self.ptt
+                && let Some((source, matched)) = match self.addressed(&words) {
+                    Some(Call::Wake(_, matched)) => Some((TurnSource::Wake, matched)),
+                    // A name alone does not make up for the wrong voice.
+                    Some(Call::Name(_, matched)) if !speaker.is_other() => {
+                        Some((TurnSource::Name, matched))
+                    }
+                    _ => None,
                 }
-                let mut transcript = transcript;
-                transcript.words = std::mem::take(&mut utterance.agreement).finish(words);
-                strip_trailing_stop_word(&mut transcript.words, &self.settings.stop_words);
-                transcript
-            });
+            {
+                utterance.wake_match = Some((self.settings.wake.clone(), matched.end));
+                utterance.source = source;
+                words.drain(..matched.index + matched.count);
+                late_call = Some(matched.confidence);
+            }
+            transcript.words = std::mem::take(&mut utterance.agreement).finish(words);
+            strip_trailing_stop_word(&mut transcript.words, &self.settings.stop_words);
+            transcript
+        });
+        let wake = utterance.wake_match.is_some();
         let bare_wake = wake
             && endpoint
             && result
                 .as_ref()
                 .is_ok_and(|transcript| transcript.words.is_empty());
         let wake_reply = bare_wake
+            && !utterance.quiet_call
             && self.settings.wake_reply
             && self.tts.available()
             && !self.is_speaking()
             && self.chunker.buffered() == 0;
-        if let Some(confidence) = followup_wake_confidence {
+        if let Some(confidence) = late_call {
             self.events.push_back(ServerEvent::Wake {
                 turn: self.turn,
                 phrase: self.settings.wake.clone(),
@@ -1452,81 +1732,118 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         }
         self.events
             .push_back(ServerEvent::SpeechEnd { turn: self.turn });
-        match result {
+        let mut transcript = match result {
             Ok(_) if wake_reply => {
                 let reply = WAKE_REPLIES[self.next_wake_reply];
                 self.next_wake_reply = (self.next_wake_reply + 1) % WAKE_REPLIES.len();
                 self.enqueue_speech(reply.into());
                 self.flush = true;
+                return;
             }
-            Ok(mut transcript) => {
-                // Bluetooth A2DP speakers can emit up to ~1.5 s of buffered audio
-                // tail right after `SpeakEnd(Done)`. If a follow-up utterance
-                // started within 2.2 s of playback ending:
-                // 1) If the entire utterance (up to 16 words) matches the just-
-                //    spoken TTS reply (e.g. "Uh we'll make it feel way more alive"),
-                //    drop it as tail echo and restore the follow-up window.
-                // 2) Otherwise, if it BEGINS with a 3+ word echoed suffix of
-                //    Jimmy's reply (e.g. "and proposed how to represent it. Yeah..."),
-                //    strip ONLY the echoed prefix so none of Ryan's words are lost!
-                if !self.ptt
-                    && utterance.started_near_speak_end
-                    && !self.recent_spoken_text.is_empty()
-                    && !transcript.words.is_empty()
-                {
-                    // 1. Strip any echoed Bluetooth tail glued to the start of
-                    //    real user speech FIRST so we never drop Ryan's words!
-                    strip_leading_echo_prefix(&mut transcript.words, &self.recent_spoken_text);
-                    // 2. If what remains is itself a pure Bluetooth post-TTS tail
-                    //    (short <=4 words at >=35%, or longer 5..=16 words at >=60%),
-                    //    drop it and restore the follow-up window.
-                    let norm_tail: Vec<String> = transcript
-                        .words
-                        .iter()
-                        .map(|w| normalized(&w.text))
-                        .filter(|w| !w.is_empty())
-                        .collect();
-                    let is_pure_tail = if norm_tail.len() <= 4 {
-                        is_echo_of_spoken(&norm_tail, &self.recent_spoken_text)
-                    } else if norm_tail.len() <= 16 {
-                        echo_overlap_percent(&norm_tail, &self.recent_spoken_text) >= 60
-                    } else {
-                        false
-                    };
-                    if is_pure_tail {
-                        transcript.words.clear();
-                    }
-                }
-                if self.recent_spoken_remaining == 0 {
-                    self.recent_spoken_text.clear();
-                }
-                transcript.text = words_text(&transcript.words);
-                if transcript.words.is_empty() && utterance.followup_remaining > 0 {
-                    // Brief speaker reverb or background click inside the follow-up
-                    // window transcribed empty — restore the remaining window so the
-                    // user can still answer without repeating the wake phrase.
-                    self.followup = utterance
-                        .followup_remaining
-                        .saturating_sub(utterance.elapsed);
-                }
-                if !transcript.words.is_empty() && utterance.peak_rms >= 250.0 {
-                    let level = utterance.active_rms().clamp(250.0, 4_500.0);
-                    self.speaker_level = Some(match self.speaker_level {
-                        Some(prev) => prev * 0.5 + level * 0.5,
-                        None => level,
-                    });
-                }
-                if self.settings.retain_audio && !transcript.words.is_empty() {
-                    let mut audio = utterance.audio;
-                    audio.truncate(kept);
-                    self.last_audio = Some((self.turn, audio));
-                }
-                self.events.push_back(ServerEvent::Final {
-                    turn: self.turn,
-                    transcript,
+            Ok(transcript) => transcript,
+            Err(error) => {
+                self.error("stt", error);
+                return;
+            }
+        };
+        if utterance.source == TurnSource::FollowUp
+            && utterance.followup_turn
+            && !transcript.words.is_empty()
+        {
+            self.drop_stray_words(&utterance, &mut transcript, speaker);
+        }
+        if self.recent_spoken_remaining == 0 {
+            self.recent_spoken_text.clear();
+        }
+        transcript.text = words_text(&transcript.words);
+        if transcript.words.is_empty() {
+            if utterance.quiet_call {
+                // The user stopped Jimmy by name and has not said why yet.
+                self.followup = samples(self.settings.followup_ms);
+            } else if utterance.followup_remaining > 0 {
+                // Brief speaker reverb or background sound inside the follow-up
+                // window — restore the remaining window so the user can still
+                // answer without repeating the wake phrase.
+                self.followup = utterance
+                    .followup_remaining
+                    .saturating_sub(utterance.elapsed);
+            }
+        } else {
+            if utterance.peak_rms >= 250.0 {
+                let level = utterance.active_rms().clamp(250.0, 4_500.0);
+                self.speaker_level = Some(match self.speaker_level {
+                    Some(prev) => prev * 0.5 + level * 0.5,
+                    None => level,
                 });
             }
-            Err(error) => self.error("stt", error),
+            let info = TurnInfo {
+                turn: self.turn,
+                source: utterance.source,
+                speaker,
+                capped: !endpoint && !self.ptt && utterance.source != TurnSource::PushToTalk,
+            };
+            if info.deliberate()
+                && info.source != TurnSource::FollowUp
+                && let Some(voice) = &mut self.voice
+            {
+                voice.learn(&utterance.audio[..kept]);
+            }
+            self.last_turn = Some(info);
+            if self.settings.retain_audio {
+                let mut audio = utterance.audio;
+                audio.truncate(kept);
+                self.last_audio = Some((self.turn, audio));
+            }
+        }
+        self.events.push_back(ServerEvent::Final {
+            turn: self.turn,
+            transcript,
+        });
+    }
+
+    /// Removes what the user did not say from an answer given without a wake
+    /// phrase: other voices, and the end of Jimmy's own reply.
+    fn drop_stray_words(
+        &mut self,
+        utterance: &Utterance,
+        transcript: &mut Transcript,
+        speaker: Speaker,
+    ) {
+        if speaker.is_other() {
+            self.notes.push_back(Note::Ignored {
+                why: "not your voice",
+                heard: excerpt(transcript),
+            });
+            transcript.words.clear();
+            return;
+        }
+        // Bluetooth speakers can go on for a second or more after `speak.end`.
+        if !utterance.started_near_speak_end || self.recent_spoken_text.is_empty() {
+            return;
+        }
+        // Strip the end of the reply off the front of what the user said. If
+        // the rest is still only the reply, there was nothing else.
+        strip_leading_echo_prefix(&mut transcript.words, &self.recent_spoken_text);
+        if speaker.is_user() {
+            return;
+        }
+        let rest: Vec<String> = transcript
+            .words
+            .iter()
+            .map(|word| normalized(&word.text))
+            .filter(|word| !word.is_empty())
+            .collect();
+        let echo = match rest.len() {
+            0..=4 => is_echo_of_spoken(&rest, &self.recent_spoken_text),
+            5..=16 => echo_overlap_percent(&rest, &self.recent_spoken_text) >= 60,
+            _ => false,
+        };
+        if echo {
+            self.notes.push_back(Note::Ignored {
+                why: "sounded like Jimmy's own speech",
+                heard: excerpt(transcript),
+            });
+            transcript.words.clear();
         }
     }
 
@@ -1541,6 +1858,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
 
     fn enqueue_speech(&mut self, text: String) {
         self.followup = 0;
+        self.name_window = 0;
         if !self.spoken_text.is_empty() {
             self.spoken_text.push(' ');
         }
@@ -1585,9 +1903,9 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         self.reserved_turn = true;
         self.ptt = false;
         self.followup = 0;
+        self.name_window = 0;
         self.pre_roll.clear();
         self.frame.clear();
-        self.deferred_finals.clear();
         self.chunk_heard = false;
     }
 
@@ -1618,64 +1936,42 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             reason,
         });
         self.speaking = false;
-        if reason == EndReason::Done {
+        let announced = std::mem::take(&mut self.announcing);
+        if reason != EndReason::Done {
+            return;
+        }
+        if announced {
+            self.name_window = samples(self.settings.name_window_ms);
+        } else {
             self.followup = samples(self.settings.followup_ms);
-            if !self.settings.echo_cancelled {
-                // Clear any stale speaker-echo wake attempt or suppression from
-                // hearing our own TTS reply, and apply the post-speak echo guard
-                // (e.g. for Bluetooth A2DP tail) so Jimmy never hears himself.
-                self.wait_silence = None;
-                let _ = self
-                    .utterance
-                    .take_if(|utterance| utterance.wake_required);
-                self.pre_roll.clear();
-                self.echo_guard = samples(self.settings.post_speak_guard_ms);
-            } else {
-                // If the user finished a short non-interrupting utterance right
-                // before TTS ended (not yet past 900ms silence), harvest it now
-                // so brief answers like "yes" or "option two" are queued cleanly.
-                if let Some(utterance) = self
-                    .utterance
-                    .as_ref()
-                    .filter(|u| u.wake_required && u.silence >= samples(250) && u.elapsed >= samples(250))
-                    && let Ok(mut transcript) =
-                        self.stt.transcribe(&utterance.audio, &self.settings.recognition)
-                {
-                    filter_hallucination(&utterance.audio, &mut transcript);
-                    if let Some(deferred) = extract_deferred_short_utterance(
-                        &transcript,
-                        &prev_spoken,
-                        utterance,
-                        self.speaker_level,
-                    ) {
-                        let audio = self.settings.retain_audio.then(|| {
-                            let trim = utterance.silence.saturating_sub(samples(100));
-                            let kept = utterance.audio.len().saturating_sub(trim);
-                            utterance.audio[..kept].to_vec()
-                        });
-                        if self.deferred_finals.len() < 4 {
-                            self.deferred_finals.push_back((deferred, audio));
-                        }
-                        self.utterance = None;
-                    }
-                }
-                // Under active AEC, drop any stale wait_silence or wake attempt
-                // while keeping a 200 ms pre-roll lead-in in case the user began
-                // speaking right as the reply finished.
-                self.listen_afresh();
-                // Deliver any queued short utterances spoken while Jimmy was talking.
-                while let Some((transcript, audio)) = self.deferred_finals.pop_front() {
-                    self.open = false;
-                    self.open_turn();
-                    if let Some(pcm) = audio {
-                        self.last_audio = Some((self.turn, pcm));
-                    }
-                    self.events.push_back(ServerEvent::Final {
-                        turn: self.turn,
-                        transcript,
-                    });
-                }
-            }
+        }
+        if !self.settings.echo_cancelled {
+            // Clear any stale speaker-echo wake attempt or suppression from
+            // hearing our own TTS reply, and apply the post-speak echo guard
+            // (e.g. for Bluetooth A2DP tail) so Jimmy never hears himself.
+            self.wait_silence = None;
+            let _ = self
+                .utterance
+                .take_if(|utterance| utterance.wake_required);
+            self.pre_roll.clear();
+            self.echo_guard = samples(self.settings.post_speak_guard_ms);
+        } else if announced {
+            // Whoever is calling Jimmy right now still has to say its name.
+            self.wait_silence = None;
+        } else if let Some(utterance) = self.utterance.take_if(|utterance| {
+            utterance.wake_required
+                && utterance.silence < samples(400)
+                && !(utterance.raw_peak_rms > 0.0 && utterance.raw_peak_rms < 180.0)
+        }) {
+            // The user began to answer before the reply was over. What they
+            // have said so far leads into the follow-up.
+            let lead = utterance.audio.len().saturating_sub(WAKE_ROLLING_MAX);
+            self.pre_roll.clear();
+            self.pre_roll.extend(&utterance.audio[lead..]);
+            self.carry = samples(600);
+            self.wait_silence = None;
+        } else {
+            self.listen_afresh();
         }
     }
 
@@ -1683,7 +1979,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         self.error("tts", error);
         self.end_speak(EndReason::Error);
         self.clear_speech();
-        self.open = self.utterance.is_some() || self.ptt;
+        self.open = self.is_turn_open();
     }
 
     fn clear_speech(&mut self) {
@@ -1695,6 +1991,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         self.queued_text = 0;
         self.chunker = Chunker::default();
         self.flush = false;
+        self.announcing = false;
     }
 
     fn error(&mut self, code: &str, message: impl Into<String>) {
@@ -1805,863 +2102,3 @@ fn normalized(word: &str) -> String {
         .collect()
 }
 
-struct WakeMatch {
-    index: usize,
-    count: usize,
-    end: f32,
-    confidence: f32,
-}
-
-/// Finds the first occurrence of the wake phrase. Speech just before it, such
-/// as "um" or an unanswered sentence, must not hide it.
-fn find_wake(phrase: &str, words: &[Word]) -> Option<WakeMatch> {
-    let wanted: Vec<_> = phrase
-        .split_whitespace()
-        .map(normalized)
-        .filter(|word| !word.is_empty())
-        .collect();
-    if wanted.is_empty() {
-        return None;
-    }
-    let multi = wanted.len() >= 2;
-    let window_match = words
-        .windows(wanted.len())
-        .enumerate()
-        .find_map(|(index, heard)| {
-            let mut probability = 1.0f32;
-            for (pos, (target, word)) in wanted.iter().zip(heard).enumerate() {
-                let spoken = normalized(&word.text);
-                let alias = if multi && pos == 0 && target == "hey" {
-                    matches!(
-                        spoken.as_str(),
-                        "hey" | "hay" | "hi" | "eh" | "ok" | "okay" | "yo"
-                    )
-                } else if multi && target == "jimmy" {
-                    matches!(
-                        spoken.as_str(),
-                        "jimmy" | "jimmie" | "jimmi" | "jim" | "gimme" | "gimmy" | "jamie"
-                    )
-                } else {
-                    matches!(
-                        (target.as_str(), spoken.as_str()),
-                        ("hey", "hay") | ("jimmy", "jimmie")
-                    )
-                };
-                if target != &spoken && !alias {
-                    return None;
-                }
-                probability = probability.min(word.probability);
-            }
-            Some(WakeMatch {
-                index,
-                count: wanted.len(),
-                end: heard.last()?.end.max(0.0),
-                confidence: probability,
-            })
-        });
-    if window_match.is_some() {
-        return window_match;
-    }
-    if multi {
-        // Handle fused single-token STT outputs like "heyjimmy" / "heyanna".
-        let fused = wanted.concat();
-        return words.iter().enumerate().find_map(|(index, word)| {
-            let spoken = normalized(&word.text);
-            let fused_match = spoken == fused
-                || (wanted[0] == "hey"
-                    && wanted.len() == 2
-                    && wanted[1] == "jimmy"
-                    && matches!(spoken.as_str(), "heyjimmy" | "heyjimmie" | "hijimmy"));
-            fused_match.then(|| WakeMatch {
-                index,
-                count: 1,
-                end: word.end.max(0.0),
-                confidence: word.probability,
-            })
-        });
-    }
-    None
-}
-
-/// Matches `<assistant_name> repeat` (e.g. `"Jimmy repeat"`, `"Anna repeat"`)
-/// directly against the trailing assistant name extracted from `wake_phrase`,
-/// so users can trigger an instant local repeat without needing `"Hey"` while
-/// keeping bare assistant names from false-waking during normal conversation.
-fn find_name_repeat_wake(phrase: &str, words: &[Word]) -> Option<(String, WakeMatch)> {
-    let wake_words: Vec<_> = phrase
-        .split_whitespace()
-        .map(normalized)
-        .filter(|w| !w.is_empty())
-        .collect();
-    if wake_words.len() < 2 {
-        return None;
-    }
-    let name = wake_words.last()?.as_str();
-    words.windows(2).enumerate().find_map(|(index, pair)| {
-        let first = normalized(&pair[0].text);
-        let second = normalized(&pair[1].text);
-        let name_matches = first == name || (name == "jimmy" && first == "jimmie");
-        if !name_matches || second != "repeat" {
-            return None;
-        }
-        Some((
-            name.to_owned(),
-            WakeMatch {
-                index,
-                count: 1,
-                end: pair[0].end.max(0.0),
-                confidence: pair[0].probability.min(pair[1].probability),
-            },
-        ))
-    })
-}
-
-/// Returns `true` when `words` is a crisp standalone repeat shortcut (such as
-/// `"repeat"`, `"repeat that"`, `"anna repeat"`, `"jimmy repeat that"`), so it
-/// finalizes quickly after a brief pause instead of waiting out a long endpoint.
-fn is_quick_repeat_command(words: &[Word], wake_phrase: &str) -> bool {
-    let mut norm: Vec<String> = words
-        .iter()
-        .map(|w| normalized(&w.text))
-        .filter(|w| !w.is_empty())
-        .collect();
-    let wake_name = wake_phrase
-        .split_whitespace()
-        .map(normalized)
-        .rfind(|w| !w.is_empty());
-    if let (Some(first), Some(name)) = (norm.first(), wake_name.as_deref())
-        && (first == name || (name == "jimmy" && first == "jimmie"))
-        && norm.len() > 1
-    {
-        norm.remove(0);
-    }
-    matches!(
-        norm.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
-        ["repeat"] | ["repeat", "that"]
-    )
-}
-
-fn is_non_interrupting_backchannel(joined: &str) -> bool {
-    matches!(
-        joined,
-        "okay"
-            | "ok"
-            | "alright"
-            | "all right"
-            | "cool"
-            | "nice"
-            | "neat"
-            | "awesome"
-            | "sweet"
-            | "interesting"
-            | "oh interesting"
-            | "thats cool"
-            | "that s cool"
-            | "huh thats cool"
-            | "huh that s cool"
-            | "oh thats cool"
-            | "oh that s cool"
-            | "oh cool"
-            | "oh nice"
-            | "oh okay"
-            | "oh ok"
-            | "thank you"
-            | "thanks"
-            | "thank you so much"
-            | "thanks a lot"
-            | "youre welcome"
-            | "you re welcome"
-            | "no problem"
-            | "got it"
-            | "sounds good"
-            | "all good"
-            | "makes sense"
-            | "that makes sense"
-            | "good to know"
-            | "i see"
-            | "oh i see"
-            | "fair enough"
-            | "right"
-            | "yeah"
-            | "yep"
-            | "yup"
-            | "sure"
-            | "uh huh"
-            | "mm hmm"
-            | "excellent"
-            | "perfect"
-            | "great"
-            | "wonderful"
-            | "wow"
-            | "whoa"
-            | "huh"
-            | "yes"
-            | "no"
-            | "true"
-            | "word"
-    )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum BargeInVerdict {
-    None,
-    /// Clear explicit stop/pause command or strong >=5-word foreground speech:
-    /// cut off TTS right now (with optional pre-interrupt trim offset in seconds).
-    Immediate(Option<f32>),
-    /// 3-4 non-echo words with solid confidence: require 2 consecutive passes
-    /// (~600 ms) so single-pass distorted Bluetooth echo glitches never self-cut
-    /// while sustained user interruptions capture 100% of opening words.
-    ConfirmMultiWord,
-}
-
-/// Evaluates whether `words` heard while Jimmy is actively playing TTS under
-/// AEC should cut off Jimmy's speech.
-///
-/// Strict anti-ambient / anti-echo / anti-backchannel policy:
-/// - Ambient noises, faint room audio, residual Bluetooth/speaker echo, and
-///   short reactions/backchannels ("okay", "huh, that's cool", "yes", "nice")
-///   NEVER cut off TTS. (Genuine short utterances are instead queued by
-///   `extract_deferred_short_utterance` for delivery after TTS finishes.)
-/// - Interrupts TTS IMMEDIATELY on:
-///   1. Explicit dedicated stop/pause phrases ("stop", "hold on", "wait a second",
-///      "wait a minute", "hang on", "pause", "cancel", "shut up", or
-///      "<assistant_name> stop/pause/hold/wait"), OR
-///   2. Strong multi-word speech (>= 5 real non-filler, non-backchannel, non-echo
-///      foreground words with high confidence).
-/// - Requires 2-pass confirmation on 3-4 word non-explicit bursts so distorted
-///   1-pass speaker echo never cuts Jimmy off.
-fn classify_barge_in(
-    words: &[Word],
-    spoken_text: &str,
-    wake_phrase: &str,
-    raw_peak_rms: f32,
-    leveled_peak_rms: f32,
-    speaker_level: Option<f32>,
-) -> BargeInVerdict {
-    // Reject faint raw residual speaker echo / room clicks BEFORE AGC gain.
-    if raw_peak_rms > 0.0 && raw_peak_rms < 180.0 {
-        return BargeInVerdict::None;
-    }
-    if leveled_peak_rms > 0.0 && leveled_peak_rms < 320.0 {
-        return BargeInVerdict::None;
-    }
-    let mut heard: Vec<(String, f32, f32)> = Vec::new();
-    for w in words {
-        let norm = normalized(&w.text);
-        if norm.is_empty()
-            || matches!(
-                norm.as_str(),
-                "um" | "umm" | "uh" | "uhh" | "hmm" | "hm" | "er" | "ah" | "mm" | "mhm" | "oh"
-            )
-        {
-            continue;
-        }
-        heard.push((norm, w.start.max(0.0), w.probability));
-    }
-    if heard.is_empty() {
-        return BargeInVerdict::None;
-    }
-    let probs: Vec<f32> = heard.iter().map(|(_, _, p)| *p).filter(|&p| p > 0.0).collect();
-    let avg_prob = if probs.is_empty() {
-        1.0
-    } else {
-        probs.iter().sum::<f32>() / probs.len() as f32
-    };
-    if avg_prob < 0.45 {
-        return BargeInVerdict::None;
-    }
-    let norm_words: Vec<String> = heard.iter().map(|(w, _, _)| w.clone()).collect();
-    let joined = norm_words.join(" ");
-    if is_non_interrupting_backchannel(&joined) {
-        return BargeInVerdict::None;
-    }
-    // Reject quiet distant TV chatter far below the foreground speaker's level.
-    if let Some(level) = speaker_level
-        && leveled_peak_rms > 0.0
-        && leveled_peak_rms < level * 0.28
-    {
-        return BargeInVerdict::None;
-    }
-
-    let wake_name = wake_phrase
-        .split_whitespace()
-        .map(normalized)
-        .rfind(|w| !w.is_empty());
-
-    // 1. Check whether the utterance BEGINS with a crisp explicit stop/pause
-    //    command that is NOT part of Jimmy's own spoken text (e.g. "Hold on,
-    //    tell session 80 to also run clippy" while Jimmy is talking about #80).
-    if let Some((first_w, _, _)) = heard.first() {
-        let second_w = heard.get(1).map(|(nw, _, _)| nw.as_str());
-        if let Some(stop_tokens) = explicit_stop_tokens(first_w, second_w, wake_name.as_deref())
-            && !spoken_contains_sequence(spoken_text, &stop_tokens)
-        {
-            return BargeInVerdict::Immediate(None);
-        }
-    }
-
-    // 2. Reject speaker/Bluetooth echo of Jimmy's own TTS reply (handles digits
-    //    like "80" <-> "eighty", compounds like "real-time" <-> "real time",
-    //    contractions, content-word overlap, and 1-edit acoustic garbling).
-    if is_echo_of_spoken(&norm_words, spoken_text) {
-        return BargeInVerdict::None;
-    }
-
-    // 3. Explicit dedicated stop / pause commands anywhere in a non-echo burst
-    //    (e.g. after brief room audio before the user says "hold on").
-    for (idx, (w, start_secs, _)) in heard.iter().enumerate() {
-        let next = heard.get(idx + 1).map(|(nw, _, _)| nw.as_str());
-        if let Some(stop_tokens) = explicit_stop_tokens(w, next, wake_name.as_deref())
-            && !spoken_contains_sequence(spoken_text, &stop_tokens)
-        {
-            let trim = (idx > 0 && *start_secs > 0.6).then_some(*start_secs);
-            return BargeInVerdict::Immediate(trim);
-        }
-    }
-
-    // 4. Real multi-word user speech during active TTS: require stronger STT
-    //    confidence (>= 0.62) so distorted speaker residual doesn't cut Jimmy off.
-    if avg_prob < 0.62 {
-        return BargeInVerdict::None;
-    }
-    if norm_words.len() >= 5 {
-        return BargeInVerdict::Immediate(None);
-    }
-    if norm_words.len() >= 3 {
-        return BargeInVerdict::ConfirmMultiWord;
-    }
-    BargeInVerdict::None
-}
-
-fn explicit_stop_tokens<'a>(
-    w: &'a str,
-    next: Option<&'a str>,
-    wake_name: Option<&str>,
-) -> Option<Vec<&'a str>> {
-    if matches!(w, "stop" | "pause" | "cancel") {
-        return Some(vec![w]);
-    }
-    if matches!(
-        (w, next),
-        ("hold", Some("on" | "up"))
-            | ("hang", Some("on"))
-            | ("wait", Some("a" | "one" | "up" | "stop" | "hold" | "minute"))
-            | ("shut", Some("up"))
-            | ("excuse", Some("me"))
-            | ("never", Some("mind"))
-    ) {
-        return Some(vec![w, next.unwrap()]);
-    }
-    // Only treat "<assistant_name> <cmd>" as a stop phrase when `<cmd>` is an
-    // explicit stop/pause/repeat word — NEVER bare "<name> session ..." which
-    // appears verbatim in Jimmy's own proactive updates!
-    if wake_name.is_some_and(|n| w == n || (n == "jimmy" && w == "jimmie"))
-        && let Some(cmd @ ("stop" | "pause" | "wait" | "hold" | "hang" | "quiet" | "shut" | "cancel" | "repeat")) = next
-    {
-        return Some(vec![w, cmd]);
-    }
-    None
-}
-
-fn explicit_non_echo_wake(words: &[Word], wake_phrase: &str, spoken_text: &str) -> bool {
-    let wanted: Vec<String> = wake_phrase
-        .split_whitespace()
-        .map(normalized)
-        .filter(|w| !w.is_empty())
-        .collect();
-    if wanted.is_empty() {
-        return false;
-    }
-    let refs: Vec<&str> = wanted.iter().map(String::as_str).collect();
-    if spoken_contains_sequence(spoken_text, &refs) {
-        return false;
-    }
-    // Require exact wake words (not loose aliases) when overriding an echo match.
-    let norm: Vec<String> = words
-        .iter()
-        .map(|w| normalized(&w.text))
-        .filter(|w| !w.is_empty())
-        .collect();
-    norm.windows(wanted.len()).any(|win| win == wanted.as_slice())
-}
-
-fn combined_spoken_text(current: &str, recent: &str) -> String {
-    match (current.is_empty(), recent.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => current.to_owned(),
-        (true, false) => recent.to_owned(),
-        (false, false) => format!("{recent} {current}"),
-    }
-}
-
-/// Extracts a genuine short non-interrupting user utterance spoken while Jimmy
-/// was talking (e.g. "yes", "option two", "okay", "that's cool") so it can be
-/// queued for the operator right after TTS finishes without cutting off speech.
-fn extract_deferred_short_utterance(
-    transcript: &Transcript,
-    spoken_text: &str,
-    utterance: &Utterance,
-    speaker_level: Option<f32>,
-) -> Option<Transcript> {
-    if utterance.raw_peak_rms > 0.0 && utterance.raw_peak_rms < 180.0 {
-        return None;
-    }
-    if utterance.peak_rms > 0.0 && utterance.peak_rms < 320.0 {
-        return None;
-    }
-    if let Some(level) = speaker_level
-        && utterance.peak_rms > 0.0
-        && utterance.peak_rms < level * 0.28
-    {
-        return None;
-    }
-    let words = word_list(transcript);
-    let norm_words: Vec<String> = words
-        .iter()
-        .map(|w| normalized(&w.text))
-        .filter(|w| {
-            !w.is_empty()
-                && !matches!(
-                    w.as_str(),
-                    "um" | "umm" | "uh" | "uhh" | "hmm" | "hm" | "er" | "ah" | "mm" | "mhm"
-                )
-        })
-        .collect();
-    if norm_words.is_empty() {
-        return None;
-    }
-    let probs: Vec<f32> = words
-        .iter()
-        .map(|w| w.probability)
-        .filter(|&p| p > 0.0)
-        .collect();
-    if !probs.is_empty() {
-        let avg_prob = probs.iter().sum::<f32>() / probs.len() as f32;
-        if avg_prob < 0.50 {
-            return None;
-        }
-    }
-    if is_echo_of_spoken(&norm_words, spoken_text) {
-        return None;
-    }
-    let mut clean = transcript.clone();
-    clean.text = words_text(&words);
-    clean.words = words;
-    (!clean.text.is_empty()).then_some(clean)
-}
-
-fn spoken_contains_sequence(spoken_text: &str, seq: &[&str]) -> bool {
-    if seq.is_empty() || spoken_text.is_empty() {
-        return false;
-    }
-    let tokens: Vec<String> = spoken_text
-        .split(|c: char| !c.is_alphanumeric())
-        .map(normalized)
-        .filter(|w| !w.is_empty())
-        .collect();
-    tokens
-        .windows(seq.len())
-        .any(|win| win.iter().zip(seq).all(|(a, b)| a == b))
-}
-
-fn push_number_words(n: u32, out: &mut HashSet<String>) {
-    const ONES: &[&str] = &[
-        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
-        "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
-        "nineteen",
-    ];
-    const TENS: &[&str] = &[
-        "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
-    ];
-    if n < 20 {
-        out.insert(ONES[n as usize].to_owned());
-        if n == 0 {
-            out.insert("oh".to_owned());
-        }
-        return;
-    }
-    if n < 100 {
-        out.insert(TENS[(n / 10) as usize].to_owned());
-        if !n.is_multiple_of(10) {
-            out.insert(ONES[(n % 10) as usize].to_owned());
-        }
-        return;
-    }
-    if n < 1000 {
-        out.insert(ONES[(n / 100) as usize].to_owned());
-        out.insert("hundred".to_owned());
-        let rem = n % 100;
-        if rem > 0 {
-            push_number_words(rem, out);
-        }
-        return;
-    }
-    if n < 10_000 {
-        // Support both "two thousand twenty six" and "twenty twenty six" forms.
-        out.insert(ONES[(n / 1000) as usize].to_owned());
-        out.insert("thousand".to_owned());
-        let rem = n % 1000;
-        if rem > 0 {
-            push_number_words(rem, out);
-        }
-        let hi = n / 100;
-        let lo = n % 100;
-        if hi >= 10 {
-            push_number_words(hi, out);
-            if lo > 0 {
-                push_number_words(lo, out);
-            }
-        }
-    }
-}
-
-fn expand_spoken_tokens(spoken_text: &str) -> HashSet<String> {
-    let mut set = HashSet::new();
-    for raw in spoken_text.split_whitespace() {
-        let glued = normalized(raw);
-        if !glued.is_empty() {
-            set.insert(glued.clone());
-        }
-        if raw.contains('#') {
-            set.insert("number".to_owned());
-        }
-        if raw.contains('.') && raw.chars().any(|c| c.is_ascii_digit()) {
-            set.insert("point".to_owned());
-        }
-        if raw.contains('%') {
-            set.insert("percent".to_owned());
-        }
-        // Split hyphenated/dotted/slashed tokens ("real-time" -> "real", "time";
-        // "v0.2.1" -> "v", "0", "2", "1") and expand embedded numbers to words.
-        for sub in raw.split(|c: char| !c.is_alphanumeric()) {
-            let s = normalized(sub);
-            if s.is_empty() {
-                continue;
-            }
-            set.insert(s.clone());
-            // Split alpha/digit runs like "v0" or "3d" into "v" + "0" / "3" + "d".
-            let mut cur = String::new();
-            let mut cur_digit = None;
-            for ch in s.chars() {
-                let d = ch.is_ascii_digit();
-                if cur_digit.is_some_and(|prev| prev != d) && !cur.is_empty() {
-                    if let Ok(num) = cur.parse::<u32>() {
-                        push_number_words(num, &mut set);
-                    }
-                    set.insert(std::mem::take(&mut cur));
-                }
-                cur.push(ch);
-                cur_digit = Some(d);
-            }
-            if !cur.is_empty() {
-                if let Ok(num) = cur.parse::<u32>() {
-                    push_number_words(num, &mut set);
-                }
-                set.insert(cur);
-            }
-        }
-        // Expand common contractions so TTS "it's" matches STT "it is" / "its".
-        match glued.as_str() {
-            "its" => {
-                set.insert("it".into());
-                set.insert("is".into());
-            }
-            "dont" => {
-                set.insert("do".into());
-                set.insert("not".into());
-            }
-            "doesnt" => {
-                set.insert("does".into());
-                set.insert("not".into());
-            }
-            "didnt" => {
-                set.insert("did".into());
-                set.insert("not".into());
-            }
-            "cant" => {
-                set.insert("can".into());
-                set.insert("not".into());
-            }
-            "wont" => {
-                set.insert("will".into());
-                set.insert("not".into());
-            }
-            "youre" => {
-                set.insert("you".into());
-                set.insert("are".into());
-            }
-            "thats" => {
-                set.insert("that".into());
-                set.insert("is".into());
-            }
-            "whats" => {
-                set.insert("what".into());
-                set.insert("is".into());
-            }
-            "ill" => {
-                set.insert("i".into());
-                set.insert("will".into());
-            }
-            "ive" => {
-                set.insert("i".into());
-                set.insert("have".into());
-            }
-            "im" => {
-                set.insert("i".into());
-                set.insert("am".into());
-            }
-            _ => {}
-        }
-    }
-    set
-}
-
-fn within_one_edit(a: &str, b: &str) -> bool {
-    if !a.is_ascii() || !b.is_ascii() {
-        return false;
-    }
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len().abs_diff(bb.len()) > 1 {
-        return false;
-    }
-    let (mut i, mut j, mut edits) = (0, 0, 0);
-    while i < ab.len() && j < bb.len() {
-        if ab[i] == bb[j] {
-            i += 1;
-            j += 1;
-        } else {
-            edits += 1;
-            if edits > 1 {
-                return false;
-            }
-            if ab.len() > bb.len() {
-                i += 1;
-            } else if bb.len() > ab.len() {
-                j += 1;
-            } else {
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    true
-}
-
-fn word_matches_spoken(word: &str, spoken_set: &HashSet<String>) -> bool {
-    if spoken_set.contains(word) {
-        return true;
-    }
-    // Symmetric contraction matching: heard "it's" matches spoken "it", etc.
-    let contracted_root = match word {
-        "its" => Some("it"),
-        "thats" => Some("that"),
-        "whats" => Some("what"),
-        "dont" => Some("do"),
-        "doesnt" => Some("does"),
-        "didnt" => Some("did"),
-        "cant" => Some("can"),
-        "wont" => Some("will"),
-        "youre" => Some("you"),
-        "ill" | "ive" | "im" => Some("i"),
-        _ => None,
-    };
-    if contracted_root.is_some_and(|root| spoken_set.contains(root)) {
-        return true;
-    }
-    // Expand digits in heard word too (e.g. STT emitted "80" vs spoken "eighty").
-    if let Ok(num) = word.parse::<u32>() {
-        let mut expanded = HashSet::new();
-        push_number_words(num, &mut expanded);
-        if expanded.iter().any(|w| spoken_set.contains(w)) {
-            return true;
-        }
-    }
-    let w_chars = word.chars().count();
-    if w_chars >= 3 {
-        for s in spoken_set {
-            let s_chars = s.chars().count();
-            if s_chars >= 4
-                && (within_one_edit(word, s)
-                    || (w_chars >= 4
-                        && (w_chars >= 5 || s_chars >= 5)
-                        && word.chars().take(4).eq(s.chars().take(4))))
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn is_echo_stopword(w: &str) -> bool {
-    matches!(
-        w,
-        "a" | "an"
-            | "the"
-            | "is"
-            | "are"
-            | "was"
-            | "were"
-            | "it"
-            | "its"
-            | "this"
-            | "that"
-            | "to"
-            | "of"
-            | "in"
-            | "on"
-            | "at"
-            | "for"
-            | "and"
-            | "or"
-            | "uh"
-            | "um"
-            | "oh"
-    )
-}
-
-fn echo_overlap_percent(heard: &[String], spoken_text: &str) -> usize {
-    if heard.is_empty() || spoken_text.is_empty() {
-        return 0;
-    }
-    let spoken_set = expand_spoken_tokens(spoken_text);
-    if spoken_set.is_empty() {
-        return 0;
-    }
-    let overlap = heard
-        .iter()
-        .filter(|w| word_matches_spoken(w, &spoken_set))
-        .count();
-    (overlap * 100) / heard.len()
-}
-
-fn is_echo_of_spoken(heard: &[String], spoken_text: &str) -> bool {
-    if heard.is_empty() || spoken_text.is_empty() {
-        return false;
-    }
-    let spoken_set = expand_spoken_tokens(spoken_text);
-    if spoken_set.is_empty() {
-        return false;
-    }
-    let overlap = heard
-        .iter()
-        .filter(|w| word_matches_spoken(w, &spoken_set))
-        .count();
-    if overlap * 100 >= heard.len() * 35 || (heard.len() <= 4 && overlap >= 2) {
-        return true;
-    }
-    // Also check content words (ignoring filler/function stopwords like "this is")
-    // so short garbled speaker bleeds like "this is one thing" vs "phases one through"
-    // are caught without false-rejecting real multi-word user interruptions.
-    let content: Vec<&String> = heard.iter().filter(|w| !is_echo_stopword(w)).collect();
-    if content.len() >= 2 && content.len() <= 5 {
-        let content_matches = content
-            .iter()
-            .filter(|w| word_matches_spoken(w, &spoken_set))
-            .count();
-        if content_matches * 100 >= content.len() * 50 {
-            return true;
-        }
-    }
-    false
-}
-
-/// Strips a leading Bluetooth post-TTS echo prefix (3..=10 words at the very
-/// start of a follow-up utterance that align in order with the trailing words
-/// of Jimmy's just-finished reply, e.g. `"and proposed how to represent it. Yeah..."`)
-/// while preserving 100% of the user's real follow-up words immediately after.
-fn strip_leading_echo_prefix(words: &mut Vec<Word>, recent_spoken_text: &str) {
-    if words.len() < 5 || recent_spoken_text.is_empty() {
-        return;
-    }
-    let spoken_tail: Vec<String> = recent_spoken_text
-        .split(|c: char| !c.is_alphanumeric())
-        .map(normalized)
-        .filter(|w| !w.is_empty())
-        .collect();
-    if spoken_tail.len() < 3 {
-        return;
-    }
-    // Focus on the final 14 ordered words of Jimmy's just-finished reply.
-    let tail_start = spoken_tail.len().saturating_sub(14);
-    let tail = &spoken_tail[tail_start..];
-    let tail_set: HashSet<String> = tail.iter().cloned().collect();
-    let max_prefix = words.len().saturating_sub(2).min(10);
-
-    // Walk forward word-by-word from the start of the utterance, advancing a
-    // monotonic cursor along `tail`. Stops immediately when user speech begins
-    // (never eating across non-echo words like "Yeah,").
-    let mut best_cut = 0usize;
-    let mut matched = 0usize;
-    let mut misses = 0usize;
-    let mut tail_cursor = 0usize;
-    for (idx, word) in words.iter().take(max_prefix).enumerate() {
-        let w = normalized(&word.text);
-        if w.is_empty() {
-            continue;
-        }
-        // Search forward from `tail_cursor` (up to 4 tokens ahead) for an ordered match.
-        let search_end = if matched == 0 {
-            tail.len()
-        } else {
-            (tail_cursor + 4).min(tail.len())
-        };
-        let found = (tail_cursor..search_end).find(|&ti| {
-            let s = &tail[ti];
-            w == *s
-                || (w.chars().count() >= 4
-                    && s.chars().count() >= 4
-                    && (within_one_edit(&w, s)
-                        || ((w.chars().count() >= 5 || s.chars().count() >= 5)
-                            && w.chars().take(4).eq(s.chars().take(4)))))
-        });
-        if let Some(ti) = found {
-            matched += 1;
-            tail_cursor = ti + 1;
-            if matched >= 3 && (matched * 100) >= (idx + 1) * 75 {
-                best_cut = idx + 1;
-            }
-            if tail_cursor >= tail.len() {
-                break;
-            }
-        } else if matched == 0 && idx == 0 && matches!(w.as_str(), "uh" | "um" | "oh") {
-            // Allow a single leading filler before the echo tail begins.
-            misses += 1;
-        } else if matched > 0 && misses == 0 && word_matches_spoken(&w, &tail_set) {
-            misses += 1;
-        } else {
-            // Reached genuine new user speech — stop immediately!
-            break;
-        }
-    }
-    if best_cut >= 3 {
-        words.drain(..best_cut);
-    }
-}
-
-/// Strips a configured trailing stop phrase (e.g. `"over"`, `"send it"`) from `words`
-/// when at least one real command word precedes it. Returns `true` if a stop phrase
-/// was matched and removed.
-fn strip_trailing_stop_word(words: &mut Vec<Word>, stop_words: &[String]) -> bool {
-    for phrase in stop_words {
-        let wanted: Vec<_> = phrase
-            .split_whitespace()
-            .map(normalized)
-            .filter(|w| !w.is_empty())
-            .collect();
-        if wanted.is_empty() || words.len() <= wanted.len() {
-            continue;
-        }
-        let start = words.len() - wanted.len();
-        if words[start..]
-            .iter()
-            .zip(&wanted)
-            .all(|(word, target)| normalized(&word.text) == *target)
-        {
-            words.truncate(start);
-            return true;
-        }
-    }
-    false
-}
