@@ -260,6 +260,9 @@ pub(crate) enum Call {
         /// Where it starts, if other sound came first.
         from: Option<f32>,
         said: String,
+        /// Where the last word ends if nothing else was said, like "hold on a
+        /// second". People on television go on: "hold on, like I feel...".
+        alone_until: Option<f32>,
     },
 }
 
@@ -330,6 +333,8 @@ pub(crate) fn find_call(words: &[Word], listening: Listening) -> Option<Call> {
             return Some(Call::Stop {
                 from: (start > 0.3).then_some(start),
                 said: words[index..].iter().map(|word| word.text.trim()).collect::<Vec<_>>().join(" "),
+                alone_until: says_only_stop(&heard[index..], name.as_deref())
+                    .then(|| words[words.len() - 1].end),
             });
         }
         if let Some(name) = name.as_deref()
@@ -353,6 +358,22 @@ pub(crate) fn find_call(words: &[Word], listening: Listening) -> Option<Call> {
 
 /// Whether the word at `index` begins what a person said. Only fillers and
 /// Jimmy's own words may come before it, unless there was a clear pause.
+fn says_only_stop(heard: &[String], name: Option<&str>) -> bool {
+    let next = heard.get(1).map(String::as_str);
+    let count = heard.first().and_then(|first| stop_tokens(first, next, name)).map_or(0, |w| w.len());
+    heard[count..].iter().all(|word| {
+        word.is_empty()
+            || is_filler(word)
+            || name.is_some_and(|name| is_name(word, name))
+            || matches!(
+                word.as_str(),
+                "stop" | "wait" | "pause" | "cancel" | "hold" | "on" | "up" | "a" | "one" | "for"
+                    | "second" | "sec" | "minute" | "moment" | "bit" | "talking" | "speaking"
+                    | "it" | "that" | "there" | "now" | "please" | "okay" | "ok" | "thanks" | "just"
+            )
+    })
+}
+
 /// Where the words without a pause between them begin that lead up to `index`.
 fn burst_start(words: &[Word], index: usize) -> usize {
     (1..index)

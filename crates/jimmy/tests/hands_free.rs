@@ -457,6 +457,53 @@ fn a_television_never_wakes_or_answers() {
     assert_eq!(wrong, 0);
 }
 
+/// The voice is a stranger's to Jimmy, which is the hardest case: the user's
+/// own may also go on after the word.
+#[test]
+#[ignore = "needs the models from `jimmy pull` and recordings"]
+fn a_stop_is_heard_over_a_television() {
+    let mut rig = Rig::new();
+    let strangers = rig.clips("strangers", 8);
+    let mut cases = Vec::new();
+    for (index, word) in ["Stop.", "Hold on.", "Wait.", "Stop talking."].iter().enumerate() {
+        let clip = rig.synthesize(word);
+        for (number, (name, television)) in strangers.iter().enumerate() {
+            let at = (index * 7 + number * 5 + 2) * 16_000 % (television.len() - 6 * 16_000);
+            let television = television[at..at + 6 * 16_000].to_vec();
+            cases.push((format!("{word} over {name}"), clip.clone(), television));
+        }
+    }
+    let lines = rig.lines();
+    let (mut caught, mut without, mut tested) = (0, 0, 0);
+    for (index, (name, clip, television)) in part(cases) {
+        for loud in [0.2, 0.4] {
+            let stopped = |knows: bool| {
+                let mut room = rig.room(true);
+                if !knows {
+                    room.session.set_voice_match(None);
+                }
+                let reply: Vec<_> = lines.iter().cycle().skip(index * 5).take(5).cloned().collect();
+                room.reply(&reply.join(" "));
+                let television = scaled(&television, loud);
+                let early = room.hear(&television[..2 * 16_000]);
+                let mut events = room.hear(&mixed(&clip, &television[2 * 16_000..]));
+                events.extend(room.hear(&television[2 * 16_000 + clip.len()..][..16_000 * 3 / 2]));
+                (!cut_off(&early) && cut_off(&events), room.passes(0))
+            };
+            let ((with, passes), (plain, _)) = (stopped(true), stopped(false));
+            tested += 1;
+            caught += usize::from(with);
+            without += usize::from(plain);
+            if !with {
+                println!("  missed {name} at {loud} (without a known voice: {plain})\n{passes}");
+            }
+        }
+    }
+    println!("stop over a television: {caught} of {tested} heard, {without} without a known voice");
+    // A part has only a few cases, so one more miss says little.
+    assert!(caught + 1 + without / 5 >= without);
+}
+
 /// Sorts the recordings in JIMMY_NOTES into the directory JIMMY_HANDS_FREE.
 /// Files whose names begin with one of JIMMY_STRANGERS are not of the user.
 #[test]

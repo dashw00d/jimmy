@@ -29,6 +29,11 @@ pub trait VoiceMatch {
     /// Judges 16 kHz mono speech.
     fn identify(&mut self, audio: &[i16]) -> Speaker;
 
+    /// Whether the user's voice has been learned, so that it can be told apart.
+    fn knows_user(&self) -> bool {
+        true
+    }
+
     /// Offers speech that was surely meant for Jimmy, to learn the voice from.
     fn learn(&mut self, _audio: &[i16]) {}
 }

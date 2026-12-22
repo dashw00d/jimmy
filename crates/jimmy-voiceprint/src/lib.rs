@@ -142,6 +142,10 @@ impl VoiceMatch for Voiceprint {
         }
     }
 
+    fn knows_user(&self) -> bool {
+        self.profile.ready()
+    }
+
     fn learn(&mut self, audio: &[i16]) {
         let speech = features::voiced(audio);
         if speech.len() < LEARNABLE {

@@ -10,7 +10,7 @@ use jimmy_core::{
 use jimmy_proto::{ClientEvent, EndReason, ServerEvent, Transcript, Word};
 
 /// Words from here on are in another voice.
-const OTHERS: i16 = 1_000;
+const OTHERS: i16 = 128;
 
 struct Dictionary(Vec<&'static str>);
 
@@ -321,6 +321,30 @@ fn everything_works_without_echo_cancellation_too() {
     session.push_audio(&echo);
     session.push_audio(&quiet(1_100));
     assert_eq!(events(&mut session).len(), 0);
+}
+
+#[test]
+fn a_television_that_says_hold_on_and_goes_on_does_not_stop_it() {
+    let stopped = |said: &'static str, user: bool, knows: bool| {
+        let mut words = Dictionary::new();
+        let audio = if user { words.say(said) } else { words.other(said) };
+        let mut session = words.session(hands_free());
+        if knows {
+            session.set_voice_match(Some(Box::new(Knows)));
+        }
+        reply(&mut session, UPDATE);
+        session.push_audio(&audio);
+        session.push_audio(&quiet(1_100));
+        ended(&events(&mut session)) == Some(EndReason::Cancelled)
+    };
+    // This happened with a loud television.
+    let television = "hold on like I feel exactly the same";
+    assert!(!stopped(television, false, true));
+    assert!(stopped(television, false, false), "nothing to tell them apart by");
+    assert!(stopped("hold on what did you say about session five", true, true));
+    for alone in ["stop", "hold on a second", "wait wait", "stop talking please"] {
+        assert!(stopped(alone, true, true), "{alone}");
+    }
 }
 
 /// Hears one thing at first and another when it reads the turn again.

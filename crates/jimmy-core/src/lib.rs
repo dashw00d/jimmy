@@ -1282,6 +1282,13 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
                     let clipped = playing.then(|| self.clipped_name(audio, &transcript.words));
                     clipped.flatten().ok_or(why)
                 });
+                let call = call.and_then(|call| {
+                    if self.means_to_stop(&call, &utterance, audio) {
+                        Ok(call)
+                    } else {
+                        Err(None)
+                    }
+                });
                 match call {
                     Ok(call) => {
                         utterance.audio.drain(..from);
@@ -1314,6 +1321,23 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         let start = (words[matched.index].start.max(0.0) * INPUT_RATE as f32) as usize;
         let audio = audio.get(start..)?;
         matches!(voice.identify(audio), Speaker::User(_)).then_some(Call::Name(name, matched))
+    }
+
+    /// A television says "hold on" too, and then goes on talking. Once Jimmy
+    /// knows the user's voice, a stop counts when it is all that was said, or
+    /// when it is the user who goes on.
+    fn means_to_stop(&mut self, call: &Call, utterance: &Utterance, audio: &[i16]) -> bool {
+        let Call::Stop { from, alone_until, .. } = call else {
+            return true;
+        };
+        let Some(voice) = self.voice.as_mut().filter(|voice| voice.knows_user()) else {
+            return true;
+        };
+        let heard = audio.len() as f32 / INPUT_RATE as f32;
+        let over = alone_until
+            .is_some_and(|end| utterance.silence >= samples(200) || heard - end >= 0.4);
+        let start = (from.unwrap_or(0.0).max(0.0) * INPUT_RATE as f32) as usize;
+        over || voice.identify(audio.get(start..).unwrap_or(audio)).is_user()
     }
 
     fn heard_call(
@@ -1403,7 +1427,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
                 utterance.wake_end_samples = (matched.end * INPUT_RATE as f32).round() as usize;
                 utterance.bare_wake_pending = utterance.command_words(transcript).is_empty();
             }
-            Call::Stop { from, said } => {
+            Call::Stop { from, said, .. } => {
                 utterance.stopped = Some((said, spoken));
                 if let Some(start) = from {
                     let cut = ((start - 0.25).max(0.0) * INPUT_RATE as f32).round() as usize;
