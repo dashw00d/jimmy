@@ -844,7 +844,7 @@ fn about(session: &AgentSession) -> EntrySession {
     }
 }
 
-/// Tells Jimmy what the user did without him, so he doesn't bring it up again.
+/// Tells Jimmy what the user did directly, so it isn't brought up again.
 fn tell_jimmy(app: &App, session: &AgentSession, did: &str, status: ActionStatus) {
     let Some(number) = session.number else { return };
     let mut entry = ActionLogEntry::new_user_request(&ActionLogEntry::new_id("app"), did);

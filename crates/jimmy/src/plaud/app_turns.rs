@@ -559,3 +559,6 @@ pub(super) fn run(
     }
     done
 }
+
+#[cfg(test)]
+mod tests;

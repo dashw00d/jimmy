@@ -40,7 +40,7 @@ pub enum Source {
     Voice,
     App,
     Terminal,
-    /// Jimmy, on his own account.
+    /// Jimmy, unprompted.
     Jimmy,
 }
 
