@@ -255,9 +255,12 @@ pub(crate) enum Call {
     Wake(String, WakeMatch),
     /// The name by itself.
     Name(String, WakeMatch),
-    /// "Stop", "hold on" and the like. Carries where to trim the audio when
-    /// other sound came first.
-    Stop(Option<f32>),
+    /// "Stop", "hold on" and the like.
+    Stop {
+        /// Where it starts, if other sound came first.
+        from: Option<f32>,
+        said: String,
+    },
 }
 
 /// Silence between two words that makes the second one a fresh start.
@@ -324,7 +327,10 @@ pub(crate) fn find_call(words: &[Word], listening: Listening) -> Option<Call> {
         };
         if fresh && talking && stops(&heard[index..], name.as_deref(), spoken, &spoken_tokens) {
             let start = words[index].start;
-            return Some(Call::Stop((index > 0 && start > 0.6).then_some(start)));
+            return Some(Call::Stop {
+                from: (start > 0.3).then_some(start),
+                said: words[index..].iter().map(|word| word.text.trim()).collect::<Vec<_>>().join(" "),
+            });
         }
         if let Some(name) = name.as_deref()
             && is_name(word, name)
@@ -347,6 +353,21 @@ pub(crate) fn find_call(words: &[Word], listening: Listening) -> Option<Call> {
 
 /// Whether the word at `index` begins what a person said. Only fillers and
 /// Jimmy's own words may come before it, unless there was a clear pause.
+/// Whether the words begin with a request to stop.
+pub(crate) fn begins_with_stop(words: &[Word], wake_phrase: &str) -> bool {
+    let name = wake_name(wake_phrase);
+    let heard: Vec<_> = words.iter().map(|word| normalized(&word.text)).collect();
+    let mut heard = heard.iter().filter(|word| !word.is_empty() && !is_filler(word));
+    let (Some(first), next, third) = (heard.next(), heard.next(), heard.next()) else {
+        return false;
+    };
+    let next = next.map(String::as_str);
+    stop_tokens(first, next, name.as_deref()).is_some()
+        || next.is_some_and(|next| {
+            stop_tokens(next, third.map(String::as_str), name.as_deref()).is_some()
+        })
+}
+
 /// Words people put in front of a name to get attention. "And" is what the
 /// recognizer often makes of a quick "hey".
 fn is_lead_in(word: &str) -> bool {
@@ -405,10 +426,54 @@ fn echoes_name(after: &[String], name: &str, spoken_tokens: &HashSet<String>) ->
         || following
             .iter()
             .any(|word| word_matches_spoken(word, spoken_tokens))
+        // "Any time" for "anytime".
+        || following
+            .windows(2)
+            .any(|pair| spoken_tokens.contains(&format!("{}{}", pair[0], pair[1])))
 }
 
 /// Whether the name came up without counting as a call, which is worth a log
 /// line when someone wonders why Jimmy did not answer.
+/// The name with its first sound lost, at the very start of what was said.
+pub(crate) fn find_clipped_name(words: &[Word], wake_phrase: &str) -> Option<(String, WakeMatch)> {
+    let name = wake_name(wake_phrase)?;
+    let mut heard = words.iter().map(|word| normalized(&word.text)).enumerate();
+    let (index, first) = heard.find(|(_, word)| !word.is_empty() && !is_filler(word))?;
+    resembles_name(&first, &name).then(|| {
+        let matched = WakeMatch {
+            index,
+            count: 1,
+            end: words[index].end.max(0.0),
+            confidence: words[index].probability,
+        };
+        (name, matched)
+    })
+}
+
+/// "Amy", "Timmy" and "immy" for "Jimmy".
+fn resembles_name(word: &str, name: &str) -> bool {
+    let vowels = ['a', 'e', 'i', 'o', 'u', 'y'];
+    let voiced = |word: &str| -> Vec<char> { word[word.find(vowels).unwrap_or(0)..].chars().collect() };
+    let (word, name) = (voiced(word), voiced(name));
+    word.len() >= 3
+        && name.len() >= 3
+        && word[word.len() - 2..] == name[name.len() - 2..]
+        && edits(&word, &name) <= 2
+}
+
+fn edits(a: &[char], b: &[char]) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.iter().enumerate() {
+            let changed = corner + usize::from(x != y);
+            corner = row[j + 1];
+            row[j + 1] = changed.min(row[j] + 1).min(corner + 1);
+        }
+    }
+    row[b.len()]
+}
+
 pub(crate) fn mentions_name(words: &[Word], wake_phrase: &str) -> bool {
     wake_name(wake_phrase)
         .is_some_and(|name| words.iter().any(|w| is_name(&normalized(&w.text), &name)))
@@ -463,6 +528,55 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn its_own_introduction_is_an_echo_however_it_is_spelled() {
+        let named = |words: &[&str]| {
+            let words: Vec<_> = words.iter().map(|&word| (50, word)).collect();
+            let call = find_call(
+                &heard(&words),
+                Listening {
+                    wake_phrase: "hey jimmy",
+                    spoken: "Hey, I'm Jimmy. Say hey Jimmy anytime.",
+                    talking: true,
+                    echoes: true,
+                    name_wakes: false,
+                },
+            );
+            call.is_some()
+        };
+        assert!(!named(&["Say", "hey", "Jimmy", "any", "time."]));
+        assert!(!named(&["Say", "hey", "Jimmy", "anytime."]));
+        assert!(!named(&["Hey,", "I'm", "Jimmy."]));
+        assert!(named(&["Jimmy,", "what", "needs", "me"]));
+    }
+
+    #[test]
+    fn a_stop_is_recognized_at_the_start_only() {
+        let begins = |words: &[&str]| {
+            let words: Vec<_> = words.iter().map(|&word| (50, word)).collect();
+            begins_with_stop(&heard(&words), "hey jimmy")
+        };
+        assert!(begins(&["Stop", "talking."]));
+        assert!(begins(&["Uh,", "hold", "on"]));
+        assert!(begins(&["Jimmy,", "stop."]));
+        assert!(!begins(&["Talking", "about", "it."]));
+        assert!(!begins(&["wants", "to", "run", "a", "command", "and", "stop"]));
+        assert!(!begins(&[]));
+    }
+
+    #[test]
+    fn a_name_that_lost_its_first_sound_is_still_close() {
+        for word in ["amy", "timmy", "immy", "emmy", "jimmy", "jamie"] {
+            let close = word != "jamie";
+            assert_eq!(resembles_name(word, "jimmy"), close, "{word}");
+        }
+        for word in ["my", "enemy", "academy", "yummiest", "any", "maybe", "anyway", "many"] {
+            assert!(!resembles_name(word, "jimmy"), "{word}");
+        }
+        assert!(resembles_name("ova", "nova"));
+        assert!(!resembles_name("over", "nova"));
     }
 
     #[test]

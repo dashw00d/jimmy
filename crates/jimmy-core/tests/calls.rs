@@ -148,7 +148,7 @@ fn quiet(ms: usize) -> Vec<i16> {
     vec![0; ms * 16]
 }
 
-fn events(session: &mut Test) -> Vec<ServerEvent> {
+fn events(session: &mut Session<impl Stt, Voice, Sound>) -> Vec<ServerEvent> {
     std::iter::from_fn(|| session.poll()).collect()
 }
 
@@ -157,7 +157,7 @@ fn notes(session: &mut Test) -> Vec<Note> {
 }
 
 /// Starts a reply and leaves it playing.
-fn reply(session: &mut Test, text: &str) {
+fn reply(session: &mut Session<impl Stt, Voice, Sound>, text: &str) {
     let turn = None;
     session.push_event(ClientEvent::SpeakAppend {
         text: text.into(),
@@ -171,7 +171,7 @@ fn announce(session: &mut Test, text: &str) {
     session.push_event(ClientEvent::Announce { text: text.into() });
 }
 
-fn begin(session: &mut Test) {
+fn begin(session: &mut Session<impl Stt, Voice, Sound>) {
     assert!(session.pull_audio(&mut [0; 480]) > 0);
     assert!(session.is_speaking());
     events(session);
@@ -268,6 +268,106 @@ fn the_name_is_heard_after_jimmys_own_garbled_voice() {
     let notes = notes(&mut session);
     assert_eq!(ended(&heard), Some(EndReason::Cancelled), "{heard:?} {notes:?}");
     assert_eq!(finals(&heard), ["what's session five doing"]);
+}
+
+#[test]
+fn a_name_clipped_by_echo_cancellation_counts_in_the_users_voice() {
+    let interrupted = |user: bool, knows: bool| {
+        let mut words = Dictionary::new();
+        let call = "Amy, what's session five doing";
+        let audio = if user { words.say(call) } else { words.other(call) };
+        let mut session = words.session(hands_free());
+        if knows {
+            session.set_voice_match(Some(Box::new(Knows)));
+        }
+        reply(&mut session, UPDATE);
+        session.push_audio(&audio);
+        session.push_audio(&quiet(1_100));
+        let heard = events(&mut session);
+        if ended(&heard) == Some(EndReason::Cancelled) {
+            assert_eq!(finals(&heard), ["what's session five doing"]);
+        }
+        ended(&heard).is_some()
+    };
+    assert!(interrupted(true, true));
+    assert!(!interrupted(false, true), "a television may mention an Amy");
+    assert!(!interrupted(true, false), "without a known voice it is a guess");
+}
+
+#[test]
+fn everything_works_without_echo_cancellation_too() {
+    let settings = || Settings {
+        echo_cancelled: false,
+        ..hands_free()
+    };
+    for (call, answered) in [("Jimmy, what's session five doing", true), ("stop talking", false)] {
+        let mut words = Dictionary::new();
+        let audio = words.say(call);
+        let mut session = words.session(settings());
+        reply(&mut session, UPDATE);
+        session.push_audio(&audio);
+        session.push_audio(&quiet(1_100));
+        let heard = events(&mut session);
+        assert_eq!(ended(&heard), Some(EndReason::Cancelled), "{call}");
+        if answered {
+            assert_eq!(finals(&heard), ["what's session five doing"]);
+        }
+    }
+    // Jimmy explains how to call it, and the microphone hears that.
+    let mut words = Dictionary::new();
+    let echo = words.say("I'm Jimmy. Say hey Jimmy anytime.");
+    let mut session = words.session(settings());
+    reply(&mut session, "Hey, I'm Jimmy. Say hey Jimmy anytime.");
+    session.push_audio(&echo);
+    session.push_audio(&quiet(1_100));
+    assert_eq!(events(&mut session).len(), 0);
+}
+
+/// Hears a stop at first and something else when it reads the turn again.
+struct Misreads {
+    first: bool,
+    then: &'static str,
+}
+
+impl Stt for Misreads {
+    fn transcribe(&mut self, _: &[i16], _: &Recognition) -> Result<Transcript, String> {
+        let first = std::mem::replace(&mut self.first, false);
+        let words = if first { "Stop talking." } else { self.then }
+            .split_whitespace()
+            .enumerate()
+            .map(|(index, word)| Word {
+                text: word.into(),
+                start: index as f32 * 0.3,
+                end: index as f32 * 0.3 + 0.3,
+                probability: 0.9,
+            })
+            .collect::<Vec<_>>();
+        Ok(Transcript {
+            text: text(&words),
+            language: "en".into(),
+            words,
+        })
+    }
+}
+
+#[test]
+fn a_stop_stays_a_stop_when_it_is_read_again() {
+    for (then, final_text) in [
+        // Both happened with real speakers.
+        ("Talking about it.", "Stop talking."),
+        ("keeps crashing and wants your go", "Stop talking."),
+        ("", "Stop talking."),
+        // What the user really asked for is kept.
+        ("Stop talking and tell me about session five", "Stop talking and tell me about session five"),
+        ("ask the other agent for its test results", "ask the other agent for its test results"),
+    ] {
+        let reader = Misreads { first: true, then };
+        let mut session = Session::with_vad(reader, Voice, Sound, hands_free());
+        reply(&mut session, UPDATE);
+        session.push_audio(&[7; 9_600]);
+        session.push_audio(&quiet(1_100));
+        assert_eq!(finals(&events(&mut session)), [final_text], "{then}");
+    }
 }
 
 #[test]

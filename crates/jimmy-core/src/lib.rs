@@ -25,7 +25,7 @@ use echo::{
 };
 use voice::excerpt;
 use wake::{
-    Call, Listening, find_call, find_wake, is_filler, is_quick_repeat_command,
+    Call, Listening, begins_with_stop, find_call, find_clipped_name, find_wake, is_filler, is_quick_repeat_command,
     mentions_name, strip_trailing_stop_word, without_name,
 };
 
@@ -235,6 +235,8 @@ struct Utterance {
     usual_level: f32,
     /// Frames in a row far above `usual_level`.
     louder_frames: u32,
+    /// The request to stop that opened the turn, and what Jimmy was saying.
+    stopped: Option<(String, String)>,
     /// Where in `audio` a louder voice came in.
     louder_from: Option<usize>,
     /// The next wake pass takes only the louder voice.
@@ -290,6 +292,7 @@ impl Utterance {
             voice: VoiceWatch::default(),
             usual_level: 0.0,
             louder_frames: 0,
+            stopped: None,
             louder_from: None,
             louder_pass: false,
         }
@@ -1184,6 +1187,14 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         }
     }
 
+    /// Whether the name or a stop is listened for while Jimmy talks. Without
+    /// echo cancellation only hands-free listening does, which compares all it
+    /// hears with what Jimmy says.
+    fn can_be_talked_over(&self) -> bool {
+        self.is_actively_playing()
+            && (self.settings.echo_cancelled || self.settings.wake_pass_ms < 400)
+    }
+
     fn start_speech(&mut self, wake_required: bool) {
         let mut utterance = Utterance::new(
             self.pre_roll.drain(..).collect(),
@@ -1191,7 +1202,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             self.settings.partial_ms,
         );
         if wake_required {
-            if self.is_actively_playing() && self.settings.echo_cancelled {
+            if self.can_be_talked_over() {
                 // Snappy ~350 ms first barge-in pass so stopping/interrupting feels instant.
                 utterance.next_pass = samples(350);
             } else if self.settings.wake_pass_ms < 400 {
@@ -1257,7 +1268,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
     fn check_wake(&mut self, endpoint: bool) {
         let mut utterance = self.utterance.take().expect("wake audio");
         utterance.heard_since_pass = false;
-        let playing = self.is_actively_playing() && self.settings.echo_cancelled;
+        let playing = self.can_be_talked_over();
         // Take turns between all of the sound and only the louder voice in it.
         let louder = utterance.louder_from.filter(|_| utterance.louder_pass && !endpoint);
         utterance.louder_pass = louder.is_none();
@@ -1267,7 +1278,11 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             Ok(mut transcript) => {
                 filter_hallucination(audio, &mut transcript);
                 transcript.words = word_list(&transcript);
-                match self.heard_call(&utterance, &transcript, playing) {
+                let call = self.heard_call(&utterance, &transcript, playing).or_else(|why| {
+                    let clipped = playing.then(|| self.clipped_name(audio, &transcript.words));
+                    clipped.flatten().ok_or(why)
+                });
+                match call {
                     Ok(call) => {
                         utterance.audio.drain(..from);
                         self.answer_call(utterance, call, &transcript, playing);
@@ -1290,6 +1305,17 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
 
     /// Looks for a call in what was heard. An error may say why a mention of
     /// the name did not count.
+    /// Echo cancellation can swallow the first sound of someone who talks over
+    /// Jimmy, and "Jimmy" arrives as "Amy". That is only good enough when the
+    /// voice is the user's.
+    fn clipped_name(&mut self, audio: &[i16], words: &[Word]) -> Option<Call> {
+        let voice = self.voice.as_mut()?;
+        let (name, matched) = find_clipped_name(words, &self.settings.wake)?;
+        let start = (words[matched.index].start.max(0.0) * INPUT_RATE as f32) as usize;
+        let audio = audio.get(start..)?;
+        matches!(voice.identify(audio), Speaker::User(_)).then_some(Call::Name(name, matched))
+    }
+
     fn heard_call(
         &self,
         utterance: &Utterance,
@@ -1318,7 +1344,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         match call {
             // Only the name may come from far away. A quiet "stop" is likely
             // to be a television or someone in another room.
-            Some(Call::Stop(_))
+            Some(Call::Stop { .. })
                 if utterance.peak_rms > 0.0
                     && (utterance.peak_rms < 320.0
                         || self
@@ -1346,11 +1372,12 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
                 by: match &call {
                     Call::Wake(..) => "the wake phrase",
                     Call::Name(..) => "its name",
-                    Call::Stop(_) => "a request to stop",
+                    Call::Stop { .. } => "a request to stop",
                 },
                 heard: excerpt(transcript),
             });
         }
+        let spoken = combined_spoken_text(&self.spoken_text, &self.recent_spoken_text);
         if self.open {
             self.cancel();
         }
@@ -1361,7 +1388,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
         utterance.source = match &call {
             Call::Wake(..) => TurnSource::Wake,
             Call::Name(..) => TurnSource::Name,
-            Call::Stop(_) => TurnSource::Stop,
+            Call::Stop { .. } => TurnSource::Stop,
         };
         match call {
             Call::Wake(phrase, matched) | Call::Name(phrase, matched) => {
@@ -1376,8 +1403,9 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
                 utterance.wake_end_samples = (matched.end * INPUT_RATE as f32).round() as usize;
                 utterance.bare_wake_pending = utterance.command_words(transcript).is_empty();
             }
-            Call::Stop(trim) => {
-                if let Some(start) = trim {
+            Call::Stop { from, said } => {
+                utterance.stopped = Some((said, spoken));
+                if let Some(start) = from {
                     let cut = ((start - 0.25).max(0.0) * INPUT_RATE as f32).round() as usize;
                     utterance.audio.drain(..cut.min(utterance.audio.len()));
                 }
@@ -1704,7 +1732,7 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             Call::Name(_, matched) => words[..matched.index]
                 .iter()
                 .all(|word| is_filler(&normalized(&word.text))),
-            Call::Stop(_) => false,
+            Call::Stop { .. } => false,
         };
         early.then_some(call)
     }
@@ -1811,6 +1839,21 @@ impl<S: Stt, T: Tts, V: Vad> Session<S, T, V> {
             && !transcript.words.is_empty()
         {
             self.drop_stray_words(&utterance, &mut transcript, speaker);
+        }
+        if let Some((said, spoken)) = &utterance.stopped
+            && !begins_with_stop(&transcript.words, &self.settings.wake)
+        {
+            // The second reading lost the stop, among Jimmy's last words or
+            // because it is so short. Only a real request may replace it.
+            let heard: Vec<_> = transcript.words.iter().map(|w| normalized(&w.text)).collect();
+            if heard.len() <= 4 || echo_overlap_percent(&heard, spoken) >= 50 {
+                transcript.words = vec![Word {
+                    text: said.clone(),
+                    start: 0.0,
+                    end: 0.0,
+                    probability: 0.0,
+                }];
+            }
         }
         if self.recent_spoken_remaining == 0 {
             self.recent_spoken_text.clear();

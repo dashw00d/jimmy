@@ -25,6 +25,7 @@ use std::{
 };
 
 const LINES: &[&str] = &[
+    "Hey, I'm Jimmy. I'm connected to Plexa. Say hey Jimmy anytime.",
     "Plexa session 30 keeps crashing and wants your go-ahead to pull, fix it, push to main, and deploy.",
     "Session 82 finished the weapon visualizer. All one hundred fourteen tests pass, and it stopped the old server.",
     "Queued that for session 81 to run phases one through three in parallel, and to go ahead and add all the props.",
@@ -124,7 +125,7 @@ impl Rig {
             .and_then(|data| fs::read_to_string(data.join("lines.txt")).ok())
             .map_or_else(
                 || LINES.iter().map(|&line| line.to_owned()).collect(),
-                |text| text.lines().map(str::to_owned).collect(),
+                |text| [LINES[0]; 8].into_iter().chain(text.lines()).map(str::to_owned).collect(),
             )
     }
 
@@ -151,8 +152,8 @@ impl Rig {
         out
     }
 
-    /// The settings `jimmy plaud` uses.
-    fn room(&self) -> Room {
+    /// The settings `jimmy plaud` uses. Not every computer can cancel echo.
+    fn room(&self, echo_cancelled: bool) -> Room {
         let settings = Settings {
             endpoint_ms: 4_000,
             followup_ms: 12_000,
@@ -162,7 +163,7 @@ impl Rig {
             post_speak_guard_ms: 450,
             retain_audio: true,
             avoid_own_name: true,
-            echo_cancelled: true,
+            echo_cancelled,
             ..Settings::default()
         };
         let log = Arc::<Mutex<Vec<String>>>::default();
@@ -320,7 +321,7 @@ fn its_own_voice_never_interrupts_or_answers() {
     let (mut spoken, mut wrong) = (0, 0);
     for (index, line) in &part(rig.lines()) {
         let echo = [0.03, 0.08, 0.2, 0.4][index % 4];
-        let mut room = rig.room();
+        let mut room = rig.room(index / 4 % 2 == 0);
         room.echo = echo;
         room.reply(line);
         spoken += 1;
@@ -349,7 +350,8 @@ fn its_name_interrupts_it() {
         names = vec![("synthesized".into(), clip); 4];
     }
     let lines = rig.lines();
-    let names = part(names);
+    let half = names.len();
+    let names = part([names.clone(), names].concat());
     let (mut caught, mut tested) = (0, names.len());
     for (index, (name, clip)) in &names {
         if !words(&rig.heard(clip)).contains("jimmy") {
@@ -357,7 +359,7 @@ fn its_name_interrupts_it() {
             tested -= 1;
             continue;
         }
-        let mut room = rig.room();
+        let mut room = rig.room(*index < half);
         room.echo = [0.0, 0.05, 0.15][index % 3];
         // Long enough that Jimmy is still talking when the name is said.
         let reply: Vec<_> = lines.iter().cycle().skip(index * 5).take(5).cloned().collect();
@@ -374,7 +376,7 @@ fn its_name_interrupts_it() {
             let heard = rig.heard(clip);
             let passes = room.passes(before);
             let why = if cut_off(&early) { "stopped too early" } else { "missed" };
-            println!("  {why} {name} at echo {}: {notes:?}, heard {heard:?}", room.echo);
+            println!("  {why} {name} at echo {} ({index} of {half}+{half}): {notes:?}, heard {heard:?}", room.echo);
             println!("{passes}");
         }
     }
@@ -400,7 +402,7 @@ fn the_wake_phrase_is_heard_across_the_room_and_over_a_television() {
         }
         let mut heard = 0;
         for (index, (name, clip)) in calls.iter().enumerate() {
-            let mut room = rig.room();
+            let mut room = rig.room(true);
             let mut clip = scaled(clip, gain);
             clip.truncate(4 * 16_000);
             clip.extend([0; 8_000]);
@@ -434,7 +436,7 @@ fn a_television_never_wakes_or_answers() {
     let mut wrong = 0;
     let strangers = rig.clips("strangers", 8);
     for (name, clip) in &strangers {
-        let mut room = rig.room();
+        let mut room = rig.room(true);
         room.reply("Done.");
         while room.session.is_speaking() {
             room.quiet(200);

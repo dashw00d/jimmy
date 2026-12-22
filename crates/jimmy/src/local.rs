@@ -2,10 +2,10 @@ use crate::print_json;
 use anyhow::{Result, ensure};
 use jimmy_audio::{Capture, Hold, Playback};
 use jimmy_core::{
-    AudioStep, AudioStream, Resampler, Session, Settings, Speech, Stt, Tts, TurnInfo,
+    AudioStep, AudioStream, Recognition, Resampler, Session, Settings, Speech, Stt, Tts, TurnInfo,
 };
 use jimmy_phonon::Phonon;
-use jimmy_proto::{ClientEvent, Configure, INPUT_RATE, OUTPUT_RATE, ServerEvent};
+use jimmy_proto::{ClientEvent, Configure, INPUT_RATE, OUTPUT_RATE, ServerEvent, Transcript};
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -235,6 +235,45 @@ impl ActiveHandler {
     }
 }
 
+/// Prints all that is recognized when JIMMY_HEARING_LOG is set, to find out
+/// why a call was missed.
+struct Hearing<S> {
+    stt: S,
+    log: bool,
+}
+
+impl<S: Stt> Stt for Hearing<S> {
+    fn model_name(&self) -> &str {
+        self.stt.model_name()
+    }
+
+    fn max_chunk_secs(&self) -> usize {
+        self.stt.max_chunk_secs()
+    }
+
+    fn transcribe(&mut self, audio: &[i16], options: &Recognition) -> Result<Transcript, String> {
+        let started = Instant::now();
+        let result = self.stt.transcribe(audio, options);
+        if self.log {
+            eprintln!(
+                "jimmy: [hearing] {:.1}s in {} ms: {:?}",
+                audio.len() as f32 / INPUT_RATE as f32,
+                started.elapsed().as_millis(),
+                result.as_ref().map(|heard| heard.text.as_str()),
+            );
+        }
+        result
+    }
+
+    fn try_partial(
+        &mut self,
+        audio: &[i16],
+        options: &Recognition,
+    ) -> Result<Option<Transcript>, String> {
+        self.stt.try_partial(audio, options)
+    }
+}
+
 pub fn run(
     stt: impl Stt,
     tts: Option<Phonon>,
@@ -303,6 +342,10 @@ pub fn run(
     settings.echo_cancelled = was_aec;
     let mode = settings.mode;
     let ptt = mode == jimmy_proto::Mode::Ptt;
+    let stt = Hearing {
+        stt,
+        log: std::env::var_os("JIMMY_HEARING_LOG").is_some(),
+    };
     let mut session = Session::new(stt, LocalTts(tts), settings);
     let mut resampler = playback
         .as_ref()
