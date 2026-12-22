@@ -9,6 +9,7 @@ pub mod plexa;
 pub mod prompt;
 pub mod risk;
 pub mod router;
+mod store;
 #[cfg(test)]
 pub(crate) mod testkit;
 pub mod unresolved;
@@ -47,7 +48,7 @@ pub use plexa::{
     InterruptSendReport, PlexaClient, PlexaSession, clean_screen_tail, extract_hotwords,
     fetch_live_session_dossier, fetch_live_session_dossier_filtered, format_delivery_message,
     format_filtered_session_index, format_filtered_session_index_now, format_session_index,
-    interrupt_and_dispatch, interrupt_and_send_with_retry,
+    interrupt_and_dispatch, interrupt_and_send_with_retry, live_window_hours,
 };
 pub use prompt::{PendingPrompt, PromptDetails, PromptOption, PromptQuestion};
 pub use risk::{RiskAssessment, RiskHit, RiskKind};
@@ -56,7 +57,7 @@ pub use router::{
     RouterAction, RouterBackend, RouterCandidate, RouterDecision, TurnOutcome,
 };
 pub use unresolved::{
-    DEFAULT_UNRESOLVED_STALE_SECS, UnresolvedItem, UnresolvedStatus, UnresolvedTracker,
+    DEFAULT_UNRESOLVED_STALE_SECS, OpenKind, UnresolvedItem, UnresolvedStatus, UnresolvedTracker,
     looks_like_waiting_for_approval,
 };
 pub use vault::{CandidateTarget, NoteRecord, NoteStatus, RoutedTarget, Vault};

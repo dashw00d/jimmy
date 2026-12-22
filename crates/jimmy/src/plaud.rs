@@ -538,6 +538,7 @@ pub enum ActionStatusArg {
     Pending,
     Queued,
     Running,
+    AwaitingApproval,
     Sent,
     Answered,
     Delivered,
@@ -553,6 +554,7 @@ impl From<ActionStatusArg> for ActionStatus {
             ActionStatusArg::Pending => Self::Pending,
             ActionStatusArg::Queued => Self::Queued,
             ActionStatusArg::Running => Self::Running,
+            ActionStatusArg::AwaitingApproval => Self::AwaitingApproval,
             ActionStatusArg::Sent => Self::Sent,
             ActionStatusArg::Answered => Self::Answered,
             ActionStatusArg::Delivered => Self::Delivered,
@@ -4807,7 +4809,7 @@ fn run_worker(
                                 )
                             {
                                 let _ = unresolved
-                                    .dismiss(live.number, "expired (stale needs_you)");
+                                    .expire(live.number, "expired (stale needs_you)");
                                 return false;
                             }
                             let proj = {
@@ -4820,7 +4822,7 @@ fn run_worker(
                                 return false;
                             }
                         } else if !live.is_active_within_secs(DEFAULT_UNRESOLVED_STALE_SECS) {
-                            let _ = unresolved.dismiss(live.number, "expired (stale idle)");
+                            let _ = unresolved.expire(live.number, "expired (stale idle)");
                             return false;
                         }
                         true

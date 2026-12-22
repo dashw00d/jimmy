@@ -24,7 +24,7 @@ use crate::{
         interrupt_and_dispatch,
     },
     prompt::PendingPrompt,
-    unresolved::{UnresolvedTracker, looks_like_waiting_for_approval},
+    unresolved::{OpenKind, UnresolvedTracker, looks_like_waiting_for_approval},
     vault::{NoteRecord, NoteStatus, Vault},
 };
 use anyhow::Result;
@@ -419,6 +419,7 @@ impl ActionWorkerHandle {
         let thread = thread::Builder::new()
             .name("jimmy-action-agent".into())
             .spawn(move || {
+                let _ = action_log.recover_orphans();
                 // Warm up Action Jimmy quietly in the background on startup.
                 let _ = backend.warm_up();
                 while let Ok(msg) = rx.recv() {
@@ -877,11 +878,16 @@ fn execute_action_task<P: PlexaClient, B: OperatorBackend>(
             } else if (needs_user || looks_like_waiting_for_approval(&summary))
                 && let Some(sess) = task.target_session.or_else(|| touched.first().copied())
             {
-                let proj = task
-                    .project
-                    .clone()
-                    .unwrap_or_else(|| format!("session {sess}"));
-                let _ = unresolved.record_open(sess, &proj, &task.action, &summary);
+                let live = sessions_res
+                    .as_deref()
+                    .and_then(|all| all.iter().find(|s| s.number == sess));
+                let _ = match live {
+                    Some(live) => unresolved.record_open_for(live, &summary, OpenKind::Finished),
+                    None => {
+                        let proj = task.project.clone().unwrap_or_default();
+                        unresolved.record_open(sess, &proj, &task.action, &summary)
+                    }
+                };
             }
 
             // Sync status back onto the originating Plaud vault note too.

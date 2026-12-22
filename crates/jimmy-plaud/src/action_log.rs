@@ -4,12 +4,12 @@
 //! cancellation, and proactive update delivery so Ryan can ask Jimmy at any
 //! time ("did you send that?", "what were the last five things sent out?",
 //! "did anything get cancelled?") and resend missed items immediately.
+use crate::store::{self, StoreLock};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -40,6 +40,9 @@ pub enum ActionStatus {
     Pending,
     Queued,
     Running,
+    /// Held until the user approves it (see [`crate::approvals`]).
+    AwaitingApproval,
+    /// The session was seen taking the message.
     Sent,
     Answered,
     Delivered,
@@ -50,11 +53,17 @@ pub enum ActionStatus {
 }
 
 impl ActionStatus {
+    /// Some process still has to finish it.
+    const fn is_in_flight(self) -> bool {
+        matches!(self, Self::Pending | Self::Queued | Self::Running)
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Queued => "queued",
             Self::Running => "running",
+            Self::AwaitingApproval => "awaiting_approval",
             Self::Sent => "sent",
             Self::Answered => "answered",
             Self::Delivered => "delivered",
@@ -70,6 +79,7 @@ impl ActionStatus {
             Self::Pending => "PENDING",
             Self::Queued => "QUEUED",
             Self::Running => "RUNNING",
+            Self::AwaitingApproval => "AWAITING_APPROVAL",
             Self::Sent => "SENT",
             Self::Answered => "ANSWERED",
             Self::Delivered => "DELIVERED",
@@ -89,6 +99,12 @@ pub struct ActionLogEntry {
     pub status: ActionStatus,
     #[serde(default)]
     pub target_sessions: Vec<u32>,
+    /// Plexa's permanent keys for those sessions, where known.
+    #[serde(default)]
+    pub target_keys: Vec<String>,
+    /// The process working on it, while it is in flight.
+    #[serde(default)]
+    pub owner_pid: Option<u32>,
     #[serde(default)]
     pub project: Option<String>,
     pub request: String,
@@ -117,6 +133,8 @@ impl ActionLogEntry {
             kind: ActionKind::UserRequest,
             status: ActionStatus::Pending,
             target_sessions: Vec::new(),
+            target_keys: Vec::new(),
+            owner_pid: None,
             project: None,
             request: transcript.trim().to_owned(),
             commands: Vec::new(),
@@ -140,6 +158,8 @@ impl ActionLogEntry {
             kind: ActionKind::ProactiveUpdate,
             status,
             target_sessions: vec![session_number],
+            target_keys: Vec::new(),
+            owner_pid: None,
             project: Some(project),
             request: event_desc,
             commands: Vec::new(),
@@ -167,16 +187,61 @@ impl ActionLog {
     }
 
     /// Inserts a new entry or updates an existing entry with the same `id` in place.
-    pub fn upsert(&self, entry: ActionLogEntry) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create action log dir {}", parent.display()))?;
+    pub fn upsert(&self, mut entry: ActionLogEntry) -> Result<()> {
+        entry.owner_pid = entry.status.is_in_flight().then(std::process::id);
+        self.update(|entries| {
+            if let Some(existing) = entries.iter_mut().find(|e| e.id == entry.id) {
+                *existing = entry;
+            } else {
+                entries.push(entry);
+            }
+            true
+        })
+    }
+
+    /// Closes entries left in flight by a Jimmy that is no longer running, which
+    /// would otherwise show as running forever. Returns how many there were.
+    pub fn recover_orphans(&self) -> Result<usize> {
+        let now = Utc::now();
+        let mut count = 0;
+        self.update(|entries| {
+            for e in entries.iter_mut().filter(|e| e.status.is_in_flight()) {
+                let orphaned = match e.owner_pid {
+                    Some(pid) => pid != std::process::id() && !process_is_alive(pid),
+                    // Written before owners were recorded.
+                    None => DateTime::parse_from_rfc3339(&e.timestamp).is_ok_and(|t| {
+                        now.signed_duration_since(t.with_timezone(&Utc)).num_minutes() >= 30
+                    }),
+                };
+                if !orphaned {
+                    continue;
+                }
+                e.owner_pid = None;
+                e.status = ActionStatus::Failed;
+                e.error = Some(
+                    if e.commands.iter().any(|c| c.contains("plexa send")) {
+                        "Jimmy stopped before seeing whether this message was picked up"
+                    } else {
+                        "Jimmy stopped before finishing this"
+                    }
+                    .into(),
+                );
+                count += 1;
+            }
+            count > 0
+        })?;
+        Ok(count)
+    }
+
+    fn update(&self, change: impl FnOnce(&mut Vec<ActionLogEntry>) -> bool) -> Result<()> {
+        let _lock = StoreLock::acquire(&self.path)?;
+        let (mut entries, unreadable) = self.read_lines()?;
+        if unreadable > 0 {
+            // They are dropped by the rewrite below, so keep the original.
+            store::backup_once(&self.path, "unreadable-lines")?;
         }
-        let mut entries = self.load_chronological()?;
-        if let Some(existing) = entries.iter_mut().find(|e| e.id == entry.id) {
-            *existing = entry;
-        } else {
-            entries.push(entry);
+        if !change(&mut entries) {
+            return Ok(());
         }
         if entries.len() > MAX_ACTION_LOG_ENTRIES {
             let excess = entries.len() - MAX_ACTION_LOG_ENTRIES;
@@ -187,12 +252,7 @@ impl ActionLog {
             serde_json::to_writer(&mut buf, item)?;
             buf.push(b'\n');
         }
-        let dir = self.path.parent().context("action log path has no parent")?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        tmp.write_all(&buf)?;
-        tmp.flush()?;
-        tmp.persist(&self.path)?;
-        Ok(())
+        store::write_atomic(&self.path, &buf)
     }
 
     /// Lists entries newest-first, with optional status/kind filters and limit.
@@ -300,23 +360,31 @@ impl ActionLog {
     }
 
     fn load_chronological(&self) -> Result<Vec<ActionLogEntry>> {
+        self.read_lines().map(|(entries, _)| entries)
+    }
+
+    /// The readable entries, and how many lines weren't.
+    fn read_lines(&self) -> Result<(Vec<ActionLogEntry>, usize)> {
         if !self.path.is_file() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let raw = fs::read_to_string(&self.path)
             .with_context(|| format!("read action log {}", self.path.display()))?;
         let mut entries = Vec::new();
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(entry) = serde_json::from_str::<ActionLogEntry>(trimmed) {
-                entries.push(entry);
+        let mut unreadable = 0;
+        for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            match serde_json::from_str(line) {
+                Ok(entry) => entries.push(entry),
+                Err(_) => unreadable += 1,
             }
         }
-        Ok(entries)
+        Ok((entries, unreadable))
     }
+}
+
+/// Only Linux can be asked cheaply; elsewhere an owner counts as alive.
+fn process_is_alive(pid: u32) -> bool {
+    !cfg!(target_os = "linux") || Path::new(&format!("/proc/{pid}")).exists()
 }
 
 fn extract_hms(ts: &str) -> &str {
@@ -392,5 +460,53 @@ mod tests {
         assert!(prompt.contains("[CANCELLED]"));
         assert!(prompt.contains("[DELIVERED update -> #82]"));
         assert!(prompt.contains("note=note-002"));
+    }
+
+    #[test]
+    fn writers_in_two_threads_keep_each_others_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for t in 0..4 {
+                let log = ActionLog::for_vault(dir.path());
+                scope.spawn(move || {
+                    for i in 0..5 {
+                        log.upsert(ActionLogEntry::new_user_request(&format!("{t}-{i}"), "x"))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let log = ActionLog::for_vault(dir.path());
+        assert_eq!(log.list(None, None, 0).unwrap().len(), 20);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rows_left_running_by_a_dead_jimmy_are_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = ActionLog::for_vault(dir.path());
+        let mut mine = ActionLogEntry::new_user_request("mine", "still going");
+        mine.status = ActionStatus::Running;
+        log.upsert(mine).unwrap();
+        // One from a process that is gone, one from before owners were recorded.
+        let path = log.path().to_path_buf();
+        let mut raw = fs::read_to_string(&path).unwrap();
+        for (id, pid, at) in [
+            ("dead", "4194999", Utc::now()),
+            ("old", "null", Utc::now() - chrono::Duration::hours(8)),
+        ] {
+            raw.push_str(&format!(
+                r#"{{"id":"{id}","timestamp":"{}","kind":"user_request","status":"running","request":"x","owner_pid":{pid}}}"#,
+                at.to_rfc3339()
+            ));
+            raw.push('\n');
+        }
+        fs::write(&path, raw).unwrap();
+        assert_eq!(log.recover_orphans().unwrap(), 2);
+        let running = log.list(Some(ActionStatus::Running), None, 0).unwrap();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].id, "mine");
+        let failed = log.list(Some(ActionStatus::Failed), None, 0).unwrap();
+        assert!(failed.iter().all(|e| e.error.as_deref().unwrap().contains("Jimmy stopped")));
     }
 }

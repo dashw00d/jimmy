@@ -54,6 +54,13 @@ pub struct PlexaSession {
     pub you: bool,
 }
 
+/// How far back "live" reaches for a `stale_hours` setting. The setting's 0 means
+/// "list every open session", but a prompt from days ago still isn't news, so
+/// everything that alerts, reminds or acts uses this window.
+pub fn live_window_hours(stale_hours: u64) -> u64 {
+    if stale_hours == 0 { 24 } else { stale_hours }
+}
+
 impl PlexaSession {
     /// Plexa's permanent key, or `#<number>` for a Plexa too old to have one.
     pub fn stable_key(&self) -> String {
@@ -793,10 +800,7 @@ pub fn fetch_live_session_dossier_filtered<P: PlexaClient + Sync>(
         return String::new();
     }
     let now = Utc::now();
-    // Even if the user picked `stale_hours == 0` ("Show All Open Sessions") for
-    // the index table, keep the live dossier bounded to genuinely fresh (<=24h)
-    // non-ghost sessions so ancient `needs_you` tabs never crowd out live work.
-    let live_stale_hours = if stale_hours == 0 { 24 } else { stale_hours };
+    let live_stale_hours = live_window_hours(stale_hours);
     let mut candidates: Vec<&PlexaSession> = sessions
         .iter()
         .filter(|s| {
